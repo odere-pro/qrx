@@ -1,0 +1,236 @@
+# qrx handover
+
+State of the qrx project on 2026-12-22, and what to do first on the next machine.
+For: the developer continuing on another machine, and any coding agent working with them
+
+## Status at handover
+
+| Area                     | State                                                                                        |
+| ------------------------ | -------------------------------------------------------------------------------------------- |
+| Build                    | Release and debug builds pass; `cargo clippy --all-targets` reports nothing                  |
+| Tests                    | 181 pass: 98 unit, 12 synthetic, 71 end-to-end                                               |
+| Checked without hardware | Whole pipeline through stored frames, a simulated camera, a video file and a pseudo-terminal |
+| Not checked              | Reading a real screen, reading a real camera, real transfer speed                            |
+| Version control          | Git, branch `main`, no remote yet; each commit builds and passes its own tests               |
+| Code review              | Done on 2026-12-22; all ten findings fixed the same day, each with a test                    |
+| Built on                 | macOS 27.2.1 arm64, rustc 1.92.0, CMake 4.2.1, ffmpeg 9.1                                    |
+
+> [!important]
+> No transfer has yet passed through a real screen capture or camera; every live step below is still a first attempt.
+
+## What qrx is
+
+One binary, `qrx`, that moves files between two screens with no network.
+The sender packs files into tar, compresses with zstd, splits the result with a RaptorQ fountain code, and shows each packet as a QR code in the terminal.
+The receiver reads frames from a camera, a screen, images or a video, and writes the files only when the whole payload has arrived and its SHA-256 matches.
+[README.md](README.md) has the commands, options, frame layout and file map.
+
+## Move the project
+
+Copy the folder without `target/` (3.6 GB of build output) and `out/`.
+The rest is 1.7 MB.
+Run this from the folder that contains `qr-reader`:
+
+```bash
+tar --exclude 'qr-reader/target' --exclude 'qr-reader/out' -czf qr-reader.tgz qr-reader
+```
+
+Unpack it on the new machine:
+
+```bash
+tar -xzf qr-reader.tgz
+```
+
+Install these before building:
+
+| Tool               | Needed for                     | Version used so far | macOS install            |
+| ------------------ | ------------------------------ | ------------------- | ------------------------ |
+| Rust 1.88 or newer | everything                     | 1.92.0              | `brew install rust`      |
+| C++ compiler       | building the QR decoder        | Apple clang         | `xcode-select --install` |
+| CMake              | building the QR decoder        | 4.2.1               | `brew install cmake`     |
+| ffmpeg             | camera, screen and video input | 9.1                 | `brew install ffmpeg`    |
+
+The first build compiles the zxing-cpp decoder from C++ source, so it takes much longer than later builds.
+
+## First steps on the new machine
+
+Run these in order, in Terminal or iTerm, and stop at the first one that fails.
+
+1. Build and run every test.
+   Expect four `test result: ok` lines and no `FAILED`.
+
+   ```bash
+   make check
+   ```
+
+1. Run a full round trip through the simulated camera.
+   Expect `PASS  6 entries identical`.
+
+   ```bash
+   make demo S=docs PROFILE=camera
+   ```
+
+1. List the capture devices and note the number in front of `Capture screen 0`.
+
+   ```bash
+   make cameras
+   ```
+
+1. Run the one-terminal self-test.
+   Keep the terminal fully visible on the main display until it ends.
+   Expect `self-test PASS`.
+
+   ```bash
+   make selftest S=docs FPS=8
+   ```
+
+1. With a second machine and a camera, run the sender on one and the receiver on the other.
+   [docs/live-test.md](docs/live-test.md) describes the setup, the output and a speed grid to fill in.
+
+   ```bash
+   make live-send S=docs FPS=8
+   ```
+
+   ```bash
+   make live-recv S=docs
+   ```
+
+> [!important]
+> Run live steps from a regular terminal app; macOS then ties the Screen Recording or Camera permission to that app.
+
+## Live attempts on the first machine
+
+All three ran inside the Claude desktop app's terminal pane, 80 columns by 24 rows.
+
+| Attempt                              | Result                                             | What changed afterwards                                                                        |
+| ------------------------------------ | -------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `make live-send S=docs V=15 FPS=8`   | Refused: version 15 needs 81x42                    | The error now names the largest version that fits (6 in 80x24)                                 |
+| `make live-recv S=docs SRC=camera:6` | No output; Ctrl-C left `ffmpeg` running            | 15 s first-frame limit, an `opening camera` line, and an interrupt handler that stops `ffmpeg` |
+| `make selftest S=docs FPS=8`         | `camera 6 gave no picture within 15 s`, clean exit | Nothing; see the findings below                                                                |
+
+Findings from the third attempt:
+
+- ffmpeg opens the screen device, configures it, picks the `uyvy422` pixel format, then waits for a first frame that never arrives.
+- That is what a missing Screen Recording permission looks like.
+- Whether macOS showed a permission prompt is not known.
+- The app starts child processes through a helper named `disclaimer`, so the permission may not attach to the app itself.
+- While it waits, ffmpeg ignores both interrupt and terminate signals; only a kill signal stops it.
+
+## Open questions
+
+| Question                                                                      | How to answer it                                           |
+| ----------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Does the screen device deliver frames on macOS 27 once permission is granted? | Step 4 above, from a regular terminal app                  |
+| At which QR version and frame rate does a real camera stop reading?           | Speed grid in [docs/live-test.md](docs/live-test.md)       |
+| What is the real transfer speed?                                              | `speed` line of the self-test, `KB/s` line of the receiver |
+| Does the camera route work on Linux?                                          | `make live-recv` on Linux; the `v4l2` path has never run   |
+
+What each self-test outcome means:
+
+| Outcome                                                                          | Meaning                                                  | Next step                                                                                             |
+| -------------------------------------------------------------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `self-test PASS`                                                                 | Screen reading works                                     | Measure speed at higher `V=` and `FPS=`                                                               |
+| `gave no picture within 15 s`, permission already granted and terminal restarted | The screen device does not deliver frames on this system | Prove the chain with a screen recording file (option B in the guide), then replace the capture method |
+| `no code yet in N pictures`, N rising                                            | Frames arrive but hold no readable code                  | Move the terminal to the captured display, uncover it, enlarge the font, or pass `SCREEN=camera:N`    |
+| `timeout` with some packets                                                      | Codes are read too slowly                                | Lower `FPS=` or `V=`                                                                                  |
+
+## What to report back
+
+Collect this when a live step fails or passes, so the next session can act on it:
+
+- The complete output of the failing command, or the JSON from `target/release/qrx selftest samples/docs --fps 8 --json`.
+- The terminal app used, and whether macOS showed a permission prompt.
+- The output of this block:
+
+```bash
+sw_vers
+ffmpeg -hide_banner -version | head -1
+stty size
+target/release/qrx recv --list-cameras
+```
+
+## Review findings and fixes
+
+A code review on 2026-12-22 covered performance, security, practices, patterns, testability, maintainability and documentation.
+All ten findings are fixed, and each fix has a test.
+The receiver now treats the sender as untrusted; the README lists what it refuses.
+
+| Area        | Finding                                                              | Fix                                                                                                      |
+| ----------- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| Security    | A bundle the receiver rejected still left earlier entries on disk    | Unpack into a staging folder inside the output folder; move into place only when every entry was written |
+| Security    | Receiving overwrote files of the same name without asking            | Refuse unless `recv --force` is given                                                                    |
+| Security    | Setuid, setgid and world-writable modes from the bundle were applied | Special bits are dropped and the receiver's umask applies                                                |
+| Security    | A 33 KB payload inflated to 1 GiB in memory                          | `recv --max-size`, default 256M, checked before inflating                                                |
+| Security    | One crafted frame made the receiver allocate 334 MB                  | The claimed size obeys the same limit, and a transfer may have at most 1,048,576 packets                 |
+| Security    | Private files (0600) arrived as 0644, and `verify` printed PASS      | Permission bits are carried; `verify` reports anything wider than expected                               |
+| Security    | File names from the bundle were printed unescaped                    | Names with control characters are refused, and printed names are escaped                                 |
+| Correctness | `recv --timeout` did not fire while a frame read blocked             | A watchdog stops the source at the deadline; the result is a timeout, exit code 3                        |
+| Correctness | A symbolic link given as an argument was sent as a bare link         | `send` and `verify` follow a link named on the command line; links inside folders stay links             |
+| Build       | `rust-version` said 1.87; the code needs 1.88                        | Set to 1.88 in `Cargo.toml` and the README                                                               |
+
+The old attack frame is now refused with no allocation.
+The largest claim still accepted now costs 33 to 37 MB of memory, measured, against 334 MB before.
+
+Measured during the review, on the first machine:
+
+| Step                                                   | Cost    |
+| ------------------------------------------------------ | ------- |
+| Decode one 1920x1080 picture holding a version 20 code | 1.8 ms  |
+| Decode one 3456x2234 picture                           | 6.3 ms  |
+| Encode and render one version 20 frame                 | 3.6 ms  |
+| Encode and render one version 40 frame                 | 11.5 ms |
+
+Processing is far faster than any camera frame rate, so the optical channel sets the speed, not the code.
+
+## Design decisions
+
+| Decision                                                                | Reason                                                                                                                                                  |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| zxing-cpp for decoding, built from source                               | The pure-Rust `rqrr` read 0 of 10 version-20 codes after a 2-degree rotation or a 0.6x resize; zxing-cpp read all of them and ran 10 to 30 times faster |
+| ffmpeg child process for camera, screen and video                       | One input path for all three, and no native camera binding to build                                                                                     |
+| RaptorQ fountain code                                                   | The channel is one-way and lossy; any set of slightly more packets than the source count rebuilds the payload                                           |
+| Random block order in every round                                       | A fixed order let a regular loss pattern starve one block; payloads above about 6.5 MB at version 20 have several blocks                                |
+| Debug assertions off for dependencies                                   | `raptorq` re-checks its matrix at every step when they are on: 4 s for 1 MB, over 4 minutes for 4 MB                                                    |
+| 15 s limit on the first frame, and an interrupt handler                 | A capture device waiting for permission blocks forever, and ffmpeg ignores Ctrl-C in that state                                                         |
+| Fixed black on white, 2-module quiet zone                               | Independent of the terminal theme; the decoder reads it in tests                                                                                        |
+| Validate every path before unpacking; write only after the hash matches | A damaged or hostile payload never reaches the disk                                                                                                     |
+
+## Test harness
+
+| Command                                                 | Covers                                                                                                                             | Size                 |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `make test`                                             | Unit tests in every module                                                                                                         | 77 tests, under 1 s  |
+| `make synthetic`                                        | In memory: pack, frame sequence, faulty channel, read back, compare                                                                | 12 tests, 4 to 9 s   |
+| `make e2e`                                              | The real binary: 17 scenarios through clean, lossy and camera channels, plus video, pseudo-terminal, interrupt and self-test cases | 66 tests, 20 to 40 s |
+| `make check`                                            | All three                                                                                                                          | About 1 minute       |
+| `make demo S=<sample> PROFILE=<clean, lossy or camera>` | One sample through send, simulated channel, receive, verify                                                                        | Seconds              |
+
+Two end-to-end tests need `ffmpeg` and several need the `script` command.
+A test that lacks its tool prints `SKIPPED` and passes; no test skipped on the first machine.
+
+## Known limits
+
+- Expected speed is 5 to 40 KB/s, far below WiFi; nothing has been measured on real hardware.
+- An 80x24 terminal fits only version 6, which carries 104 bytes per frame; version 20 needs 101x52 and carries 832.
+- The self-test reads the screen on macOS only.
+- A full-resolution screen is a large picture to decode 30 times a second; the cost has not been measured.
+- Camera listing is written for macOS and Linux only.
+- Payloads are capped at 4 GiB and 1,048,576 packets; `recv` accepts 256 MB unless `--max-size` raises it.
+
+## Rules for continuing
+
+- Run `make check` and `cargo clippy --all-targets` before calling a change done; both are clean at handover.
+- Change `examples/gen-samples.rs` and run `make samples` to alter samples; do not edit files under `samples/` by hand.
+- The `.env` and `.claude` files under `samples/project` are inert test fixtures with fake values.
+- Bump the protocol version in byte 0 of the frame when the frame layout changes.
+- Write no comments in the code; the owner asked for this, and all 370 were removed on 2026-12-22. Help text for the CLI lives in `#[arg(help = ...)]` attributes in `src/main.rs`.
+- A person must answer macOS permission prompts; a coding agent must not approve them.
+- Session history stays on the first machine; this file and the two documents it links are the record.
+
+## Next work
+
+1. Run the first steps above and record the results.
+1. Fill the speed grid in [docs/live-test.md](docs/live-test.md).
+1. If the screen device never delivers frames, replace it; a small ScreenCaptureKit helper or repeated `screencapture` calls are the two candidates.
+1. Add a git remote and push.
+1. Speed ideas not started: several codes per frame, and tuning version against frame rate per camera.
