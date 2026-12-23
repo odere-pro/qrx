@@ -1,0 +1,7 @@
+{
+  "name": "sample-service",
+  "port": 8080,
+  "log_level": "info",
+  "features": { "metrics": true, "tracing": false },
+  "upstreams": ["http://localhost:9001", "http://localhost:9002"]
+}
