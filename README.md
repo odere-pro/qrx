@@ -68,7 +68,7 @@ Each path given to `send` arrives under its own base name: `send samples/project
 | `--ec <L\|M\|Q\|H>` | L | QR error correction. L holds the most data; lost frames are already covered by the fountain code. |
 | `--no-compress` | off | Skip zstd. |
 | `--name <file>` | stdin.bin | Name given to stdin data on arrival. |
-| `--frames-out <dir>` | – | Write frames as PNG files and exit, instead of drawing. |
+| `--frames-out <dir>` | – | Write frames as PNG files and exit, instead of drawing. The folder must hold no images yet. |
 | `--overhead <x>` | 1.3 | With `--frames-out`: frames written, as a multiple of the minimum. |
 | `--px <n>` | 4 | With `--frames-out`: pixels per QR module. |
 
@@ -79,20 +79,21 @@ Each path given to `send` arrives under its own base name: `send samples/project
 | `-o, --out <dir>` | qrx-out | Folder to unpack into. |
 | `--source <src>` | camera | `camera`, `camera:N`, `images:<dir>` or `video:<file>`. |
 | `--list-cameras` | – | List capture devices and exit. |
-| `--timeout <sec>` | none | Give up after this long, even when the source has gone silent. |
+| `--timeout <sec>` | none | Give up after this long, even when the source never opens or has gone silent. |
 | `--max-size <size>` | 256M | Largest transfer to accept, unpacked: bytes, or a number with K, M or G, up to 4G. |
 | `--force` | off | Replace files and folders of the same name in the output folder. |
-| `--json` | off | Print the result as JSON. |
+| `--json` | off | Print the result as JSON, errors included. |
 
-Exit codes: `0` received and verified, `1` error, `2` source ended before the transfer was complete, `3` timeout, `130` interrupted with Ctrl-C. Nothing is written unless the transfer is complete and its hash matches.
+Exit codes: `0` received and verified, `1` error (a wrong option included), `2` source ended before the transfer was complete, `3` timeout, `130` interrupted with Ctrl-C. Nothing is written unless the transfer is complete and its hash matches.
 
 The receiver does not trust the sender:
 
-- It unpacks into a hidden staging folder inside the output folder and moves the entries into place only when every one was written. A refused or failed bundle leaves nothing behind.
-- It refuses to replace a file or folder that already exists, unless `--force` is given.
+- It unpacks into a hidden staging folder inside the output folder and moves the entries into place only when every one was written. A refused, failed or interrupted bundle leaves nothing behind.
+- It refuses to replace a file or folder that already exists, unless `--force` is given. With `--force`, the earlier copy is deleted only after the new one is in place.
+- It checks that the output folder is writable before it starts. It learns the size and names within the first frames, so a transfer it would refuse, or that does not fit on the disk, stops in seconds, not at the end.
 - It drops setuid, setgid and sticky bits and applies your umask, so nothing arrives wider than files you create yourself.
 - It refuses a transfer larger than `--max-size`, or of more than 1,048,576 packets, before allocating memory for it. The status line and the result say why.
-- It refuses entries outside the output folder, entries behind a link, hard links, device files, repeated names and names with control characters.
+- It refuses entries outside the output folder, entries behind a link, hard links, device files, repeated names, paths over 4096 bytes, names with control characters, and bundles that need more than 10,000 folders they do not list. Names that differ only by case or accent form are refused on a disk that treats them as one.
 
 ### selftest
 
@@ -102,8 +103,8 @@ The receiver does not trust the sender:
 |---|---|---|
 | `--source <src>` | the main screen | What reads the frames: `camera:N`, `images:<dir>` or `video:<file>`. |
 | `--fps`, `--qr-version`, `--ec`, `--no-compress` | as for `send` | Sender settings. |
-| `--timeout <sec>` | four passes plus 30 | Give up after this long. |
-| `--keep <dir>` | – | Keep the files read back. |
+| `--timeout <sec>` | four passes plus 30 | Give up after this long, opening the source included. |
+| `--keep <dir>` | – | Keep the files read back. Refuses names that already exist there. |
 | `--json` | off | Print the result as JSON. |
 
 Exit codes: `0` pass, `1` differences or an error, `2` stopped or incomplete, `3` timeout. Reading the screen is set up for macOS only.
@@ -118,7 +119,7 @@ These work the same for a person and for a script: no terminal UI, non-zero exit
 | `qrx sim <in> <out> --profile <p>` | Damages frames the way a real channel would. Seeded, so runs repeat. |
 | `qrx recv --source images:<dir>` | Feeds frame images through the real receiver. |
 | `qrx recv --source video:<file>` | Same for a video, for example a phone recording of the sender's screen. |
-| `qrx verify <expected> <actual>` | Compares two files or trees: paths (dot files included), sizes, SHA-256, executable bit, permissions wider than expected, empty folders. A link given as an argument is followed. |
+| `qrx verify <expected> <actual>` | Compares two files or trees: paths (dot files included), sizes, SHA-256, executable bit, permissions wider than expected, empty folders. A link given as an argument is followed. Sockets and pipes, which `send` skips, are ignored. |
 | `qrx selftest <paths> --source images:<dir>` | The self-test with stored frames in place of the screen. Needs a terminal. |
 
 `sim` profiles, each adjustable with `--drop`, `--dup`, `--shuffle`, `--blur`, `--noise`, `--scale`, `--rotate`, `--seed`:
@@ -153,7 +154,7 @@ Synthetic end-to-end tests, all in memory: pack data, produce the frame sequence
 make e2e
 ```
 
-End-to-end tests drive the real binary: `send --frames-out` → `sim` → `recv` → `verify`. Every sample scenario runs under the `clean`, `lossy` and `camera` profiles: single image, PDF, archive and document; several files at once; folders; a project with dot folders and dot files; a dot folder on its own; edge files (empty, one byte, incompressible, all zeros); and the whole `samples/` tree. Further tests cover stdin, a lossy H.264 video round trip, failure cases, and the live sender: it is run in a pseudo-terminal and its escape-sequence output is rebuilt into frames and decoded.
+End-to-end tests drive the real binary: `send --frames-out` → `sim` → `recv` → `verify`. Every sample scenario runs under the `clean`, `lossy` and `camera` profiles: single image, PDF, archive and document; several files at once; folders; a project with dot folders and dot files; a dot folder on its own; edge files (empty, one byte, incompressible, all zeros); and the whole `samples/` tree. Further tests cover stdin, a lossy H.264 video round trip, failure cases, interrupts, and the live sender: it is run in a pseudo-terminal and its escape-sequence output is rebuilt into frames and decoded.
 
 ```bash
 make check
@@ -199,9 +200,9 @@ It prints the transfer rate and `PASS` or `FAIL`.
 
 ## How it works
 
-**Bundle.** Inputs are packed into a tar stream with fixed owner and time fields, then compressed with zstd unless that would make it larger. The payload is `"QRX1" | u16 length | JSON metadata (entries, size, SHA-256) | body`.
+**Bundle.** Inputs are packed into a tar stream with fixed owner and time fields, then compressed with zstd unless that would make it larger. The payload is `"QRX1" | u16 length | JSON metadata (entries, size, SHA-256, and the top-level names if they fit in 512 bytes) | body`. Named pipes and sockets are skipped, and inputs over 4 GB are refused before they are read.
 
-**Fountain code.** The payload is cut into symbols and encoded with RaptorQ (RFC 6330). The sender shows the source symbols, then repair symbols without end. Any set of slightly more packets than the source count recovers the payload, so missed, repeated and reordered frames do not matter and no back-channel is needed. Payloads over about 6.5 MB at v20 are split into blocks; each round shows one packet of every block in a fresh random order, so a camera that misses frames at a regular beat cannot starve one block.
+**Fountain code.** The payload is cut into symbols and encoded with RaptorQ (RFC 6330). The sender shows the source symbols, then repair symbols without end. Any set of slightly more packets than the source count recovers the payload, so missed, repeated and reordered frames do not matter and no back-channel is needed. Payloads over about 6.5 MB at v20 are split into blocks; each round shows one packet of every block in a fresh random order, so a camera that misses frames at a regular beat cannot starve one block. Every 64th frame repeats the start of the payload, so a receiver that joins late soon knows the size and names.
 
 **Frame.** The bytes inside one QR code:
 
@@ -218,7 +219,7 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 
 **Display.** Each character cell shows two modules using ` `, `▀`, `▄`, `█` in fixed black on white, so the terminal theme has no effect. Each frame is one write inside a synchronized update to avoid tearing.
 
-**Receive.** zxing-cpp finds and decodes the codes. Frames from another transfer are ignored, unless 15 arrive in a row, which means the sender was restarted and the receiver follows it. On completion the payload hash is checked and the bundle is unpacked; entries with absolute paths or `..` are refused before anything is written.
+**Receive.** zxing-cpp finds and decodes the codes. Up to four transfers are collected side by side, and the receiver follows one of them. It switches to another after 15 different frames of that one with nothing new from the current one, which means the sender was restarted. A still picture of an old code therefore changes nothing. If the source ends or time runs out first, a transfer that is already complete still counts, provided more of it was read than of the one followed. On completion the payload hash is checked and the bundle is unpacked; entries with absolute paths or `..` are refused before anything is written.
 
 ## Layout
 
