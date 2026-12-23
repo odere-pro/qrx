@@ -808,6 +808,49 @@ fn used_frame_folders_are_refused() {
 }
 
 #[test]
+fn piped_input_can_be_shown_live() {
+    let shell = format!("sh -c \"printf hello | '{}' send - --name a.txt --fps 60 --max-frames 3\"", env!("CARGO_BIN_EXE_qrx"));
+    let Some((code, drawn)) = in_terminal(&shell, 130, 60) else {
+        eprintln!("SKIPPED piped_input_can_be_shown_live: no usable `script` command for a pseudo-terminal");
+        return;
+    };
+    assert_eq!(code, 0, "{drawn}");
+    assert!(drawn.contains("sent 3 frames"), "{drawn}");
+}
+
+#[test]
+fn a_stopped_sender_gives_the_terminal_back() {
+    let work = TempDir::new().unwrap();
+    let input = work.path().join("unique-name.txt");
+    fs::write(&input, "hello").unwrap();
+    let pattern = format!("^{} send {}", env!("CARGO_BIN_EXE_qrx"), input.display());
+    let stopper = {
+        let pattern = pattern.clone();
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if Command::new("pgrep").args(["-f", &pattern]).stdout(Stdio::null()).status().is_ok_and(|s| s.success()) {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let _ = Command::new("pkill").args(["-TERM", "-f", &pattern]).status();
+                    return;
+                }
+            }
+        })
+    };
+    let shell = format!("sh -c \"'{}' send '{}'; echo code=\\$?; stty -a\"", env!("CARGO_BIN_EXE_qrx"), input.display());
+    let result = in_terminal(&shell, 130, 60);
+    stopper.join().unwrap();
+    let Some((_, drawn)) = result else {
+        eprintln!("SKIPPED a_stopped_sender_gives_the_terminal_back: no usable `script` command for a pseudo-terminal");
+        return;
+    };
+    let after = drawn.rsplit("\x1b[?1049l").next().unwrap();
+    assert!(drawn.contains("\x1b[?1049l") && drawn.contains("\x1b[?25h"), "screen not restored: {drawn:?}");
+    assert!(after.contains("code=130"), "{after}");
+    assert!(after.contains(" icanon") && !after.contains("-icanon"), "still in raw mode: {after}");
+}
+
+#[test]
 fn a_closed_pipe_is_not_a_crash() {
     let work = TempDir::new().unwrap();
     let errors = work.path().join("errors");

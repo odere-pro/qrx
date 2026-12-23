@@ -5,6 +5,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockWriteGuard};
+use std::time::Duration;
 use tar::{Archive, Builder, EntryType, Header};
 
 use crate::protocol::MAX_BUNDLE_BYTES;
@@ -13,6 +16,14 @@ const MAX_PATH_BYTES: usize = 4096;
 const MAX_UNLISTED_FOLDERS: usize = 10_000;
 const SHOWN_CHARS: usize = 200;
 const TAR_BLOCK: u64 = 512;
+
+static UNPACKING: RwLock<()> = RwLock::new(());
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn stop_unpacking() -> RwLockWriteGuard<'static, ()> {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+    UNPACKING.write().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Debug)]
 pub struct AlreadyExists {
@@ -340,11 +351,19 @@ fn cannot_write(rel: &Path, error: io::Error) -> anyhow::Error {
     error.context(format!("cannot write {}", show(rel)))
 }
 
-fn extract(tar_bytes: &[u8], stage: &Path, umask: u32) -> Result<Vec<(PathBuf, u32)>> {
+fn go_on(stop: &dyn Fn() -> bool) -> Result<()> {
+    if stop() {
+        bail!("interrupted while unpacking");
+    }
+    Ok(())
+}
+
+fn extract(tar_bytes: &[u8], stage: &Path, umask: u32, stop: &dyn Fn() -> bool) -> Result<Vec<(PathBuf, u32)>> {
     let mut folders = Vec::new();
     let mut made = HashSet::new();
     let mut archive = Archive::new(tar_bytes);
     for entry in archive.entries().context("bundle is not a valid tar stream")? {
+        go_on(stop)?;
         let mut entry = entry.context("bundle is not a valid tar stream")?;
         let rel = relative(&entry.path().context("bundle entry has an unreadable path")?);
         let target = stage.join(&rel);
@@ -480,6 +499,7 @@ fn stage_and_publish(
     stage: &Path,
     roots: &[OsString],
     replace: bool,
+    stop: &dyn Fn() -> bool,
     stranded: &mut Vec<PathBuf>,
 ) -> Result<()> {
     fs::create_dir(stage).with_context(|| format!("cannot create {}", stage.display()))?;
@@ -487,9 +507,10 @@ fn stage_and_publish(
     set_mode(stage, 0o700)?;
     let fresh = stage.join("new");
     fs::create_dir(&fresh).with_context(|| format!("cannot create {}", fresh.display()))?;
-    let folders = extract(tar_bytes, &fresh, umask)?;
+    let folders = extract(tar_bytes, &fresh, umask, stop)?;
     let is_root = |entry: &&(PathBuf, u32)| entry.0.components().count() == 1;
     seal(&fresh, folders.iter().rev().filter(|entry| !is_root(entry)))?;
+    go_on(stop)?;
     publish(stage, out, roots, replace, stranded)?;
     seal(out, folders.iter().rev().filter(is_root))
 }
@@ -506,6 +527,24 @@ pub fn unpack(tar_bytes: &[u8], out: &Path) -> Result<Vec<String>> {
 }
 
 pub fn unpack_into(tar_bytes: &[u8], out: &Path, replace: bool) -> Result<Vec<String>> {
+    finish_before_exit(|| unpack_unless_stopped(tar_bytes, out, replace, &interrupted))
+}
+
+fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn finish_before_exit<T>(work: impl FnOnce() -> T) -> T {
+    let busy = UNPACKING.read().unwrap_or_else(PoisonError::into_inner);
+    let result = work();
+    drop(busy);
+    while interrupted() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    result
+}
+
+fn unpack_unless_stopped(tar_bytes: &[u8], out: &Path, replace: bool, stop: &dyn Fn() -> bool) -> Result<Vec<String>> {
     let roots = inspect(tar_bytes)?;
     if !replace {
         refuse_existing(out, &roots)?;
@@ -518,7 +557,7 @@ pub fn unpack_into(tar_bytes: &[u8], out: &Path, replace: bool) -> Result<Vec<St
     let mut stranded = Vec::new();
     let result = fs::create_dir_all(out)
         .with_context(|| format!("cannot create {}", out.display()))
-        .and_then(|()| stage_and_publish(tar_bytes, out, &stage, &roots, replace, &mut stranded));
+        .and_then(|()| stage_and_publish(tar_bytes, out, &stage, &roots, replace, stop, &mut stranded));
     clear_stage(&stage, &stranded);
     if let Err(error) = result {
         for folder in missing {
@@ -981,6 +1020,25 @@ mod tests {
         clear_stage(&stage, &stranded);
         assert_eq!(names_in(&to), vec!["mine.html"]);
         assert!(!stage.exists());
+    }
+
+    #[test]
+    fn interrupted_unpacking_leaves_nothing_behind() {
+        let base = tempdir().unwrap();
+        let tar = raw_tar(&[Raw::Folder("docs", 0o755), Raw::File("docs/a", 0o644, b"new")]);
+        let out = base.path().join("out");
+        for (existing, checks_passed) in [(false, 0), (false, 1), (false, 2), (true, 2)] {
+            if existing {
+                write(&out.join("docs/a"), b"old");
+            }
+            let checks = std::cell::Cell::new(0);
+            let stop = || checks.replace(checks.get() + 1) >= checks_passed;
+            let err = unpack_unless_stopped(&tar, &out, true, &stop).unwrap_err();
+            assert!(format!("{err:#}").contains("interrupted"), "{err:#}");
+            assert_eq!(out.exists(), existing);
+        }
+        assert_eq!(names_in(&out), vec!["docs"]);
+        assert_eq!(fs::read(out.join("docs/a")).unwrap(), b"old");
     }
 
     #[test]

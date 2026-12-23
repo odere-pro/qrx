@@ -8,14 +8,14 @@ use crossterm::terminal::{
 use crossterm::{execute, queue};
 use qrcode::EcLevel;
 use rand::RngExt;
-use std::io::{self, BufWriter, IsTerminal, Read, Write};
+use std::io::{self, BufWriter, IsTerminal, Read, StdoutLock, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::bundle;
 use crate::fountain::PacketStream;
-use crate::protocol::{self, FRAME_OVERHEAD, Frame, OTI_LEN};
+use crate::protocol::{self, FRAME_OVERHEAD, Frame, MAX_BUNDLE_BYTES, OTI_LEN};
 use crate::render::{self, QUIET, QrMatrix};
 use crate::source;
 
@@ -49,7 +49,7 @@ pub fn prepare(opts: &SendOpts) -> Result<Prepared> {
             bail!("`-` (stdin) cannot be mixed with other inputs");
         }
         let mut data = Vec::new();
-        io::stdin().lock().read_to_end(&mut data).context("cannot read stdin")?;
+        io::stdin().lock().take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut data).context("cannot read stdin")?;
         bundle::pack_bytes(&opts.stdin_name, &data)?
     } else {
         bundle::pack(&opts.inputs)?
@@ -126,10 +126,15 @@ pub fn human_bytes(n: u64) -> String {
     }
 }
 
-pub fn run(opts: &SendOpts) -> Result<String> {
-    if opts.fps.is_nan() || opts.fps <= 0.0 || opts.fps > 240.0 {
-        bail!("--fps must be between 0 and 240");
+pub fn check_fps(fps: f64) -> Result<()> {
+    if !(0.1..=240.0).contains(&fps) {
+        bail!("--fps must be between 0.1 and 240");
     }
+    Ok(())
+}
+
+pub fn run(opts: &SendOpts) -> Result<String> {
+    check_fps(opts.fps)?;
     match &opts.frames_out {
         Some(dir) => {
             if !(1.0..=100.0).contains(&opts.overhead) {
@@ -142,6 +147,7 @@ pub fn run(opts: &SendOpts) -> Result<String> {
             dump_frames(opts, &prepare(opts)?, dir)
         }
         None => {
+            live_version(opts)?;
             live(opts, &prepare(opts)?)?;
             Ok(String::new())
         }
@@ -180,10 +186,25 @@ pub fn restore_terminal() {
     }
 }
 
+pub(crate) fn release_terminal() -> Option<StdoutLock<'static>> {
+    let screen = TERMINAL_TAKEN.load(Ordering::SeqCst).then(|| io::stdout().lock());
+    restore_terminal();
+    screen
+}
+
+fn read_keys_from_the_screen() -> Result<()> {
+    if !io::stdin().is_terminal() {
+        rustix::stdio::dup2_stdin(io::stdout()).context("cannot read keys from the terminal")?;
+    }
+    Ok(())
+}
+
 struct TerminalGuard;
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
+        source::handle_interrupts();
+        read_keys_from_the_screen()?;
         terminal::enable_raw_mode().context("cannot switch the terminal to raw mode")?;
         TERMINAL_TAKEN.store(true, Ordering::SeqCst);
         let guard = TerminalGuard;
@@ -198,13 +219,13 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn choose_live_version(requested: Option<u8>, cols: usize, rows: usize) -> Result<u8> {
+fn choose_live_version(requested: Option<u8>, ec: EcLevel, cols: usize, rows: usize) -> Result<u8> {
     match requested {
         Some(version) => {
             let (need_cols, need_rows) =
                 (render::terminal_cols(version, QUIET), render::terminal_rows(version, QUIET) + 1);
             if need_cols > cols || need_rows > rows {
-                let fits = match choose_live_version(None, cols, rows) {
+                let fits = match choose_live_version(None, ec, cols, rows) {
                     Ok(best) => format!("the largest version that fits here is {best} (`--qr-version {best}` or `auto`)"),
                     Err(_) => "no version fits here".to_string(),
                 };
@@ -216,7 +237,7 @@ fn choose_live_version(requested: Option<u8>, cols: usize, rows: usize) -> Resul
             Ok(version)
         }
         None => render::pick_version(cols, rows, 1, QUIET, 40)
-            .filter(|&v| symbol_size_for(v, EcLevel::L).is_ok())
+            .filter(|&v| symbol_size_for(v, ec).is_ok())
             .with_context(|| format!("terminal is too small ({cols}x{rows}) to show a QR code")),
     }
 }
@@ -241,7 +262,7 @@ pub fn live_version(opts: &SendOpts) -> Result<(u8, u16, u16)> {
         bail!("stdout is not a terminal; use --frames-out <dir> to write frames as images");
     }
     let (cols, rows) = terminal::size().context("cannot read the terminal size")?;
-    Ok((choose_live_version(opts.qr_version, cols as usize, rows as usize)?, cols, rows))
+    Ok((choose_live_version(opts.qr_version, opts.ec, cols as usize, rows as usize)?, cols, rows))
 }
 
 fn live(opts: &SendOpts, prepared: &Prepared) -> Result<()> {
@@ -263,7 +284,6 @@ pub fn live_loop(
     prepared: &Prepared,
     after_frame: &mut dyn FnMut(u64) -> Tick,
 ) -> Result<LiveSummary> {
-    let stdout = io::stdout();
     let (version, cols, rows) = live_version(opts)?;
     let mut maker = FrameMaker::new(&prepared.payload, version, opts.ec)?;
     let needed = maker.frames_needed();
@@ -288,7 +308,7 @@ pub fn live_loop(
     let mut note: Option<String> = None;
     {
         let _guard = TerminalGuard::enter()?;
-        let mut out = BufWriter::with_capacity(1 << 17, stdout.lock());
+        let mut out = BufWriter::with_capacity(1 << 17, io::stdout());
         let mut next_at = Instant::now();
         let (mut cols, mut rows) = (cols, rows);
 
@@ -390,13 +410,24 @@ mod tests {
 
     #[test]
     fn requested_version_must_fit_the_terminal() {
-        assert_eq!(choose_live_version(Some(20), 101, 52).unwrap(), 20);
-        let err = choose_live_version(Some(20), 80, 24).unwrap_err().to_string();
+        assert_eq!(choose_live_version(Some(20), EcLevel::L, 101, 52).unwrap(), 20);
+        let err = choose_live_version(Some(20), EcLevel::L, 80, 24).unwrap_err().to_string();
         assert!(err.contains("101x52"), "{err}");
         assert!(err.contains("largest version that fits here is 6"), "{err}");
-        assert!(choose_live_version(Some(20), 20, 8).unwrap_err().to_string().contains("no version fits"));
-        assert_eq!(choose_live_version(None, 101, 52).unwrap(), 20);
-        assert!(choose_live_version(None, 20, 8).is_err());
+        assert!(choose_live_version(Some(20), EcLevel::L, 20, 8).unwrap_err().to_string().contains("no version fits"));
+        assert_eq!(choose_live_version(None, EcLevel::L, 101, 52).unwrap(), 20);
+        assert!(choose_live_version(None, EcLevel::L, 20, 8).is_err());
+        assert!(choose_live_version(None, EcLevel::L, 33, 18).is_ok());
+        let err = choose_live_version(None, EcLevel::H, 33, 18).unwrap_err().to_string();
+        assert!(err.contains("terminal is too small"), "{err}");
+    }
+
+    #[test]
+    fn numbers_that_make_no_sense_are_refused() {
+        for fps in [0.0, -1.0, 1e-300, f64::NAN, f64::INFINITY, 241.0] {
+            assert!(check_fps(fps).is_err(), "{fps}");
+        }
+        assert!(check_fps(0.1).is_ok() && check_fps(240.0).is_ok());
     }
 
     #[test]
