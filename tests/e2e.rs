@@ -1,0 +1,746 @@
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
+
+fn qrx() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_qrx"))
+}
+
+fn samples() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+    assert!(dir.join("README.md").is_file(), "samples/ is missing; run `make samples` first");
+    fs::create_dir_all(dir.join("project/assets/empty")).unwrap();
+    dir
+}
+
+fn run(command: &mut Command) -> Output {
+    let output = command.output().expect("failed to start command");
+    assert!(
+        output.status.success(),
+        "{:?} failed ({})\nstdout: {}\nstderr: {}",
+        command,
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+fn json(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}", String::from_utf8_lossy(&output.stdout)))
+}
+
+struct Profile {
+    name: &'static str,
+    px: &'static str,
+    overhead: &'static str,
+}
+
+const CLEAN: Profile = Profile { name: "clean", px: "3", overhead: "1.05" };
+const LOSSY: Profile = Profile { name: "lossy", px: "3", overhead: "2.0" };
+const CAMERA: Profile = Profile { name: "camera", px: "8", overhead: "1.6" };
+
+fn transfer(inputs: &[&str], profile: &Profile, version: &str, extra_send: &[&str]) -> (TempDir, Value) {
+    let samples = samples();
+    let work = TempDir::new().unwrap();
+    let (frames, seen, out) = (work.path().join("frames"), work.path().join("seen"), work.path().join("out"));
+    let sources: Vec<PathBuf> = inputs.iter().map(|i| if *i == "." { samples.clone() } else { samples.join(i) }).collect();
+
+    run(qrx()
+        .arg("send")
+        .args(&sources)
+        .arg("--frames-out")
+        .arg(&frames)
+        .args(["--qr-version", version, "--px", profile.px, "--overhead", profile.overhead])
+        .args(extra_send));
+    run(qrx().arg("sim").arg(&frames).arg(&seen).args(["--profile", profile.name, "--seed", "7"]));
+    let received = run(qrx()
+        .arg("recv")
+        .arg("-o")
+        .arg(&out)
+        .arg("--source")
+        .arg(format!("images:{}", seen.display()))
+        .args(["--json", "--timeout", "300"]));
+    let report = json(&received);
+    assert_eq!(report["ok"], true, "{report}");
+
+    let expected_roots: Vec<String> =
+        sources.iter().map(|s| s.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let roots: Vec<String> = report["roots"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect();
+    assert_eq!(roots, expected_roots);
+
+    for (source, root) in sources.iter().zip(&expected_roots) {
+        let verdict = qrx().arg("verify").arg(source).arg(out.join(root)).arg("--json").output().unwrap();
+        let verdict_json = json(&verdict);
+        assert!(
+            verdict.status.success() && verdict_json["ok"] == true,
+            "{} differs after transfer: {verdict_json}",
+            source.display()
+        );
+        assert!(verdict_json["entries"].as_u64().unwrap() >= 1);
+    }
+    (work, report)
+}
+
+macro_rules! scenario {
+    ($name:ident, $inputs:expr) => {
+        scenario!($name, $inputs, "20");
+    };
+    ($name:ident, $inputs:expr, $version:expr) => {
+        mod $name {
+            use super::*;
+
+            #[test]
+            fn clean() {
+                transfer(&$inputs, &CLEAN, $version, &[]);
+            }
+
+            #[test]
+            fn lossy() {
+                transfer(&$inputs, &LOSSY, $version, &[]);
+            }
+
+            #[test]
+            fn camera() {
+                transfer(&$inputs, &CAMERA, $version, &[]);
+            }
+        }
+    };
+}
+
+scenario!(image_png, ["images/logo.png"]);
+scenario!(image_jpg, ["images/photo.jpg"]);
+scenario!(image_svg_and_gif, ["images/diagram.svg", "images/spinner.gif"]);
+scenario!(pdf_one_page, ["pdfs/invoice.pdf"]);
+scenario!(pdf_multi_page, ["pdfs/spec.pdf"]);
+scenario!(archive_zip, ["archives/release.zip"]);
+scenario!(archive_tar_gz, ["archives/backup.tar.gz"]);
+scenario!(doc_docx, ["docs/report.docx"]);
+scenario!(multiple_files, ["images/logo.png", "pdfs/invoice.pdf", "archives/release.zip", "docs/data.csv"]);
+scenario!(folder_of_docs, ["docs"]);
+scenario!(folder_of_images, ["images"]);
+scenario!(project_with_dot_entries, ["project"]);
+scenario!(dot_folder_alone, ["project/.claude"]);
+scenario!(dot_files_alone, ["project/.env", "project/.gitignore", "project/.editorconfig"]);
+scenario!(edge_files, ["edge/empty.txt", "edge/one-byte.bin", "edge/zeros-1m.bin"]);
+scenario!(incompressible, ["edge/random-256k.bin"], "30");
+scenario!(everything, ["."], "30");
+
+#[test]
+fn dot_entries_arrive_by_name() {
+    let (work, report) = transfer(&["project"], &CAMERA, "20", &[]);
+    let got = work.path().join("out/project");
+    let expected = samples().join("project");
+    for rel in [
+        ".claude/settings.json",
+        ".claude/commands/review.md",
+        ".github/workflows/ci.yml",
+        ".vscode/settings.json",
+        ".gitignore",
+        ".editorconfig",
+        ".env",
+        "docs/design notes.md",
+        "docs/\u{fc}berblick.md",
+        "Makefile",
+    ] {
+        assert_eq!(fs::read(got.join(rel)).unwrap(), fs::read(expected.join(rel)).unwrap(), "{rel}");
+    }
+    assert!(got.join("assets/empty").is_dir(), "empty folder lost");
+    assert_eq!(fs::read_dir(got.join("assets/empty")).unwrap().count(), 0);
+    let mode = fs::metadata(got.join("scripts/build.sh")).unwrap().permissions().mode();
+    assert_ne!(mode & 0o111, 0, "executable bit lost");
+    assert!(report["entries"].as_u64().unwrap() >= 25);
+}
+
+#[test]
+fn other_qr_settings() {
+    transfer(&["docs/notes.txt"], &CLEAN, "5", &[]);
+    transfer(&["docs/notes.txt"], &CAMERA, "12", &["--ec", "M"]);
+    transfer(&["docs/data.csv"], &LOSSY, "40", &["--ec", "Q"]);
+    transfer(&["docs/data.csv"], &CLEAN, "20", &["--no-compress"]);
+}
+
+#[test]
+fn stdin_pipe() {
+    let work = TempDir::new().unwrap();
+    let frames = work.path().join("frames");
+    let data: Vec<u8> = (0..20_000u32).flat_map(|i| i.to_le_bytes()).collect();
+
+    let mut child = qrx()
+        .args(["send", "-", "--name", "numbers.bin", "--frames-out"])
+        .arg(&frames)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&data).unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let out = work.path().join("out");
+    let report = json(&run(qrx()
+        .arg("recv")
+        .arg("-o")
+        .arg(&out)
+        .arg("--source")
+        .arg(format!("images:{}", frames.display()))
+        .arg("--json")));
+    assert_eq!(report["ok"], true);
+    assert_eq!(fs::read(out.join("numbers.bin")).unwrap(), data);
+}
+
+#[test]
+fn too_few_frames_fails_cleanly() {
+    let work = TempDir::new().unwrap();
+    let (frames, seen, out) = (work.path().join("frames"), work.path().join("seen"), work.path().join("out"));
+    run(qrx().arg("send").arg(samples().join("pdfs/spec.pdf")).arg("--frames-out").arg(&frames).args(["--overhead", "1.0"]));
+    run(qrx().arg("sim").arg(&frames).arg(&seen).args(["--drop", "0.5"]));
+
+    let received = qrx()
+        .arg("recv")
+        .arg("-o")
+        .arg(&out)
+        .arg("--source")
+        .arg(format!("images:{}", seen.display()))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(received.status.code(), Some(2), "incomplete transfers exit with 2");
+    let report = json(&received);
+    assert_eq!(report["ok"], false);
+    assert!(report["error"].as_str().unwrap().starts_with("incomplete"), "{report}");
+    assert!(report["packets_unique"].as_u64().unwrap() < report["packets_needed"].as_u64().unwrap());
+    assert!(!out.exists(), "nothing may be written for an incomplete transfer");
+}
+
+#[test]
+fn timeout_exits_with_3() {
+    let work = TempDir::new().unwrap();
+    let frames = work.path().join("frames");
+    run(qrx().arg("send").arg(samples().join("docs/notes.txt")).arg("--frames-out").arg(&frames));
+    let received = qrx()
+        .arg("recv")
+        .arg("-o")
+        .arg(work.path().join("out"))
+        .arg("--source")
+        .arg(format!("images:{}", frames.display()))
+        .args(["--json", "--timeout", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(received.status.code(), Some(3));
+    let report = json(&received);
+    assert_eq!(report["ok"], false);
+    assert!(report["error"].as_str().unwrap().starts_with("timeout"), "{report}");
+    assert!(!work.path().join("out").exists());
+}
+
+#[test]
+fn frames_with_no_codes_fail_cleanly() {
+    let work = TempDir::new().unwrap();
+    let blank = work.path().join("blank");
+    fs::create_dir_all(&blank).unwrap();
+    for i in 0..3 {
+        image::GrayImage::from_pixel(64, 64, image::Luma([200])).save(blank.join(format!("f{i}.png"))).unwrap();
+    }
+    let received = qrx()
+        .arg("recv")
+        .arg("-o")
+        .arg(work.path().join("out"))
+        .arg("--source")
+        .arg(format!("images:{}", blank.display()))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(received.status.code(), Some(2));
+    assert_eq!(json(&received)["frames_decoded"], 0);
+}
+
+#[test]
+fn verify_command_catches_damage() {
+    let (work, _) = transfer(&["project"], &CLEAN, "20", &[]);
+    let got = work.path().join("out/project");
+    let expected = samples().join("project");
+
+    fs::write(got.join(".env"), "DEBUG=false\n").unwrap();
+    fs::remove_file(got.join(".claude/settings.json")).unwrap();
+    fs::write(got.join("stray.txt"), "x").unwrap();
+    fs::set_permissions(got.join("scripts/build.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+
+    let verdict = qrx().arg("verify").arg(&expected).arg(&got).arg("--json").output().unwrap();
+    assert_eq!(verdict.status.code(), Some(1));
+    let report = json(&verdict);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["missing"], serde_json::json!([".claude/settings.json"]));
+    assert_eq!(report["extra"], serde_json::json!(["stray.txt"]));
+    let changed: Vec<&str> = report["changed"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect();
+    assert_eq!(changed, vec![".env", "scripts/build.sh"]);
+
+    let text = qrx().arg("verify").arg(&expected).arg(&got).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.contains("missing  .claude/settings.json") && text.contains("FAIL"), "{text}");
+}
+
+#[test]
+fn bad_usage_is_reported() {
+    let work = TempDir::new().unwrap();
+    let missing = qrx().args(["send", "/no/such/file", "--frames-out"]).arg(work.path().join("f")).output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot read"));
+
+    let no_tty = qrx().arg("send").arg(samples().join("docs/notes.txt")).stdout(Stdio::piped()).output().unwrap();
+    assert_eq!(no_tty.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&no_tty.stderr).contains("--frames-out"));
+    assert!(no_tty.stdout.is_empty());
+
+    let clash = qrx()
+        .arg("send")
+        .arg(samples().join("docs/README.md"))
+        .arg(samples().join("README.md"))
+        .arg("--frames-out")
+        .arg(work.path().join("g"))
+        .output()
+        .unwrap();
+    assert_eq!(clash.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&clash.stderr).contains("both named"));
+}
+
+#[test]
+fn interrupting_the_receiver_stops_ffmpeg() {
+    if !have("ffmpeg") {
+        eprintln!("SKIPPED interrupting_the_receiver_stops_ffmpeg: ffmpeg not installed");
+        return;
+    }
+    let work = TempDir::new().unwrap();
+    let fifo = work.path().join("never.mkv");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let pattern = format!("ffmpeg.*{}", fifo.display());
+    let ffmpeg_running =
+        || Command::new("pgrep").args(["-f", &pattern]).output().map(|o| o.status.success()).unwrap_or(false);
+    let wait_until = |want: bool| {
+        for _ in 0..100 {
+            if ffmpeg_running() == want {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    };
+
+    let mut receiver = qrx()
+        .arg("recv")
+        .arg("-o")
+        .arg(work.path().join("out"))
+        .arg("--source")
+        .arg(format!("video:{}", fifo.display()))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(wait_until(true), "ffmpeg did not start");
+
+    assert!(Command::new("kill").args(["-INT", &receiver.id().to_string()]).status().unwrap().success());
+    let mut code = None;
+    for _ in 0..100 {
+        if let Some(status) = receiver.try_wait().unwrap() {
+            code = Some(status.code());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let stopped = wait_until(false);
+    let _ = receiver.kill();
+    let _ = Command::new("pkill").args(["-f", &pattern]).status();
+    assert_eq!(code, Some(Some(130)), "receiver should exit with 130 when interrupted");
+    assert!(stopped, "ffmpeg was left running");
+    assert!(!work.path().join("out").exists());
+}
+
+fn in_terminal(command: &str, cols: u32, rows: u32) -> Option<(i32, String)> {
+    let work = TempDir::new().unwrap();
+    let typescript = work.path().join("typescript");
+    let sized = format!("stty rows {rows} cols {cols}; exec {command}");
+    let mut script = Command::new("script");
+    if cfg!(target_os = "macos") {
+        script.arg("-q").arg(&typescript).args(["sh", "-c", &sized]);
+    } else {
+        script.args(["-q", "-e", "-c", &sized]).arg(&typescript);
+    }
+    let status = script.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?;
+    let drawn = String::from_utf8_lossy(&fs::read(&typescript).ok()?).replace('\r', "");
+    Some((status.code()?, drawn))
+}
+
+fn json_after_screen(drawn: &str) -> Value {
+    let after = drawn.rsplit("\x1b[?1049l").next().unwrap();
+    let start = after.find('{').unwrap_or_else(|| panic!("no JSON in {after:?}"));
+    let end = after.rfind('}').unwrap();
+    serde_json::from_str(&after[start..=end]).unwrap_or_else(|e| panic!("{e}: {after}"))
+}
+
+fn selftest_command(inputs: &[PathBuf], frames: &Path, extra: &str) -> String {
+    let inputs: Vec<String> = inputs.iter().map(|p| format!("'{}'", p.display())).collect();
+    format!(
+        "'{}' selftest {} --source 'images:{}' --fps 120 --json {extra}",
+        env!("CARGO_BIN_EXE_qrx"),
+        inputs.join(" "),
+        frames.display()
+    )
+}
+
+#[test]
+fn selftest_shows_reads_back_and_compares() {
+    let samples = samples();
+    let inputs = vec![samples.join("project"), samples.join("docs/notes.txt")];
+    let work = TempDir::new().unwrap();
+    let frames = work.path().join("frames");
+    run(qrx().arg("send").args(&inputs).args(["--qr-version", "6", "--frames-out"]).arg(&frames));
+    let kept = work.path().join("kept");
+
+    let command = selftest_command(&inputs, &frames, &format!("--keep '{}'", kept.display()));
+    let Some((code, drawn)) = in_terminal(&command, 80, 24) else {
+        eprintln!("SKIPPED selftest_shows_reads_back_and_compares: no usable `script` command for a pseudo-terminal");
+        return;
+    };
+    assert!(drawn.contains("\x1b[?1049h") && drawn.contains("\x1b[?1049l"), "alternate screen not entered and left");
+    assert!(drawn.contains("\x1b[?25h"), "cursor not restored");
+    let report = json_after_screen(&drawn);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["qr_version"], 6, "an 80x24 terminal fits version 6: {report}");
+    assert_eq!(report["roots"], serde_json::json!(["project", "notes.txt"]));
+    assert_eq!(report["packets_unique"], report["frames_needed"]);
+    assert!(report["identical"].as_u64().unwrap() >= 20, "{report}");
+    assert_eq!(report["differences"], serde_json::json!([]));
+    assert!(kept.join("project/.claude/settings.json").is_file());
+    assert!(kept.join("notes.txt").is_file());
+}
+
+#[test]
+fn selftest_fails_when_too_little_is_read() {
+    let samples = samples();
+    let inputs = vec![samples.join("docs")];
+    let work = TempDir::new().unwrap();
+    let frames = work.path().join("frames");
+    run(qrx().arg("send").args(&inputs).args(["--qr-version", "6", "--max-frames", "20", "--frames-out"]).arg(&frames));
+    let Some((code, drawn)) = in_terminal(&selftest_command(&inputs, &frames, ""), 80, 24) else {
+        eprintln!("SKIPPED selftest_fails_when_too_little_is_read: no usable `script` command for a pseudo-terminal");
+        return;
+    };
+    let report = json_after_screen(&drawn);
+    assert_eq!(code, 2, "{report}");
+    assert_eq!(report["ok"], false);
+    assert!(report["error"].as_str().unwrap().starts_with("incomplete: source ended with 20 of"), "{report}");
+    assert!(drawn.contains("\x1b[?1049l"), "alternate screen not left");
+}
+
+#[test]
+fn selftest_notices_when_something_else_is_read() {
+    let samples = samples();
+    let work = TempDir::new().unwrap();
+    let frames = work.path().join("frames");
+    run(qrx().arg("send").arg(samples.join("docs/data.csv")).args(["--qr-version", "6", "--frames-out"]).arg(&frames));
+    let inputs = vec![samples.join("docs/notes.txt")];
+    let Some((code, drawn)) = in_terminal(&selftest_command(&inputs, &frames, ""), 80, 24) else {
+        eprintln!("SKIPPED selftest_notices_when_something_else_is_read: no usable `script` command for a pseudo-terminal");
+        return;
+    };
+    let report = json_after_screen(&drawn);
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["ok"], false, "{report}");
+}
+
+#[test]
+fn selftest_needs_a_terminal_and_enough_room() {
+    let samples = samples();
+    let work = TempDir::new().unwrap();
+    let frames = work.path().join("frames");
+    run(qrx().arg("send").arg(samples.join("docs/notes.txt")).args(["--qr-version", "6", "--frames-out"]).arg(&frames));
+    let source = format!("images:{}", frames.display());
+
+    let output = qrx().arg("selftest").arg(samples.join("docs/notes.txt")).args(["--source", &source]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not a terminal"));
+
+    let inputs = vec![samples.join("docs/notes.txt")];
+    let Some((code, drawn)) = in_terminal(&selftest_command(&inputs, &frames, "--qr-version 20"), 80, 24) else {
+        eprintln!("SKIPPED selftest_needs_a_terminal_and_enough_room: no usable `script` command for a pseudo-terminal");
+        return;
+    };
+    assert_eq!(code, 1);
+    assert!(drawn.contains("largest version that fits here is 6"), "{drawn}");
+    assert!(!drawn.contains("\x1b[?1049h"), "should fail before taking over the terminal");
+}
+
+fn have(tool: &str) -> bool {
+    Command::new(tool).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok()
+}
+
+#[test]
+fn video_round_trip() {
+    if !have("ffmpeg") {
+        eprintln!("SKIPPED video_round_trip: ffmpeg not installed");
+        return;
+    }
+    let samples = samples();
+    let work = TempDir::new().unwrap();
+    let (frames, out, video) = (work.path().join("frames"), work.path().join("out"), work.path().join("capture.mp4"));
+    run(qrx()
+        .arg("send")
+        .arg(samples.join("project"))
+        .arg(samples.join("pdfs/invoice.pdf"))
+        .arg("--frames-out")
+        .arg(&frames)
+        .args(["--qr-version", "20", "--px", "6", "--overhead", "1.2"]));
+
+    let encode = |codec: &[&str]| {
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-framerate", "10", "-i"])
+            .arg(frames.join("frame-%06d.png"))
+            .args(codec)
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&video)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    if !encode(&["-c:v", "libx264", "-crf", "26"]) && !encode(&["-c:v", "mpeg4", "-q:v", "5"]) {
+        eprintln!("SKIPPED video_round_trip: ffmpeg has no usable encoder");
+        return;
+    }
+
+    let report = json(&run(qrx()
+        .arg("recv")
+        .arg("-o")
+        .arg(&out)
+        .arg("--source")
+        .arg(format!("video:{}", video.display()))
+        .args(["--json", "--timeout", "120"])));
+    assert_eq!(report["ok"], true, "{report}");
+    run(qrx().arg("verify").arg(samples.join("project")).arg(out.join("project")));
+    run(qrx().arg("verify").arg(samples.join("pdfs/invoice.pdf")).arg(out.join("invoice.pdf")));
+}
+
+#[test]
+fn live_terminal_output_decodes() {
+    use qrx::decode::{QrDecoder, ZxingDecoder};
+    use qrx::recv::Receiver;
+    use qrx::render::parse_ansi_lines;
+
+    let samples = samples();
+    let work = TempDir::new().unwrap();
+    let typescript = work.path().join("typescript");
+    let send = format!(
+        "stty rows 56 cols 120; exec '{}' send '{}' '{}' --qr-version 20 --fps 120 --max-frames 40",
+        env!("CARGO_BIN_EXE_qrx"),
+        samples.join("project").display(),
+        samples.join("docs/notes.txt").display(),
+    );
+    let mut script = Command::new("script");
+    if cfg!(target_os = "macos") {
+        script.arg("-q").arg(&typescript).args(["sh", "-c", &send]);
+    } else {
+        script.args(["-q", "-c", &send]).arg(&typescript);
+    }
+    let status = script.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if !matches!(status, Ok(s) if s.success()) || !typescript.is_file() {
+        eprintln!("SKIPPED live_terminal_output_decodes: no usable `script` command for a pseudo-terminal");
+        return;
+    }
+
+    let screen = String::from_utf8_lossy(&fs::read(&typescript).unwrap()).into_owned();
+    assert!(screen.contains("\x1b[?1049h") && screen.contains("\x1b[?1049l"), "alternate screen not entered and left");
+    assert!(screen.contains("\x1b[?25h"), "cursor not restored");
+
+    const ROW_START: &str = "\x1b[38;5;16;48;5;231m";
+    let mut receiver = Receiver::new();
+    let mut payload = None;
+    let mut frames = 0;
+    for update in screen.split("\x1b[?2026h").skip(1) {
+        let rows: Vec<String> = update
+            .split(ROW_START)
+            .skip(1)
+            .map(|rest| format!("{ROW_START}{}\x1b[0m", rest.split("\x1b[0m").next().unwrap()))
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        frames += 1;
+        assert_eq!(rows.len(), 51, "a v20 code is 51 terminal rows");
+        let grid = parse_ansi_lines(&rows).unwrap();
+        assert!(grid.iter().all(|row| row.len() == 101), "a v20 code is 101 columns");
+        let px = 4u32;
+        let image = image::GrayImage::from_fn(101 * px, grid.len() as u32 * px, |x, y| {
+            image::Luma([if grid[(y / px) as usize][(x / px) as usize] { 0 } else { 255 }])
+        });
+        let codes = ZxingDecoder.decode(&image);
+        assert_eq!(codes.len(), 1, "frame {frames} did not decode");
+        if let (true, Some(done)) = receiver.feed_bytes(&codes[0]) {
+            payload = Some(done);
+            break;
+        }
+    }
+    let payload = payload.unwrap_or_else(|| panic!("transfer incomplete after {frames} terminal frames"));
+
+    let (_, tar) = qrx::protocol::unwrap(&payload, qrx::protocol::MAX_BUNDLE_BYTES).unwrap();
+    let out = work.path().join("out");
+    qrx::bundle::unpack(&tar, &out).unwrap();
+    for (source, name) in [(samples.join("project"), "project"), (samples.join("docs/notes.txt"), "notes.txt")] {
+        let report = qrx::verify::verify(&source, &out.join(name)).unwrap();
+        assert!(report.ok, "{}", report.render());
+    }
+}
+
+fn recv_images(frames: &Path, out: &Path, extra: &[&str]) -> Output {
+    qrx()
+        .arg("recv")
+        .arg("-o")
+        .arg(out)
+        .arg("--source")
+        .arg(format!("images:{}", frames.display()))
+        .arg("--json")
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn receiver_keeps_existing_files_unless_forced() {
+    let work = TempDir::new().unwrap();
+    let (frames, out) = (work.path().join("frames"), work.path().join("out"));
+    let sample = samples().join("docs/notes.txt");
+    run(qrx().arg("send").arg(&sample).arg("--frames-out").arg(&frames));
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("notes.txt"), "mine").unwrap();
+    fs::write(out.join("other.txt"), "untouched").unwrap();
+
+    let refused = recv_images(&frames, &out, &[]);
+    assert_eq!(refused.status.code(), Some(1));
+    let report = json(&refused);
+    assert!(report["error"].as_str().unwrap().contains("notes.txt already exists"), "{report}");
+    assert!(report["error"].as_str().unwrap().contains("--force"), "{report}");
+    assert_eq!(fs::read_to_string(out.join("notes.txt")).unwrap(), "mine");
+
+    let forced = recv_images(&frames, &out, &["--force"]);
+    assert_eq!(forced.status.code(), Some(0), "{}", String::from_utf8_lossy(&forced.stdout));
+    assert_eq!(fs::read(out.join("notes.txt")).unwrap(), fs::read(&sample).unwrap());
+    assert_eq!(fs::read_to_string(out.join("other.txt")).unwrap(), "untouched");
+    let mut names: Vec<_> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["notes.txt", "other.txt"]);
+}
+
+#[test]
+fn transfers_over_the_size_limit_are_refused() {
+    let work = TempDir::new().unwrap();
+    let zeros = work.path().join("zeros.bin");
+    fs::write(&zeros, vec![0u8; 2 * 1024 * 1024]).unwrap();
+    let (frames, out) = (work.path().join("frames"), work.path().join("out"));
+    run(qrx().arg("send").arg(&zeros).arg("--frames-out").arg(&frames));
+
+    let refused = recv_images(&frames, &out, &["--max-size", "1M"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let report = json(&refused);
+    assert!(report["error"].as_str().unwrap().contains("over the 1048576-byte limit"), "{report}");
+    assert!(!out.exists(), "nothing may be written for a refused transfer");
+
+    let accepted = recv_images(&frames, &out, &["--max-size", "4M"]);
+    assert_eq!(accepted.status.code(), Some(0), "{}", String::from_utf8_lossy(&accepted.stdout));
+    assert_eq!(fs::metadata(out.join("zeros.bin")).unwrap().len(), 2 * 1024 * 1024);
+
+    let noise = samples().join("edge/random-256k.bin");
+    let (frames, out) = (work.path().join("noise-frames"), work.path().join("noise-out"));
+    run(qrx().arg("send").arg(&noise).arg("--frames-out").arg(&frames));
+    let refused = recv_images(&frames, &out, &["--max-size", "100K"]);
+    assert_eq!(refused.status.code(), Some(2));
+    let report = json(&refused);
+    assert_eq!(report["packets_needed"], 0);
+    assert!(report["error"].as_str().unwrap().contains("byte limit"), "{report}");
+    assert!(report["refused"].as_str().unwrap().contains("byte limit"), "{report}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn max_size_must_be_a_sensible_size() {
+    for bad in ["0", "5T", "1.5G", "lots", "9G", ""] {
+        let output = qrx().args(["recv", "--source", "images:nowhere", "--max-size", bad]).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "--max-size {bad:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("size must be"), "--max-size {bad:?}");
+    }
+}
+
+#[test]
+fn private_files_stay_private_and_link_inputs_are_followed() {
+    let work = TempDir::new().unwrap();
+    let keys = work.path().join("src/keys");
+    fs::create_dir_all(&keys).unwrap();
+    fs::write(keys.join("id_key"), "secret").unwrap();
+    fs::set_permissions(keys.join("id_key"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(work.path().join("src/release-1.2/bin")).unwrap();
+    fs::write(work.path().join("src/release-1.2/bin/app"), "binary").unwrap();
+    let latest = work.path().join("src/latest");
+    std::os::unix::fs::symlink("release-1.2", &latest).unwrap();
+
+    let (frames, out) = (work.path().join("frames"), work.path().join("out"));
+    run(qrx().arg("send").arg(&keys).arg(&latest).arg("--frames-out").arg(&frames));
+    let received = recv_images(&frames, &out, &[]);
+    assert_eq!(received.status.code(), Some(0), "{}", String::from_utf8_lossy(&received.stdout));
+
+    let mode = |path: PathBuf| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(out.join("keys")), 0o700);
+    assert_eq!(mode(out.join("keys/id_key")), 0o600);
+    assert!(fs::symlink_metadata(out.join("latest")).unwrap().file_type().is_dir());
+    assert_eq!(fs::read_to_string(out.join("latest/bin/app")).unwrap(), "binary");
+    run(qrx().arg("verify").arg(&keys).arg(out.join("keys")));
+    run(qrx().arg("verify").arg(&latest).arg(out.join("latest")));
+
+    fs::set_permissions(out.join("keys/id_key"), fs::Permissions::from_mode(0o644)).unwrap();
+    let widened = qrx().arg("verify").arg(&keys).arg(out.join("keys")).output().unwrap();
+    assert_eq!(widened.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&widened.stdout).contains("permissions widened 600 -> 644"));
+}
+
+#[test]
+fn timeout_fires_while_the_source_is_silent() {
+    if !have("ffmpeg") {
+        eprintln!("SKIPPED timeout_fires_while_the_source_is_silent: ffmpeg not installed");
+        return;
+    }
+    let work = TempDir::new().unwrap();
+    let fifo = work.path().join("silent.mkv");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let started = std::time::Instant::now();
+    let mut receiver = qrx()
+        .arg("recv")
+        .arg("-o")
+        .arg(work.path().join("out"))
+        .arg("--source")
+        .arg(format!("video:{}", fifo.display()))
+        .args(["--json", "--timeout", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut finished = false;
+    for _ in 0..200 {
+        if receiver.try_wait().unwrap().is_some() {
+            finished = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !finished {
+        let _ = receiver.kill();
+    }
+    let took = started.elapsed();
+    let output = receiver.wait_with_output().unwrap();
+    let _ = Command::new("pkill").args(["-f", &format!("ffmpeg.*{}", fifo.display())]).status();
+    assert!(finished, "the receiver ignored --timeout while its source was silent");
+    assert_eq!(output.status.code(), Some(3));
+    assert!(json(&output)["error"].as_str().unwrap().starts_with("timeout"));
+    assert!(took < std::time::Duration::from_secs(8), "took {took:?}");
+    assert!(!work.path().join("out").exists());
+}
