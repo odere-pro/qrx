@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::recv::{self, Ended, RecvStats};
-use crate::send::{self, Prepared, SendOpts, Tick, human_bytes};
+use crate::send::{self, SendOpts, Tick, human_bytes};
 use crate::source::{self, SourceSpec};
 use crate::{bundle, protocol, render, verify};
 
@@ -118,10 +118,8 @@ fn compare(payload: &[u8], inputs: &[PathBuf], out: &Path) -> Result<(usize, Vec
     Ok((identical, differences))
 }
 
-fn default_timeout(opts: &SendOpts, prepared: &Prepared, version: u8) -> Result<f64> {
-    let symbol = send::symbol_size_for(version, opts.ec)? as f64;
-    let needed = (prepared.payload.len() as f64 / symbol).ceil().max(1.0);
-    Ok(30.0 + 4.0 * needed / opts.fps)
+fn default_timeout(opts: &SendOpts, needed: u64) -> f64 {
+    30.0 + 4.0 * needed as f64 / opts.fps
 }
 
 pub fn run(opts: &SelfTestOpts) -> Result<SelfTestResult> {
@@ -131,12 +129,13 @@ pub fn run(opts: &SelfTestOpts) -> Result<SelfTestResult> {
         bail!("selftest compares with files on disk; give it files or folders, not stdin");
     }
     let (version, _, _) = send::live_version(send_opts)?;
+    if opts.timeout.is_some_and(|secs| secs.is_nan() || secs <= 0.0) {
+        bail!("--timeout must be above 0");
+    }
     let prepared = send::prepare(send_opts)?;
-    let timeout = match opts.timeout {
-        Some(secs) if secs.is_nan() || secs <= 0.0 => bail!("--timeout must be above 0"),
-        Some(secs) => secs,
-        None => default_timeout(send_opts, &prepared, version)?,
-    };
+    let symbol = send::symbol_size_for(version, send_opts.ec)?;
+    let needed = (prepared.payload.len() as u64).div_ceil(symbol as u64);
+    let timeout = opts.timeout.unwrap_or_else(|| default_timeout(send_opts, needed));
 
     let spec = match &opts.source {
         Some(spec) => spec.clone(),
@@ -147,17 +146,46 @@ pub fn run(opts: &SelfTestOpts) -> Result<SelfTestResult> {
     {
         eprintln!("opening capture device {index}; if macOS asks for screen recording or camera access, allow it");
     }
-    let mut frames = source::open(&spec)?;
-    let label = frames.label();
+    let mut result = SelfTestResult {
+        ok: false,
+        error: None,
+        roots: prepared.roots.clone(),
+        entries: prepared.entries,
+        bytes: prepared.bundle_bytes,
+        payload_bytes: prepared.payload.len() as u64,
+        source: spec.to_string(),
+        qr_version: version,
+        ec: render::ec_name(send_opts.ec).to_string(),
+        bytes_per_frame: symbol as usize,
+        fps: send_opts.fps,
+        frames_shown: 0,
+        frames_needed: needed,
+        stats: RecvStats::default(),
+        seconds: 0.0,
+        kb_per_s: 0.0,
+        identical: 0,
+        differences: Vec::new(),
+        exit_code: 2,
+    };
+    let deadline = recv::deadline_after(Instant::now(), timeout);
+    let mut frames = match source::open(&spec, Some(deadline)) {
+        Ok(frames) => frames,
+        Err(error) if Instant::now() >= deadline => {
+            result.error = Some(format!("timeout after {timeout} s: {error:#}"));
+            result.exit_code = 3;
+            return Ok(result);
+        }
+        Err(error) => return Err(error),
+    };
+    result.source = frames.label();
 
     let seen = Arc::new(Mutex::new(RecvStats::default()));
     let stop = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout);
     let reader = {
         let (seen, stop, finished) = (seen.clone(), stop.clone(), finished.clone());
         std::thread::spawn(move || {
-            let result = recv::collect(frames.as_mut(), Some(deadline), protocol::MAX_BUNDLE_BYTES, &mut |stats| {
+            let result = recv::collect(frames.as_mut(), Some(deadline), protocol::MAX_BUNDLE_BYTES, &|_| Ok(()), &mut |stats| {
                 *seen.lock().unwrap() = stats.clone();
                 !stop.load(Ordering::SeqCst)
             });
@@ -190,31 +218,20 @@ pub fn run(opts: &SelfTestOpts) -> Result<SelfTestResult> {
     let shown = shown?;
     let collected = collected?;
 
-    let stats = collected.stats;
-    let mut result = SelfTestResult {
-        ok: false,
-        error: None,
-        roots: prepared.roots.clone(),
-        entries: prepared.entries,
-        bytes: prepared.bundle_bytes,
-        payload_bytes: prepared.payload.len() as u64,
-        source: label,
-        qr_version: shown.version,
-        ec: render::ec_name(send_opts.ec).to_string(),
-        bytes_per_frame: shown.symbol_size,
-        fps: send_opts.fps,
-        frames_shown: shown.frames_shown,
-        frames_needed: shown.frames_needed,
-        seconds: collected.seconds,
-        kb_per_s: 0.0,
-        identical: 0,
-        differences: Vec::new(),
-        exit_code: 2,
-        stats,
-    };
+    result.qr_version = shown.version;
+    result.bytes_per_frame = shown.symbol_size;
+    result.frames_shown = shown.frames_shown;
+    result.frames_needed = shown.frames_needed;
+    result.seconds = collected.seconds;
+    result.stats = collected.stats;
     let progress = format!("{} of {} packets", result.stats.packets_unique, result.frames_needed);
     let payload = match collected.ended {
         Ended::Complete(payload) => payload,
+        Ended::Refused(error) => {
+            result.error = Some(format!("{error:#}"));
+            result.exit_code = 1;
+            return Ok(result);
+        }
         Ended::Timeout => {
             result.error = Some(format!("timeout after {timeout:.0} s with {progress}"));
             result.exit_code = 3;

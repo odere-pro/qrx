@@ -35,6 +35,16 @@ impl FromStr for SourceSpec {
     }
 }
 
+impl std::fmt::Display for SourceSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SourceSpec::Camera(index) => write!(f, "camera:{index}"),
+            SourceSpec::Images(dir) => write!(f, "images:{}", dir.display()),
+            SourceSpec::Video(file) => write!(f, "video:{}", file.display()),
+        }
+    }
+}
+
 pub trait FrameSource: Send {
     fn next_frame(&mut self) -> Result<Option<GrayImage>>;
     fn label(&self) -> String;
@@ -45,11 +55,11 @@ pub trait FrameSource: Send {
     }
 }
 
-pub fn open(spec: &SourceSpec) -> Result<Box<dyn FrameSource>> {
+pub fn open(spec: &SourceSpec, deadline: Option<Instant>) -> Result<Box<dyn FrameSource>> {
     Ok(match spec {
         SourceSpec::Images(dir) => Box::new(ImageDirSource::open(dir)?),
         SourceSpec::Video(file) => Box::new(FfmpegSource::video(file)?),
-        SourceSpec::Camera(index) => crate::source::camera::open(*index)?,
+        SourceSpec::Camera(index) => Box::new(FfmpegSource::camera(*index, deadline)?),
     })
 }
 
@@ -272,11 +282,7 @@ impl FfmpegSource {
         }
     }
 
-    pub fn camera(index: u32) -> Result<Self> {
-        Self::camera_with_timeout(index, FIRST_FRAME_TIMEOUT)
-    }
-
-    fn camera_with_timeout(index: u32, timeout: Duration) -> Result<Self> {
+    pub fn camera(index: u32, deadline: Option<Instant>) -> Result<Self> {
         let modes = [
             (Some("1920x1080"), Some("30")),
             (Some("1280x720"), Some("30")),
@@ -287,6 +293,8 @@ impl FfmpegSource {
         for (size, fps) in modes {
             let args = Self::camera_args(index, size, fps)?;
             let mut source = Self::spawn(&args, format!("camera:{index}"), true)?;
+            let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+            let timeout = left.map_or(FIRST_FRAME_TIMEOUT, |left| left.min(FIRST_FRAME_TIMEOUT));
             match source.first_frame(timeout) {
                 FirstFrame::Got(frame) => {
                     source.label = format!("camera:{index} ({}x{})", frame.width(), frame.height());
@@ -298,8 +306,8 @@ impl FfmpegSource {
                 FirstFrame::TimedOut => {
                     source.stop();
                     bail!(
-                        "camera {index} gave no picture within {} s.{}",
-                        timeout.as_secs(),
+                        "camera {index} gave no picture within {:.0} s.{}",
+                        timeout.as_secs_f64(),
                         permission_hint()
                     )
                 }
@@ -459,13 +467,8 @@ pub fn read_pgm(reader: &mut impl BufRead) -> Result<Option<GrayImage>> {
 }
 
 pub mod camera {
-    use super::{FfmpegSource, FrameSource};
     use anyhow::Result;
     use std::process::{Command, Stdio};
-
-    pub fn open(index: u32) -> Result<Box<dyn FrameSource>> {
-        Ok(Box::new(FfmpegSource::camera(index)?))
-    }
 
     pub fn find_screen(listing: &str) -> Option<u32> {
         listing.lines().find_map(|line| {

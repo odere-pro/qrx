@@ -9,11 +9,12 @@ use std::time::{Duration, Instant};
 use crate::bundle::{self, AlreadyExists};
 use crate::decode::{QrDecoder, ZxingDecoder};
 use crate::fountain::{Assembler, Push};
-use crate::protocol::{self, DEFAULT_MAX_BYTES, Frame, OTI_LEN};
+use crate::protocol::{self, DEFAULT_MAX_BYTES, Frame, Meta, OTI_LEN};
 use crate::source::{self, FrameSource, SourceSpec};
 
 const SWITCH_AFTER: u32 = 15;
 const MAX_SESSIONS: usize = 4;
+const LONGEST_SECS: f64 = 1e9;
 
 pub struct RecvOpts {
     pub out: PathBuf,
@@ -145,6 +146,11 @@ impl Receiver {
         (true, self.report_progress())
     }
 
+    pub fn preview(&self) -> Option<(u32, Meta)> {
+        let session = self.sessions.first().filter(|session| session.assembler.unique() > 1)?;
+        Some((session.transfer_id, protocol::peek(&session.assembler.head())?))
+    }
+
     pub fn feed_image(&mut self, image: &GrayImage, decoder: &dyn QrDecoder) -> Option<Vec<u8>> {
         self.stats.frames_seen += 1;
         let mut any_valid = false;
@@ -240,6 +246,7 @@ fn show_progress(stats: &RecvStats, started: Instant) {
 
 pub enum Ended {
     Complete(Vec<u8>),
+    Refused(Error),
     SourceEnded,
     Timeout,
     Stopped,
@@ -249,6 +256,11 @@ pub struct Collected {
     pub ended: Ended,
     pub stats: RecvStats,
     pub seconds: f64,
+}
+
+pub fn deadline_after(started: Instant, secs: f64) -> Instant {
+    let secs = if secs.is_nan() { 0.0 } else { secs.clamp(0.0, LONGEST_SECS) };
+    started + Duration::from_secs_f64(secs)
 }
 
 fn stop_at(deadline: Instant, stop: Box<dyn Fn() + Send>) -> mpsc::Sender<()> {
@@ -266,17 +278,20 @@ pub fn collect(
     frames: &mut dyn FrameSource,
     deadline: Option<Instant>,
     max_bytes: u64,
+    accept: &dyn Fn(&Meta) -> Result<()>,
     after_frame: &mut dyn FnMut(&RecvStats) -> bool,
 ) -> Result<Collected> {
     let decoder = ZxingDecoder;
     let mut receiver = Receiver::with_limit(max_bytes);
     let mut first_valid: Option<Instant> = None;
+    let mut previewed: Option<u32> = None;
     let overdue = || deadline.is_some_and(|d| Instant::now() >= d);
     let _watchdog = deadline.and_then(|d| frames.stopper().map(|stop| stop_at(d, stop)));
     let mut ended = loop {
         if overdue() {
             break Ended::Timeout;
         }
+        let began = Instant::now();
         let image = match frames.next_frame() {
             Ok(Some(image)) => image,
             Ok(None) | Err(_) if overdue() => break Ended::Timeout,
@@ -285,11 +300,17 @@ pub fn collect(
         };
         let done = receiver.feed_image(&image, &decoder);
         if first_valid.is_none() && receiver.stats.frames_decoded > 0 {
-            first_valid = Some(Instant::now());
+            first_valid = Some(began);
         }
         let go_on = after_frame(&receiver.stats);
         if let Some(payload) = done {
             break Ended::Complete(payload);
+        }
+        if let Some((transfer_id, meta)) = receiver.preview().filter(|(id, _)| previewed != Some(*id)) {
+            previewed = Some(transfer_id);
+            if let Err(error) = accept(&meta) {
+                break Ended::Refused(error);
+            }
         }
         if !go_on {
             break Ended::Stopped;
@@ -313,23 +334,37 @@ fn explain(error: &Error) -> String {
 }
 
 pub fn run(opts: &RecvOpts) -> Result<RecvResult> {
+    let started = Instant::now();
+    let deadline = opts.timeout.map(|secs| deadline_after(started, secs));
     source::handle_interrupts();
+    bundle::check_writable(&opts.out)?;
     if let SourceSpec::Camera(index) = &opts.source
         && !opts.json
     {
         eprintln!("opening camera {index}; if macOS asks for camera or screen recording access, allow it");
     }
-    let mut frames = source::open(&opts.source)?;
+    let timeout = |detail: String| format!("timeout after {} s{detail}", opts.timeout.unwrap_or(0.0));
+    let mut frames = match source::open(&opts.source, deadline) {
+        Ok(frames) => frames,
+        Err(error) if deadline.is_some_and(|d| Instant::now() >= d) => {
+            let (label, why) = (opts.source.to_string(), timeout(format!(": {error:#}")));
+            return Ok(RecvResult::failed(opts, label, RecvStats::default(), why, 3));
+        }
+        Err(error) => return Err(error),
+    };
     let label = frames.label();
 
     let progress = !opts.json && std::io::stderr().is_terminal();
     if progress {
         eprintln!("receiving from {label}; Ctrl-C to stop");
     }
-    let started = Instant::now();
-    let deadline = opts.timeout.map(|secs| started + Duration::from_secs_f64(secs.max(0.0)));
+    let accept = |meta: &Meta| {
+        protocol::check_size(meta, opts.max_bytes)?;
+        bundle::check_room(&opts.out, meta.size)?;
+        if opts.force { Ok(()) } else { bundle::refuse_existing(&opts.out, &meta.roots) }
+    };
     let mut last_progress = Instant::now();
-    let collected = collect(frames.as_mut(), deadline, opts.max_bytes, &mut |stats| {
+    let collected = collect(frames.as_mut(), deadline, opts.max_bytes, &accept, &mut |stats| {
         if progress && last_progress.elapsed() >= Duration::from_millis(100) {
             show_progress(stats, started);
             last_progress = Instant::now();
@@ -343,15 +378,12 @@ pub fn run(opts: &RecvOpts) -> Result<RecvResult> {
         }
         eprintln!();
     }
+    let refused = stats.refused.as_ref().map(|why| format!("; refused: {why}")).unwrap_or_default();
     let payload = match ended {
         Ended::Complete(payload) => payload,
-        Ended::Timeout => {
-            let refused = stats.refused.as_ref().map(|why| format!("; refused: {why}")).unwrap_or_default();
-            let error = format!("timeout after {:.0} s{refused}", opts.timeout.unwrap_or(0.0));
-            return Ok(RecvResult::failed(opts, label, stats, error, 3));
-        }
+        Ended::Refused(error) => return Ok(RecvResult::failed(opts, label, stats, explain(&error), 1)),
+        Ended::Timeout => return Ok(RecvResult::failed(opts, label, stats, timeout(refused), 3)),
         Ended::SourceEnded | Ended::Stopped => {
-            let refused = stats.refused.as_ref().map(|why| format!("; refused: {why}")).unwrap_or_default();
             let error = format!(
                 "incomplete: source ended with {} of {} packets{refused}",
                 stats.packets_unique, stats.packets_needed
@@ -567,6 +599,72 @@ mod tests {
         assert_eq!((receiver.restarts, &receiver.stats.refused, receiver.stats.packets_unique), (0, &None, 2));
     }
 
+    struct Frames(FrameMaker, u64);
+
+    impl FrameSource for Frames {
+        fn next_frame(&mut self) -> Result<Option<GrayImage>> {
+            self.1 += 1;
+            Ok(Some(to_image(&self.0.next_qr()?, 3, QUIET)))
+        }
+
+        fn label(&self) -> String {
+            "frames".into()
+        }
+
+        fn is_live(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn unwanted_transfers_are_refused_long_before_they_finish() {
+        let names = ["docs".to_string()];
+        let data = protocol::wrap_named(&payload(200_000), 1, &names, false).unwrap();
+        let maker = FrameMaker::with_transfer_id(&data, 20, EcLevel::L, 1).unwrap();
+        let needed = maker.frames_needed();
+        let mut source = Frames(maker, 0);
+        for _ in 0..100 {
+            source.0.next_frame_bytes();
+        }
+        let accept = |meta: &Meta| {
+            assert_eq!(meta.roots, names);
+            protocol::check_size(meta, 100_000)
+        };
+        let collected = collect(&mut source, None, DEFAULT_MAX_BYTES, &accept, &mut |_| true).unwrap();
+        assert!(matches!(collected.ended, Ended::Refused(_)));
+        assert!(source.1 < 70 && source.1 < needed, "{} of {needed}", source.1);
+    }
+
+    #[test]
+    fn a_single_frame_is_timed_from_before_it_was_read() {
+        struct Slow(Frames);
+        impl FrameSource for Slow {
+            fn next_frame(&mut self) -> Result<Option<GrayImage>> {
+                std::thread::sleep(Duration::from_millis(40));
+                self.0.next_frame()
+            }
+            fn label(&self) -> String {
+                "slow".into()
+            }
+            fn is_live(&self) -> bool {
+                true
+            }
+        }
+        let maker = FrameMaker::new(b"tiny", 10, EcLevel::L).unwrap();
+        let mut source = Slow(Frames(maker, 0));
+        let collected = collect(&mut source, None, DEFAULT_MAX_BYTES, &|_| Ok(()), &mut |_| true).unwrap();
+        assert!(matches!(collected.ended, Ended::Complete(_)));
+        assert!(collected.seconds >= 0.04, "{}", collected.seconds);
+    }
+
+    #[test]
+    fn odd_time_limits_do_not_panic() {
+        let now = Instant::now();
+        for secs in [f64::INFINITY, f64::NAN, -1.0, 1e300, 0.0] {
+            assert!(deadline_after(now, secs) >= now);
+        }
+    }
+
     struct Reel(std::vec::IntoIter<QrMatrix>);
 
     impl FrameSource for Reel {
@@ -584,7 +682,7 @@ mod tests {
     }
 
     fn play(reel: Vec<QrMatrix>) -> Collected {
-        collect(&mut Reel(reel.into_iter()), None, DEFAULT_MAX_BYTES, &mut |_| true).unwrap()
+        collect(&mut Reel(reel.into_iter()), None, DEFAULT_MAX_BYTES, &|_| Ok(()), &mut |_| true).unwrap()
     }
 
     #[test]
@@ -655,13 +753,13 @@ mod tests {
     fn source_that_fails_after_the_deadline_is_a_timeout() {
         let mut slow = Stalls(Duration::from_millis(120));
         let deadline = Instant::now() + Duration::from_millis(30);
-        let collected = collect(&mut slow, Some(deadline), DEFAULT_MAX_BYTES, &mut |_| true).unwrap();
+        let collected = collect(&mut slow, Some(deadline), DEFAULT_MAX_BYTES, &|_| Ok(()), &mut |_| true).unwrap();
         assert!(matches!(collected.ended, Ended::Timeout));
 
         let mut broken = Stalls(Duration::ZERO);
-        assert!(collect(&mut broken, None, DEFAULT_MAX_BYTES, &mut |_| true).is_err());
+        assert!(collect(&mut broken, None, DEFAULT_MAX_BYTES, &|_| Ok(()), &mut |_| true).is_err());
         let later = Instant::now() + Duration::from_secs(60);
-        assert!(collect(&mut broken, Some(later), DEFAULT_MAX_BYTES, &mut |_| true).is_err());
+        assert!(collect(&mut broken, Some(later), DEFAULT_MAX_BYTES, &|_| Ok(()), &mut |_| true).is_err());
     }
 
     #[test]
@@ -697,7 +795,7 @@ mod tests {
         let mut source = Blocks { gate, open: std::sync::Arc::new(std::sync::Mutex::new(Some(hold))) };
         let started = Instant::now();
         let deadline = started + Duration::from_millis(100);
-        let collected = collect(&mut source, Some(deadline), DEFAULT_MAX_BYTES, &mut |_| true).unwrap();
+        let collected = collect(&mut source, Some(deadline), DEFAULT_MAX_BYTES, &|_| Ok(()), &mut |_| true).unwrap();
         assert!(matches!(collected.ended, Ended::Timeout));
         assert!(started.elapsed() < Duration::from_secs(5));
     }
