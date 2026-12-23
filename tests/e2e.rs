@@ -666,7 +666,7 @@ fn transfers_over_the_size_limit_are_refused() {
 fn max_size_must_be_a_sensible_size() {
     for bad in ["0", "5T", "1.5G", "lots", "9G", ""] {
         let output = qrx().args(["recv", "--source", "images:nowhere", "--max-size", bad]).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "--max-size {bad:?}");
+        assert_eq!(output.status.code(), Some(1), "--max-size {bad:?}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("size must be"), "--max-size {bad:?}");
     }
 }
@@ -746,6 +746,25 @@ fn timeout_fires_while_the_source_is_silent() {
 }
 
 #[test]
+fn errors_are_json_when_json_is_asked_for() {
+    let work = TempDir::new().unwrap();
+    let missing = work.path().join("missing");
+    let source = format!("images:{}", missing.display());
+    let commands: [Vec<&str>; 3] = [
+        vec!["recv", "--source", &source, "--json"],
+        vec!["verify", missing.to_str().unwrap(), missing.to_str().unwrap(), "--json"],
+        vec!["sim", missing.to_str().unwrap(), "elsewhere", "--json"],
+    ];
+    for command in commands {
+        let output = qrx().args(&command).current_dir(work.path()).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command:?}");
+        let report = json(&output);
+        assert_eq!(report["ok"], false, "{report}");
+        assert!(report["error"].as_str().unwrap().contains("missing"), "{report}");
+    }
+}
+
+#[test]
 fn deep_folders_need_few_open_files() {
     let work = TempDir::new().unwrap();
     let deep = work.path().join("deep");
@@ -761,4 +780,20 @@ fn deep_folders_need_few_open_files() {
     limited("verify deep out/deep");
     let left: Vec<_> = fs::read_dir(work.path().join("out")).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(left, ["deep"]);
+}
+
+#[test]
+fn a_closed_pipe_is_not_a_crash() {
+    let work = TempDir::new().unwrap();
+    let errors = work.path().join("errors");
+    let sample = samples().join("docs");
+    let frames = work.path().join("frames");
+    for command in [
+        format!("verify '{0}' '{0}'", sample.display()),
+        format!("send '{}' --frames-out '{}'", sample.display(), frames.display()),
+    ] {
+        let shell = format!("'{}' {command} 2>'{}' | true", env!("CARGO_BIN_EXE_qrx"), errors.display());
+        assert!(Command::new("sh").args(["-c", &shell]).status().unwrap().success());
+        assert_eq!(fs::read_to_string(&errors).unwrap(), "", "{command}");
+    }
 }

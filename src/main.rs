@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use qrcode::EcLevel;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -167,10 +168,32 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("size must be 1 byte to 4G, written like 500K, 64M or 1G, got {s:?}"))
 }
 
+fn emit(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+fn report(json: bool, value: &impl serde::Serialize, text: impl FnOnce() -> String) -> Result<()> {
+    emit(&if json { serde_json::to_string_pretty(value)? + "\n" } else { text() })
+}
+
+fn wants_json(command: &Command) -> bool {
+    match command {
+        Command::Send(_) => false,
+        Command::Recv(args) => args.json,
+        Command::Sim(args) => args.json,
+        Command::Verify(args) => args.json,
+        Command::Selftest(args) => args.json,
+    }
+}
+
 fn run(cli: Cli) -> Result<u8> {
     match cli.command {
         Command::Send(args) => {
-            send::run(&SendOpts {
+            let done = send::run(&SendOpts {
                 inputs: args.paths,
                 stdin_name: args.name,
                 fps: args.fps,
@@ -182,6 +205,7 @@ fn run(cli: Cli) -> Result<u8> {
                 px: args.px,
                 max_frames: args.max_frames,
             })?;
+            emit(&done)?;
             Ok(0)
         }
         Command::Selftest(args) => {
@@ -203,16 +227,12 @@ fn run(cli: Cli) -> Result<u8> {
                 keep: args.keep,
                 json: args.json,
             })?;
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
-                print!("{}", result.render());
-            }
+            report(args.json, &result, || result.render())?;
             Ok(result.exit_code)
         }
         Command::Recv(args) => {
             if args.list_cameras {
-                println!("{}", source::camera::list()?);
+                emit(&format!("{}\n", source::camera::list()?))?;
                 return Ok(0);
             }
             let result = recv::run(&RecvOpts {
@@ -223,11 +243,7 @@ fn run(cli: Cli) -> Result<u8> {
                 max_bytes: args.max_size,
                 force: args.force,
             })?;
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
-                print!("{}", result.render());
-            }
+            report(args.json, &result, || result.render())?;
             Ok(result.exit_code)
         }
         Command::Sim(args) => {
@@ -255,38 +271,44 @@ fn run(cli: Cli) -> Result<u8> {
             if args.input == args.output {
                 bail!("input and output folders must differ");
             }
-            let report = sim::run(&args.input, &args.output, &opts)?;
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!(
-                    "{} frames in, {} out ({} dropped, {} duplicated) -> {}",
-                    report.input,
-                    report.output,
-                    report.dropped,
-                    report.duplicated,
+            let done = sim::run(&args.input, &args.output, &opts)?;
+            report(args.json, &done, || {
+                format!(
+                    "{} frames in, {} out ({} dropped, {} duplicated) -> {}\n",
+                    done.input,
+                    done.output,
+                    done.dropped,
+                    done.duplicated,
                     args.output.display()
-                );
-            }
+                )
+            })?;
             Ok(0)
         }
         Command::Verify(args) => {
-            let report = verify::verify(&args.expected, &args.actual)?;
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                print!("{}", report.render());
-            }
-            Ok(if report.ok { 0 } else { 1 })
+            let found = verify::verify(&args.expected, &args.actual)?;
+            report(args.json, &found, || found.render())?;
+            Ok(if found.ok { 0 } else { 1 })
         }
     }
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let _ = error.print();
+            return ExitCode::from(u8::from(error.use_stderr()));
+        }
+    };
+    let json = wants_json(&cli.command);
+    match run(cli) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("qrx: {error:#}");
+            let error = format!("{error:#}");
+            if json {
+                let _ = emit(&format!("{:#}\n", serde_json::json!({ "ok": false, "error": error })));
+            }
+            let _ = writeln!(std::io::stderr(), "qrx: {error}");
             ExitCode::from(1)
         }
     }
