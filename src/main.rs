@@ -50,7 +50,7 @@ struct SelftestArgs {
     source: Option<SourceSpec>,
     #[arg(long, value_name = "SEC", help = "Give up after this many seconds [default: four passes plus 30]")]
     timeout: Option<f64>,
-    #[arg(long, value_name = "DIR", help = "Keep the files read back in this folder")]
+    #[arg(long, value_name = "DIR", help = "Keep the files read back in this folder; refuses names that already exist there")]
     keep: Option<PathBuf>,
     #[arg(long, help = "Print the result as JSON")]
     json: bool,

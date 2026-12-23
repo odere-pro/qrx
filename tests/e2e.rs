@@ -873,6 +873,24 @@ fn used_frame_folders_are_refused() {
 }
 
 #[test]
+fn selftest_keeps_what_is_already_there() {
+    let work = TempDir::new().unwrap();
+    let original = work.path().join("notes.txt");
+    fs::write(&original, "the only copy").unwrap();
+    let frames = work.path().join("frames");
+    run(qrx().arg("send").arg(&original).args(["--qr-version", "6", "--frames-out"]).arg(&frames));
+    let keep = format!("--keep '{}'", work.path().display());
+    let Some((code, drawn)) = in_terminal(&selftest_command(std::slice::from_ref(&original), &frames, &keep), 80, 24) else {
+        eprintln!("SKIPPED selftest_keeps_what_is_already_there: no usable `script` command for a pseudo-terminal");
+        return;
+    };
+    assert_eq!(code, 1, "{drawn}");
+    assert!(drawn.contains("notes.txt already exists"), "{drawn}");
+    assert!(!drawn.contains("\x1b[?1049h"), "should fail before drawing");
+    assert_eq!(fs::read_to_string(&original).unwrap(), "the only copy");
+}
+
+#[test]
 fn piped_input_can_be_shown_live() {
     let shell = format!("sh -c \"printf hello | '{}' send - --name a.txt --fps 60 --max-frames 3\"", env!("CARGO_BIN_EXE_qrx"));
     let Some((code, drawn)) = in_terminal(&shell, 130, 60) else {
