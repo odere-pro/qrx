@@ -5,4 +5,5 @@ pub mod protocol;
 pub mod render;
 pub mod send;
 pub mod sim;
+pub mod source;
 pub mod verify;
