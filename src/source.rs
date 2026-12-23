@@ -1,0 +1,600 @@
+use anyhow::{Context, Result, bail};
+use image::GrayImage;
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once, Weak};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceSpec {
+    Camera(u32),
+    Images(PathBuf),
+    Video(PathBuf),
+}
+
+impl FromStr for SourceSpec {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        if s == "camera" {
+            return Ok(SourceSpec::Camera(0));
+        }
+        if let Some(index) = s.strip_prefix("camera:") {
+            return index.parse().map(SourceSpec::Camera).map_err(|_| format!("bad camera index {index:?}"));
+        }
+        if let Some(dir) = s.strip_prefix("images:") {
+            return Ok(SourceSpec::Images(PathBuf::from(dir)));
+        }
+        if let Some(file) = s.strip_prefix("video:") {
+            return Ok(SourceSpec::Video(PathBuf::from(file)));
+        }
+        Err(format!("source must be camera[:N], images:<dir> or video:<file>, got {s:?}"))
+    }
+}
+
+pub trait FrameSource: Send {
+    fn next_frame(&mut self) -> Result<Option<GrayImage>>;
+    fn label(&self) -> String;
+    fn is_live(&self) -> bool;
+
+    fn stopper(&self) -> Option<Box<dyn Fn() + Send>> {
+        None
+    }
+}
+
+pub fn open(spec: &SourceSpec) -> Result<Box<dyn FrameSource>> {
+    Ok(match spec {
+        SourceSpec::Images(dir) => Box::new(ImageDirSource::open(dir)?),
+        SourceSpec::Video(file) => Box::new(FfmpegSource::video(file)?),
+        SourceSpec::Camera(index) => crate::source::camera::open(*index)?,
+    })
+}
+
+pub struct ImageDirSource {
+    dir: PathBuf,
+    files: Vec<PathBuf>,
+    next: usize,
+}
+
+impl ImageDirSource {
+    pub fn open(dir: &Path) -> Result<Self> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .with_context(|| format!("cannot list {}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif"))
+            })
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            bail!("no image files in {}", dir.display());
+        }
+        Ok(ImageDirSource { dir: dir.to_path_buf(), files, next: 0 })
+    }
+
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+impl FrameSource for ImageDirSource {
+    fn next_frame(&mut self) -> Result<Option<GrayImage>> {
+        let Some(path) = self.files.get(self.next) else {
+            return Ok(None);
+        };
+        self.next += 1;
+        let image = image::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+        Ok(Some(image.into_luma8()))
+    }
+
+    fn label(&self) -> String {
+        format!("images:{} ({} files)", self.dir.display(), self.files.len())
+    }
+
+    fn is_live(&self) -> bool {
+        false
+    }
+}
+
+pub struct FfmpegSource {
+    child: Arc<Mutex<Child>>,
+    reader: BufReader<ChildStdout>,
+    label: String,
+    live: bool,
+    pending: Option<GrayImage>,
+    frames_read: u64,
+    errors: Arc<Mutex<String>>,
+}
+
+impl FfmpegSource {
+    fn spawn(input_args: &[String], label: String, live: bool) -> Result<Self> {
+        let mut child = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+            .args(input_args)
+            .args(["-f", "image2pipe", "-c:v", "pgm", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| match e.kind() {
+                ErrorKind::NotFound => anyhow::anyhow!("ffmpeg is not installed or not on PATH; it is needed for {label}"),
+                _ => anyhow::Error::new(e).context("cannot start ffmpeg"),
+            })?;
+        let stdout = child.stdout.take().context("ffmpeg has no output pipe")?;
+
+        let errors = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let sink = Arc::clone(&errors);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut text = sink.lock().unwrap();
+                    if text.len() < 16 * 1024 {
+                        text.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    }
+                }
+            });
+        }
+        let child = Arc::new(Mutex::new(child));
+        stop_on_interrupt(&child);
+        Ok(FfmpegSource {
+            child,
+            reader: BufReader::with_capacity(1 << 20, stdout),
+            label,
+            live,
+            pending: None,
+            frames_read: 0,
+            errors,
+        })
+    }
+
+    fn failure_text(&mut self) -> String {
+        self.stop();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        self.errors.lock().unwrap().trim().to_string()
+    }
+
+    pub fn video(file: &Path) -> Result<Self> {
+        if !file.exists() || file.is_dir() {
+            bail!("video file {} not found", file.display());
+        }
+        let args = vec!["-i".to_string(), file.to_string_lossy().into_owned()];
+        Self::spawn(&args, format!("video:{}", file.display()), false)
+    }
+
+    fn camera_args(index: u32, size: Option<&str>, fps: Option<&str>) -> Result<Vec<String>> {
+        let (format, device) = if cfg!(target_os = "macos") {
+            ("avfoundation", format!("{index}:none"))
+        } else if cfg!(target_os = "linux") {
+            ("v4l2", format!("/dev/video{index}"))
+        } else {
+            bail!("camera capture through ffmpeg is only set up for macOS and Linux");
+        };
+        let mut args = vec!["-f".to_string(), format.to_string()];
+        if let Some(fps) = fps {
+            args.extend(["-framerate".to_string(), fps.to_string()]);
+        }
+        if let Some(size) = size {
+            args.extend(["-video_size".to_string(), size.to_string()]);
+        }
+        args.extend(["-i".to_string(), device]);
+        Ok(args)
+    }
+
+    fn stop(&mut self) {
+        let mut child = self.child.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn first_frame(&mut self, timeout: Duration) -> FirstFrame {
+        let finished = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let watchdog = {
+            let (finished, timed_out, child) = (finished.clone(), timed_out.clone(), self.child.clone());
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + timeout;
+                while Instant::now() < deadline {
+                    if finished.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if !finished.load(Ordering::SeqCst) {
+                    timed_out.store(true, Ordering::SeqCst);
+                    let _ = child.lock().unwrap().kill();
+                }
+            })
+        };
+        let result = read_pgm(&mut self.reader);
+        finished.store(true, Ordering::SeqCst);
+        let _ = watchdog.join();
+        if timed_out.load(Ordering::SeqCst) {
+            return FirstFrame::TimedOut;
+        }
+        match result {
+            Ok(Some(frame)) => FirstFrame::Got(frame),
+            Ok(None) => FirstFrame::Ended,
+            Err(e) => FirstFrame::Failed(e),
+        }
+    }
+
+    pub fn camera(index: u32) -> Result<Self> {
+        Self::camera_with_timeout(index, FIRST_FRAME_TIMEOUT)
+    }
+
+    fn camera_with_timeout(index: u32, timeout: Duration) -> Result<Self> {
+        let modes = [
+            (Some("1920x1080"), Some("30")),
+            (Some("1280x720"), Some("30")),
+            (None, Some("30")),
+            (None, None),
+        ];
+        let mut last_error = String::new();
+        for (size, fps) in modes {
+            let args = Self::camera_args(index, size, fps)?;
+            let mut source = Self::spawn(&args, format!("camera:{index}"), true)?;
+            match source.first_frame(timeout) {
+                FirstFrame::Got(frame) => {
+                    source.label = format!("camera:{index} ({}x{})", frame.width(), frame.height());
+                    source.pending = Some(frame);
+                    return Ok(source);
+                }
+                FirstFrame::Ended => last_error = source.failure_text(),
+                FirstFrame::Failed(e) => last_error = format!("{e:#}; {}", source.failure_text()),
+                FirstFrame::TimedOut => {
+                    source.stop();
+                    bail!(
+                        "camera {index} gave no picture within {} s.{}",
+                        timeout.as_secs(),
+                        permission_hint()
+                    )
+                }
+            }
+        }
+        bail!(
+            "cannot open camera {index}; see `qrx recv --list-cameras`\nffmpeg said: {last_error}{}",
+            permission_hint()
+        )
+    }
+}
+
+impl FrameSource for FfmpegSource {
+    fn next_frame(&mut self) -> Result<Option<GrayImage>> {
+        if let Some(frame) = self.pending.take() {
+            self.frames_read += 1;
+            return Ok(Some(frame));
+        }
+        match read_pgm(&mut self.reader)? {
+            Some(frame) => {
+                self.frames_read += 1;
+                Ok(Some(frame))
+            }
+            None if self.frames_read == 0 => {
+                let said = self.failure_text();
+                bail!("{} produced no frames{}", self.label, if said.is_empty() { String::new() } else { format!(": {said}") })
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+
+    fn is_live(&self) -> bool {
+        self.live
+    }
+
+    fn stopper(&self) -> Option<Box<dyn Fn() + Send>> {
+        let child = Arc::downgrade(&self.child);
+        Some(Box::new(move || {
+            if let Some(child) = child.upgrade()
+                && let Ok(mut child) = child.try_lock()
+            {
+                let _ = child.kill();
+            }
+        }))
+    }
+}
+
+impl Drop for FfmpegSource {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+static CHILDREN: Mutex<Vec<Weak<Mutex<Child>>>> = Mutex::new(Vec::new());
+static INTERRUPT_HANDLER: Once = Once::new();
+
+fn stop_on_interrupt(child: &Arc<Mutex<Child>>) {
+    INTERRUPT_HANDLER.call_once(|| {
+        let _ = ctrlc::set_handler(|| {
+            let children: Vec<_> = match CHILDREN.lock() {
+                Ok(list) => list.iter().filter_map(Weak::upgrade).collect(),
+                Err(_) => Vec::new(),
+            };
+            for child in children {
+                if let Ok(mut child) = child.try_lock() {
+                    let _ = child.kill();
+                }
+            }
+            crate::send::restore_terminal();
+            eprintln!();
+            std::process::exit(130);
+        });
+    });
+    let mut list = CHILDREN.lock().unwrap();
+    list.retain(|c| c.strong_count() > 0);
+    list.push(Arc::downgrade(child));
+}
+
+pub fn stop_all() {
+    let children: Vec<_> = match CHILDREN.lock() {
+        Ok(list) => list.iter().filter_map(Weak::upgrade).collect(),
+        Err(_) => Vec::new(),
+    };
+    for child in children {
+        if let Ok(mut child) = child.try_lock() {
+            let _ = child.kill();
+        }
+    }
+}
+
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+
+enum FirstFrame {
+    Got(GrayImage),
+    Ended,
+    TimedOut,
+    Failed(anyhow::Error),
+}
+
+fn permission_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "\nmacOS may be waiting for permission. In System Settings > Privacy & Security, allow Camera \
+         (for a camera) or Screen & System Audio Recording (for a screen device) for the app this \
+         terminal runs in, then quit and reopen that app."
+    } else {
+        ""
+    }
+}
+
+fn read_pgm_number(reader: &mut impl BufRead) -> Result<usize> {
+    let mut byte = [0u8; 1];
+    loop {
+        reader.read_exact(&mut byte).context("truncated PGM header")?;
+        match byte[0] {
+            b'#' => {
+                let mut skipped = Vec::new();
+                reader.read_until(b'\n', &mut skipped)?;
+            }
+            b if b.is_ascii_whitespace() => {}
+            _ => break,
+        }
+    }
+    let mut value = 0usize;
+    loop {
+        if !byte[0].is_ascii_digit() {
+            bail!("malformed PGM header");
+        }
+        value = value.checked_mul(10).and_then(|v| v.checked_add((byte[0] - b'0') as usize)).context("PGM size overflow")?;
+        reader.read_exact(&mut byte).context("truncated PGM header")?;
+        if byte[0].is_ascii_whitespace() {
+            return Ok(value);
+        }
+    }
+}
+
+pub fn read_pgm(reader: &mut impl BufRead) -> Result<Option<GrayImage>> {
+    if reader.fill_buf().context("cannot read frame stream")?.is_empty() {
+        return Ok(None);
+    }
+    let mut magic = [0u8; 2];
+    reader.read_exact(&mut magic).context("truncated frame stream")?;
+    if &magic != b"P5" {
+        bail!("frame stream is not PGM");
+    }
+    let width = read_pgm_number(reader)?;
+    let height = read_pgm_number(reader)?;
+    let max = read_pgm_number(reader)?;
+    if max != 255 {
+        bail!("only 8-bit PGM frames are supported, got max value {max}");
+    }
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        bail!("unreasonable frame size {width}x{height}");
+    }
+    let mut pixels = vec![0u8; width * height];
+    reader.read_exact(&mut pixels).context("truncated frame")?;
+    Ok(GrayImage::from_raw(width as u32, height as u32, pixels))
+}
+
+pub mod camera {
+    use super::{FfmpegSource, FrameSource};
+    use anyhow::Result;
+    use std::process::{Command, Stdio};
+
+    pub fn open(index: u32) -> Result<Box<dyn FrameSource>> {
+        Ok(Box::new(FfmpegSource::camera(index)?))
+    }
+
+    pub fn find_screen(listing: &str) -> Option<u32> {
+        listing.lines().find_map(|line| {
+            let (index, name) = line.trim().strip_prefix('[')?.split_once(']')?;
+            name.trim().starts_with("Capture screen").then(|| index.trim().parse().ok())?
+        })
+    }
+
+    pub fn screen() -> Result<u32> {
+        if !cfg!(target_os = "macos") {
+            anyhow::bail!("screen capture is only set up for macOS; pass --source to read something else");
+        }
+        let listing = list()?;
+        find_screen(&listing).ok_or_else(|| {
+            anyhow::anyhow!("no screen-capture device found; `qrx recv --list-cameras` shows what there is:\n{listing}")
+        })
+    }
+
+    pub fn list() -> Result<String> {
+        let args: &[&str] = if cfg!(target_os = "macos") {
+            &["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""]
+        } else if cfg!(target_os = "linux") {
+            &["-hide_banner", "-sources", "v4l2"]
+        } else {
+            anyhow::bail!("camera listing is only set up for macOS and Linux");
+        };
+        let output = Command::new("ffmpeg")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|_| anyhow::anyhow!("ffmpeg is not installed or not on PATH"))?;
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let mut devices = Vec::new();
+        let mut in_video = !cfg!(target_os = "macos");
+        for line in text.lines() {
+            if line.contains("AVFoundation video devices") {
+                in_video = true;
+                continue;
+            }
+            if line.contains("AVFoundation audio devices") {
+                in_video = false;
+                continue;
+            }
+            if in_video {
+                let entry = line.rsplit_once("] [").map(|(_, rest)| format!("[{rest}")).unwrap_or_else(|| line.trim().to_string());
+                if !entry.is_empty() && !entry.contains("Error opening input") && !entry.contains("Input/output error") {
+                    devices.push(entry);
+                }
+            }
+        }
+        if devices.is_empty() {
+            anyhow::bail!("no cameras found");
+        }
+        Ok(devices.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Luma;
+    use std::io::Cursor;
+    use tempfile::tempdir;
+
+    #[test]
+    fn capture_that_never_starts_times_out() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("never");
+        let made = Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
+        let args: Vec<String> =
+            ["-f", "rawvideo", "-pixel_format", "gray", "-video_size", "4x4", "-i", fifo.to_str().unwrap()]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        let Ok(mut source) = FfmpegSource::spawn(&args, "test".to_string(), true) else {
+            eprintln!("SKIPPED capture_that_never_starts_times_out: ffmpeg not installed");
+            return;
+        };
+        if !made {
+            eprintln!("SKIPPED capture_that_never_starts_times_out: mkfifo not available");
+            return;
+        }
+        let started = Instant::now();
+        assert!(matches!(source.first_frame(Duration::from_millis(400)), FirstFrame::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn first_frame_arrives_before_the_timeout() {
+        let args: Vec<String> =
+            ["-f", "lavfi", "-i", "color=c=gray:s=32x24:r=10"].iter().map(|s| s.to_string()).collect();
+        let Ok(mut source) = FfmpegSource::spawn(&args, "test".to_string(), true) else {
+            eprintln!("SKIPPED first_frame_arrives_before_the_timeout: ffmpeg not installed");
+            return;
+        };
+        match source.first_frame(Duration::from_secs(20)) {
+            FirstFrame::Got(frame) => assert_eq!((frame.width(), frame.height()), (32, 24)),
+            _ => panic!("expected a frame from the test source"),
+        }
+        assert!(source.next_frame().unwrap().is_some());
+    }
+
+    #[test]
+    fn finds_the_screen_device_in_a_listing() {
+        let listing = "[0] MacBook Pro Camera\n[1] iPhone Camera\n[6] Capture screen 0\n[7] Capture screen 1";
+        assert_eq!(camera::find_screen(listing), Some(6));
+        assert_eq!(camera::find_screen("[0] FaceTime HD Camera"), None);
+        assert_eq!(camera::find_screen(""), None);
+    }
+
+    #[test]
+    fn source_spec_parses() {
+        assert_eq!("camera".parse::<SourceSpec>().unwrap(), SourceSpec::Camera(0));
+        assert_eq!("camera:2".parse::<SourceSpec>().unwrap(), SourceSpec::Camera(2));
+        assert_eq!("images:/tmp/f".parse::<SourceSpec>().unwrap(), SourceSpec::Images("/tmp/f".into()));
+        assert_eq!("video:a b.mp4".parse::<SourceSpec>().unwrap(), SourceSpec::Video("a b.mp4".into()));
+        assert!("camera:x".parse::<SourceSpec>().is_err());
+        assert!("webcam".parse::<SourceSpec>().is_err());
+    }
+
+    #[test]
+    fn pgm_stream_of_frames() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"P5\n3 2\n255\n");
+        stream.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+        stream.extend_from_slice(b"P5\n# a comment\n2 1\n255\n");
+        stream.extend_from_slice(b"\n ");
+        let mut reader = Cursor::new(stream);
+
+        let first = read_pgm(&mut reader).unwrap().unwrap();
+        assert_eq!((first.width(), first.height()), (3, 2));
+        assert_eq!(first.as_raw(), &[1, 2, 3, 4, 5, 6]);
+        let second = read_pgm(&mut reader).unwrap().unwrap();
+        assert_eq!(second.as_raw(), b"\n ");
+        assert!(read_pgm(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn bad_pgm_is_an_error() {
+        assert!(read_pgm(&mut Cursor::new(b"P6\n1 1\n255\nabc".to_vec())).is_err());
+        assert!(read_pgm(&mut Cursor::new(b"P5\n4 4\n255\nab".to_vec())).is_err());
+        assert!(read_pgm(&mut Cursor::new(b"P5\n1 1\n65535\nab".to_vec())).is_err());
+    }
+
+    #[test]
+    fn image_dir_reads_in_name_order_and_skips_other_files() {
+        let dir = tempdir().unwrap();
+        for (name, shade) in [("frame-000002.png", 20u8), ("frame-000001.png", 10), ("frame-000010.png", 30)] {
+            GrayImage::from_pixel(4, 4, Luma([shade])).save(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("notes.txt"), "not an image").unwrap();
+
+        let mut source = ImageDirSource::open(dir.path()).unwrap();
+        assert_eq!(source.len(), 3);
+        assert!(!source.is_live());
+        let mut shades = Vec::new();
+        while let Some(frame) = source.next_frame().unwrap() {
+            shades.push(frame.get_pixel(0, 0).0[0]);
+        }
+        assert_eq!(shades, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn empty_or_missing_dir_is_an_error() {
+        let dir = tempdir().unwrap();
+        assert!(ImageDirSource::open(dir.path()).is_err());
+        assert!(ImageDirSource::open(&dir.path().join("nope")).is_err());
+    }
+}
