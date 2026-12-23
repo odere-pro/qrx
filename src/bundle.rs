@@ -558,6 +558,10 @@ pub fn unpack_into(tar_bytes: &[u8], out: &Path, replace: bool) -> Result<Vec<St
     finish_before_exit(|| unpack_unless_stopped(tar_bytes, out, replace, &interrupted))
 }
 
+pub(crate) fn unpack_within(tar_bytes: &[u8], out: &Path) -> Result<Vec<String>> {
+    unpack_unless_stopped(tar_bytes, out, false, &interrupted)
+}
+
 fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }

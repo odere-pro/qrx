@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -51,7 +52,7 @@ impl SelfTestResult {
         let what = format!("{names}: {} entries, {}", self.entries, human_bytes(self.bytes));
         let mut out = match &self.error {
             None => format!("self-test PASS  {what}, read back identical\n"),
-            Some(error) => format!("self-test FAILED  {error}\n  sent   {what}\n"),
+            Some(error) => format!("self-test FAILED  {}\n  sent   {what}\n", bundle::printable(error)),
         };
         for line in &self.differences {
             out.push_str(&format!("  {}\n", bundle::printable(line)));
@@ -96,9 +97,12 @@ impl SelfTestResult {
     }
 }
 
-fn compare(payload: &[u8], inputs: &[PathBuf], out: &Path) -> Result<(usize, Vec<String>)> {
+fn compare(sent: &[u8], payload: &[u8], inputs: &[PathBuf], out: &Path) -> Result<(usize, Vec<String>)> {
     let (_, tar) = protocol::unwrap(payload, protocol::MAX_BUNDLE_BYTES)?;
-    let roots = bundle::unpack_into(&tar, out, true)?;
+    if sent != payload {
+        bail!("what was read back is a different transfer; is another qrx code in view?");
+    }
+    let roots = bundle::unpack_within(&tar, out)?;
     if roots.len() != inputs.len() {
         bail!("sent {} top-level entries, read back {}", inputs.len(), roots.len());
     }
@@ -131,6 +135,11 @@ pub fn run(opts: &SelfTestOpts) -> Result<SelfTestResult> {
     let (version, _, _) = send::live_version(send_opts)?;
     if opts.timeout.is_some_and(|secs| secs.is_nan() || secs <= 0.0) {
         bail!("--timeout must be above 0");
+    }
+    if let Some(dir) = &opts.keep {
+        let names: Vec<OsString> = send_opts.inputs.iter().map(|input| bundle::top_level_name(input)).collect::<Result<_>>()?;
+        bundle::refuse_existing(dir, &names)?;
+        bundle::check_writable(dir)?;
     }
     let prepared = send::prepare(send_opts)?;
     let symbol = send::symbol_size_for(version, send_opts.ec)?;
@@ -262,10 +271,16 @@ pub fn run(opts: &SelfTestOpts) -> Result<SelfTestResult> {
             (std::env::temp_dir().join(name), true)
         }
     };
-    let compared = compare(&payload, &send_opts.inputs, &out);
-    if temporary {
-        let _ = std::fs::remove_dir_all(&out);
-    }
+    let compared = bundle::finish_before_exit(|| {
+        let compared = compare(&prepared.payload, &payload, &send_opts.inputs, &out);
+        if temporary
+            && out.exists()
+            && let Err(error) = bundle::remove_tree(&out)
+        {
+            eprintln!("qrx: the copy that was read back is still in {}: {error}", out.display());
+        }
+        compared
+    });
     match compared {
         Ok((identical, differences)) => {
             result.identical = identical;
@@ -366,15 +381,29 @@ mod tests {
 
         let packed = bundle::pack(&inputs).unwrap();
         let payload = protocol::wrap(&packed.tar, packed.entries, true).unwrap();
-        let (identical, differences) = compare(&payload, &inputs, &dir.path().join("out1")).unwrap();
+        let (identical, differences) = compare(&payload, &payload, &inputs, &dir.path().join("out1")).unwrap();
         assert_eq!(differences, Vec::<String>::new());
         assert!(identical >= 4, "{identical}");
 
         fs::write(folder.join("a.txt"), "ALPHA").unwrap();
         fs::write(&file, [9u8]).unwrap();
-        let (_, differences) = compare(&payload, &inputs, &dir.path().join("out2")).unwrap();
+        let (_, differences) = compare(&payload, &payload, &inputs, &dir.path().join("out2")).unwrap();
         assert!(differences.iter().any(|d| d.starts_with("changed  tree/a.txt")), "{differences:?}");
         assert!(differences.iter().any(|d| d.starts_with("changed  single.bin")), "{differences:?}");
+
+        let kept = dir.path().join("out2/single.bin");
+        assert!(compare(&payload, &payload, &inputs, &dir.path().join("out2")).is_err(), "existing files are kept");
+        assert_eq!(fs::read(kept).unwrap(), [1u8, 2, 3]);
+
+        let other = protocol::wrap(&packed.tar, packed.entries, false).unwrap();
+        let err = compare(&other, &payload, &inputs, &dir.path().join("out3")).unwrap_err().to_string();
+        assert!(err.contains("different transfer") && !dir.path().join("out3").exists(), "{err}");
+    }
+
+    #[test]
+    fn error_text_is_escaped() {
+        let text = result(Some("got \u{1b}[2J"), RecvStats::default(), 1).render();
+        assert!(!text.contains('\u{1b}'), "{text:?}");
     }
 
     #[test]
