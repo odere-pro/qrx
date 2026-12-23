@@ -11,6 +11,7 @@ use std::time::Duration;
 use tar::{Archive, Builder, EntryType, Header};
 
 use crate::protocol::MAX_BUNDLE_BYTES;
+use crate::send::human_bytes;
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_UNLISTED_FOLDERS: usize = 10_000;
@@ -423,6 +424,33 @@ pub(crate) fn refuse_existing<S: AsRef<OsStr>>(out: &Path, roots: &[S]) -> Resul
             return Err(AlreadyExists { name: show(root), out: out.to_path_buf() }.into());
         }
     }
+    Ok(())
+}
+
+fn nearest_existing(out: &Path) -> &Path {
+    out.ancestors()
+        .map(|folder| if folder.as_os_str().is_empty() { Path::new(".") } else { folder })
+        .find(|folder| fs::symlink_metadata(folder).is_ok())
+        .unwrap_or(Path::new("."))
+}
+
+pub(crate) fn check_room(out: &Path, bytes: u64) -> Result<()> {
+    let Ok(disk) = rustix::fs::statvfs(nearest_existing(out)) else { return Ok(()) };
+    let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+    if bytes > free {
+        bail!("not enough room in {}: {} needed, {} free", out.display(), human_bytes(bytes), human_bytes(free));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_writable(out: &Path) -> Result<()> {
+    let nearest = nearest_existing(out);
+    if !fs::metadata(nearest).is_ok_and(|meta| meta.is_dir()) {
+        bail!("cannot write to {}: {} is not a folder", out.display(), nearest.display());
+    }
+    let probe = nearest.join(format!(".qrx-check-{}-{:08x}", std::process::id(), rand::random::<u32>()));
+    fs::create_dir(&probe).with_context(|| format!("cannot write to {}", out.display()))?;
+    let _ = fs::remove_dir(&probe);
     Ok(())
 }
 
@@ -1093,6 +1121,35 @@ mod tests {
             let arrived = fs::read_link(out.path().join(format!("tree/{}{number}", "n".repeat(120)))).unwrap();
             assert_eq!(arrived.to_str().unwrap(), *target);
         }
+    }
+
+    #[test]
+    fn unusable_output_folders_are_noticed_before_receiving() {
+        let base = tempdir().unwrap();
+        check_writable(base.path()).unwrap();
+        check_writable(&base.path().join("one/two")).unwrap();
+        assert_eq!(names_in(base.path()), Vec::<String>::new());
+
+        write(&base.path().join("file"), b"");
+        for bad in ["file", "file/below"] {
+            let err = check_writable(&base.path().join(bad)).unwrap_err().to_string();
+            assert!(err.contains("is not a folder"), "{err}");
+        }
+        let locked = base.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let blocked = fs::create_dir(locked.join("probe")).is_err();
+        let result = check_writable(&locked.join("out"));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(result.is_err(), blocked);
+    }
+
+    #[test]
+    fn transfers_that_do_not_fit_on_the_disk_are_noticed() {
+        let base = tempdir().unwrap();
+        check_room(&base.path().join("not/yet/there"), 1).unwrap();
+        let err = check_room(&base.path().join("not/yet/there"), u64::MAX).unwrap_err().to_string();
+        assert!(err.contains("not enough room"), "{err}");
     }
 
     #[test]

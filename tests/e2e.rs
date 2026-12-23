@@ -745,6 +745,48 @@ fn timeout_fires_while_the_source_is_silent() {
     assert!(!work.path().join("out").exists());
 }
 
+fn on_path(tool: &str, script: &str, dir: &Path) -> String {
+    let file = dir.join(tool);
+    fs::write(&file, script).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{}", dir.display(), std::env::var("PATH").unwrap())
+}
+
+const SILENT_FFMPEG: &str = "#!/bin/sh\n[ \"$1\" = -version ] && echo 'ffmpeg version 9.1' && exit\nexec sleep 60\n";
+
+#[test]
+fn timeout_covers_a_camera_that_never_opens() {
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        return;
+    }
+    let work = TempDir::new().unwrap();
+    let path = on_path("ffmpeg", SILENT_FFMPEG, work.path());
+    let started = std::time::Instant::now();
+    let output = qrx()
+        .env("PATH", &path)
+        .args(["recv", "--source", "camera:0", "--json", "--timeout", "1", "-o"])
+        .arg(work.path().join("out"))
+        .output()
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(8), "took {:?}", started.elapsed());
+    assert_eq!(output.status.code(), Some(3), "{}", String::from_utf8_lossy(&output.stderr));
+    let report = json(&output);
+    assert!(report["error"].as_str().unwrap().starts_with("timeout after 1 s"), "{report}");
+    assert_eq!(report["source"], "camera:0");
+
+    let command = format!(
+        "env PATH='{path}' '{}' selftest '{}' --source camera:0 --json --timeout 1",
+        env!("CARGO_BIN_EXE_qrx"),
+        samples().join("docs/notes.txt").display()
+    );
+    let Some((code, drawn)) = in_terminal(&command, 80, 24) else {
+        eprintln!("SKIPPED timeout_covers_a_camera_that_never_opens: no usable `script` command for a pseudo-terminal");
+        return;
+    };
+    assert_eq!(code, 3, "{drawn}");
+    assert!(json_after_screen(&drawn)["error"].as_str().unwrap().starts_with("timeout after 1 s"), "{drawn}");
+}
+
 #[test]
 fn errors_are_json_when_json_is_asked_for() {
     let work = TempDir::new().unwrap();
@@ -762,6 +804,29 @@ fn errors_are_json_when_json_is_asked_for() {
         assert_eq!(report["ok"], false, "{report}");
         assert!(report["error"].as_str().unwrap().contains("missing"), "{report}");
     }
+}
+
+#[test]
+fn unwanted_transfers_stop_early() {
+    let work = TempDir::new().unwrap();
+    let (frames, out) = (work.path().join("frames"), work.path().join("out"));
+    run(qrx().arg("send").arg(samples().join("images")).arg("--frames-out").arg(&frames).args(["--qr-version", "10"]));
+    let total = fs::read_dir(&frames).unwrap().count() as u64;
+    fs::create_dir_all(out.join("images")).unwrap();
+
+    let report = json(&recv_images(&frames, &out, &[]));
+    assert!(report["error"].as_str().unwrap().contains("images already exists"), "{report}");
+    assert!(report["error"].as_str().unwrap().contains("--force"), "{report}");
+    assert!(report["frames_seen"].as_u64().unwrap() < 10 && total > 100, "{report} of {total}");
+
+    let report = json(&recv_images(&frames, &work.path().join("other"), &["--max-size", "10K"]));
+    assert!(report["error"].as_str().is_some(), "{report}");
+    assert!(!work.path().join("other").exists());
+
+    fs::write(work.path().join("file"), "").unwrap();
+    let refused = recv_images(&frames, &work.path().join("file/below"), &[]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(json(&refused)["error"].as_str().unwrap().contains("is not a folder"));
 }
 
 #[test]

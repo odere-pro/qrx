@@ -90,7 +90,7 @@ struct RecvArgs {
     source: SourceSpec,
     #[arg(long, help = "List cameras and exit")]
     list_cameras: bool,
-    #[arg(long, value_name = "SEC", help = "Give up after this many seconds")]
+    #[arg(long, value_name = "SEC", help = "Give up after this many seconds, counting the time to open the source")]
     timeout: Option<f64>,
     #[arg(long, value_name = "SIZE", default_value = "256M", value_parser = parse_size, help = "Largest transfer to accept, unpacked: bytes, or a number with K, M or G, up to 4G")]
     max_size: u64,
