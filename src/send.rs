@@ -122,18 +122,21 @@ pub fn human_bytes(n: u64) -> String {
     }
 }
 
-pub fn run(opts: &SendOpts) -> Result<()> {
+pub fn run(opts: &SendOpts) -> Result<String> {
     if opts.fps.is_nan() || opts.fps <= 0.0 || opts.fps > 240.0 {
         bail!("--fps must be between 0 and 240");
     }
     let prepared = prepare(opts)?;
     match &opts.frames_out {
         Some(dir) => dump_frames(opts, &prepared, dir),
-        None => live(opts, &prepared),
+        None => {
+            live(opts, &prepared)?;
+            Ok(String::new())
+        }
     }
 }
 
-fn dump_frames(opts: &SendOpts, prepared: &Prepared, dir: &PathBuf) -> Result<()> {
+fn dump_frames(opts: &SendOpts, prepared: &Prepared, dir: &PathBuf) -> Result<String> {
     if opts.overhead.is_nan() || opts.overhead < 1.0 {
         bail!("--overhead must be at least 1.0");
     }
@@ -149,16 +152,15 @@ fn dump_frames(opts: &SendOpts, prepared: &Prepared, dir: &PathBuf) -> Result<()
         image.save(&path).with_context(|| format!("cannot write {}", path.display()))?;
     }
 
-    println!(
-        "wrote {count} frames to {} (v{version}-{}, {} bytes/frame, {needed} needed; {} in {} entries -> {} payload)",
+    Ok(format!(
+        "wrote {count} frames to {} (v{version}-{}, {} bytes/frame, {needed} needed; {} in {} entries -> {} payload)\n",
         dir.display(),
         render::ec_name(opts.ec),
         maker.symbol_size(),
         human_bytes(prepared.bundle_bytes),
         prepared.entries,
         human_bytes(prepared.payload.len() as u64),
-    );
-    Ok(())
+    ))
 }
 
 static TERMINAL_TAKEN: AtomicBool = AtomicBool::new(false);
