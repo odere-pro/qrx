@@ -32,7 +32,7 @@ ffmpeg -version
 make check
 ```
 
-`ffmpeg` is needed on the receiving side only. `make check` runs every test and takes about half a minute.
+`ffmpeg` is needed on the receiving side only. `make check` runs every test and takes about a minute.
 
 Terminal settings on the sending side:
 
@@ -119,7 +119,7 @@ To test your own files, or for JSON output, call the binary:
 target/release/qrx selftest ~/work/my-folder notes.pdf --fps 8 --json
 ```
 
-Exit codes: `0` pass, `1` differences or an error, `2` stopped or incomplete, `3` timeout. Add `--keep <dir>` to keep the files read back.
+Exit codes: `0` pass, `1` differences or an error, `2` stopped or incomplete, `3` timeout. Add `--keep <dir>` to keep the files read back; it refuses names that already exist there.
 
 ## A. One machine, screen capture
 
@@ -309,8 +309,10 @@ What to expect:
 For a machine-readable record, run the receiver directly:
 
 ```bash
-target/release/qrx recv -o out/live --json --timeout 300 > result.json
+target/release/qrx recv -o out/live --force --json --timeout 300 > result.json
 ```
+
+`--force` replaces the files that an earlier run left in `out/live`.
 
 `result.json` holds `kb_per_s`, `seconds`, `frames_seen`, `frames_decoded`, `packets_unique`, `packets_needed` and the SHA-256.
 
@@ -323,7 +325,7 @@ target/release/qrx recv -o out/live --json --timeout 300 > result.json
 | Receiver prints nothing after `opening camera N` | macOS has not answered the device request yet | Wait: it gives up after 15 seconds with advice. Ctrl-C stops it at once and stops its `ffmpeg` too. |
 | `ffmpeg is not installed` | ffmpeg missing on the receiver | `brew install ffmpeg` |
 | `frames` rises, `decoded` stays 0 | code not readable | Lower `V` by 5. Move closer so the code fills the picture. Check focus and glare. Set terminal line spacing to 1.0. |
-| `decoded` rises, `packets` stuck | receiver is seeing an old or different transfer | Restart the receiver. It also follows a restarted sender by itself after 15 frames. |
+| `decoded` rises, `packets` stuck | receiver is seeing an old or different transfer | Restart the receiver. It also follows a restarted sender by itself after 15 new frames. |
 | `decoded` much lower than `frames` | frames change faster than the camera can read | Lower `FPS`, or lower `V`. |
 | Stripes or gaps through the code | terminal line spacing above 1.0 | Set it to 1.0 in the terminal's settings. |
 | Self-test: `no code yet in N pictures` and N keeps rising | the terminal is not on the captured display, or is covered | Move the terminal to the main display and keep it uncovered, or pass `SCREEN=camera:N` for the display it is on. Enlarge the font if the code is tiny. |
@@ -333,6 +335,7 @@ target/release/qrx recv -o out/live --json --timeout 300 > result.json
 | `FAIL` from `verify` | the two machines have different samples | Run `make samples` on both. A transfer with a wrong hash is never written, so `FAIL` means the reference differs. |
 | `incomplete: source ended` (video file) | recording too short | Record for longer: at least twice the pass time in the sender's status line. |
 | `FAILED: docs already exists in out/live` | An earlier run left its files in the output folder | Remove the folder, pick another with `-o`, or pass `--force` to replace them |
+| `... already holds N images` | `--frames-out` or `sim` would mix new frames with old ones | Delete that folder, or name another one |
 | `refused: transfer of ... bytes is over the ...-byte limit` | The transfer is larger than the receiver accepts | Pass `--max-size`, for example `--max-size 1G` |
 
 ## Checking without any hardware
