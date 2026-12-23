@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once, Weak};
+use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,12 +139,28 @@ pub struct FfmpegSource {
     errors: Arc<Mutex<String>>,
 }
 
+fn passthrough_flag(version: &str) -> &'static str {
+    let number = version.split_whitespace().nth(2).unwrap_or_default();
+    let mut parts = number.trim_start_matches('n').split(|c: char| !c.is_ascii_digit()).map(|part| part.parse().ok());
+    let (major, minor): (Option<u32>, Option<u32>) = (parts.next().flatten(), parts.next().flatten());
+    if major.is_some_and(|major| (major, minor.unwrap_or(0)) < (5, 1)) { "-vsync" } else { "-fps_mode" }
+}
+
+fn installed_passthrough_flag() -> &'static str {
+    static FLAG: OnceLock<&'static str> = OnceLock::new();
+    FLAG.get_or_init(|| {
+        let output = Command::new("ffmpeg").arg("-version").stdin(Stdio::null()).output();
+        passthrough_flag(&output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default())
+    })
+}
+
 impl FfmpegSource {
     fn spawn(input_args: &[String], label: String, live: bool) -> Result<Self> {
         let mut child = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
             .args(input_args)
-            .args(["-f", "image2pipe", "-c:v", "pgm", "-"])
+            .args([installed_passthrough_flag(), "passthrough"])
+            .args(["-f", "image2pipe", "-c:v", "pgm", "-pix_fmt", "gray", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -638,6 +654,38 @@ mod tests {
         prepare_frame_folder(dir.path()).unwrap();
         std::fs::write(dir.path().join("frame-000001.PNG"), "").unwrap();
         assert!(prepare_frame_folder(dir.path()).unwrap_err().to_string().contains("already holds 1 images"));
+    }
+
+    #[test]
+    fn old_and_new_ffmpeg_get_the_flag_they_know() {
+        for (version, flag) in [
+            ("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021", "-vsync"),
+            ("ffmpeg version 5.0 Copyright", "-vsync"),
+            ("ffmpeg version n5.0.3 Copyright", "-vsync"),
+            ("ffmpeg version 5.1.6-0+deb12u1 Copyright", "-fps_mode"),
+            ("ffmpeg version 9.1 Copyright", "-fps_mode"),
+            ("ffmpeg version N-118000-gabcdef Copyright", "-fps_mode"),
+            ("", "-fps_mode"),
+        ] {
+            assert_eq!(passthrough_flag(version), flag, "{version}");
+        }
+    }
+
+    #[test]
+    fn deep_colour_and_odd_timing_come_through_as_plain_pictures() {
+        let input = "testsrc=s=32x24:r=30:d=0.5,format=yuv420p10le,settb=1/1000000,setpts=N*33333";
+        let args: Vec<String> = ["-f", "lavfi", "-i", input].iter().map(|s| s.to_string()).collect();
+        let Ok(mut source) = FfmpegSource::spawn(&args, "test".to_string(), false) else {
+            eprintln!("SKIPPED deep_colour_and_odd_timing_come_through_as_plain_pictures: ffmpeg not installed");
+            return;
+        };
+        let mut pictures = 0;
+        while let Some(picture) = source.next_frame().unwrap() {
+            assert_eq!((picture.width(), picture.height()), (32, 24));
+            pictures += 1;
+            assert!(pictures <= 15, "pictures were repeated");
+        }
+        assert_eq!(pictures, 15);
     }
 
     #[test]
