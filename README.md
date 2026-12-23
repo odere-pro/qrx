@@ -241,6 +241,8 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `tests/e2e.rs` | end-to-end tests through the binary |
 | `docs/live-test.md` | live test guide |
 | `HANDOVER.md` | project state, first steps on a new machine, open questions |
+| `CLAUDE.md` | instructions Claude Code loads by itself |
+| `.claude/commands/` | `/check` runs the linter and all tests; `/transfer <path>` sends a path through a simulated camera |
 
 ## Limits
 
