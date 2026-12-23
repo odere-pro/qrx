@@ -13,6 +13,7 @@ use crate::protocol::{self, DEFAULT_MAX_BYTES, Frame, OTI_LEN};
 use crate::source::{self, FrameSource, SourceSpec};
 
 const SWITCH_AFTER: u32 = 15;
+const MAX_SESSIONS: usize = 4;
 
 pub struct RecvOpts {
     pub out: PathBuf,
@@ -38,12 +39,14 @@ struct Session {
     transfer_id: u32,
     oti: [u8; OTI_LEN],
     assembler: Assembler,
+    gained: u32,
+    last_seen: u64,
 }
 
 pub struct Receiver {
-    session: Option<Session>,
-    foreign_streak: u32,
+    sessions: Vec<Session>,
     max_transfer: u64,
+    frames: u64,
     pub stats: RecvStats,
     pub restarts: u32,
 }
@@ -61,65 +64,85 @@ impl Receiver {
 
     pub fn with_limit(max_bytes: u64) -> Self {
         Receiver {
-            session: None,
-            foreign_streak: 0,
+            sessions: Vec::new(),
             max_transfer: protocol::transfer_limit(max_bytes),
+            frames: 0,
             stats: RecvStats::default(),
             restarts: 0,
         }
     }
 
-    fn start_session(&mut self, frame: &Frame) -> bool {
-        match Assembler::new(frame.oti, self.max_transfer) {
-            Ok(assembler) => {
-                self.stats.packets_needed = assembler.needed();
-                self.stats.packets_unique = 0;
-                self.stats.refused = None;
-                self.session = Some(Session { transfer_id: frame.transfer_id, oti: frame.oti, assembler });
-                self.foreign_streak = 0;
-                true
-            }
+    fn find_or_start(&mut self, frame: &Frame) -> Option<usize> {
+        if let Some(index) = self.sessions.iter().position(|s| s.transfer_id == frame.transfer_id && s.oti == frame.oti) {
+            return Some(index);
+        }
+        let assembler = match Assembler::new(frame.oti, self.max_transfer) {
+            Ok(assembler) => assembler,
             Err(error) => {
                 self.stats.refused = Some(error.to_string());
-                false
+                return None;
             }
+        };
+        if self.sessions.len() >= MAX_SESSIONS {
+            let others = 1..self.sessions.len();
+            let furthest = others.clone().max_by_key(|&i| self.sessions[i].assembler.unique());
+            let stalest = others.filter(|&i| Some(i) != furthest).min_by_key(|&i| self.sessions[i].last_seen)?;
+            self.sessions.remove(stalest);
         }
+        self.sessions.push(Session { transfer_id: frame.transfer_id, oti: frame.oti, assembler, gained: 0, last_seen: 0 });
+        Some(self.sessions.len() - 1)
+    }
+
+    fn follow(&mut self, index: usize) -> bool {
+        if index == 0 {
+            self.sessions.iter_mut().for_each(|session| session.gained = 0);
+            self.stats.refused = None;
+            return true;
+        }
+        self.sessions[index].gained += 1;
+        if self.sessions[index].gained < SWITCH_AFTER {
+            return false;
+        }
+        self.switch_to(index);
+        true
+    }
+
+    fn switch_to(&mut self, index: usize) {
+        self.sessions.swap(0, index);
+        self.sessions.iter_mut().for_each(|session| session.gained = 0);
+        self.restarts += 1;
+    }
+
+    fn report_progress(&mut self) -> Option<Vec<u8>> {
+        let assembler = &mut self.sessions.first_mut()?.assembler;
+        self.stats.packets_needed = assembler.needed();
+        self.stats.packets_unique = assembler.have();
+        assembler.take_result()
+    }
+
+    fn finished_elsewhere(&mut self) -> Option<Vec<u8>> {
+        let followed = self.sessions.first()?.assembler.unique();
+        let index = (1..self.sessions.len())
+            .filter(|&i| self.sessions[i].assembler.is_complete() && self.sessions[i].assembler.unique() > followed)
+            .max_by_key(|&i| self.sessions[i].last_seen)?;
+        self.switch_to(index);
+        self.report_progress()
     }
 
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> (bool, Option<Vec<u8>>) {
-        let Ok(frame) = Frame::parse(bytes) else {
+        let accepted = Frame::parse(bytes).ok().and_then(|frame| {
+            let index = self.find_or_start(&frame)?;
+            self.frames += 1;
+            self.sessions[index].last_seen = self.frames;
+            let outcome = self.sessions[index].assembler.push(&frame.packet).ok()?;
+            let followed = if outcome == Push::Duplicate { index == 0 } else { self.follow(index) };
+            followed.then_some(())
+        });
+        if accepted.is_none() {
             self.stats.codes_rejected += 1;
             return (false, None);
-        };
-
-        let ours = self.session.as_ref().is_some_and(|s| s.transfer_id == frame.transfer_id && s.oti == frame.oti);
-        if !ours {
-            if self.session.is_some() {
-                self.foreign_streak += 1;
-                if self.foreign_streak < SWITCH_AFTER {
-                    self.stats.codes_rejected += 1;
-                    return (false, None);
-                }
-                self.restarts += 1;
-            }
-            if !self.start_session(&frame) {
-                self.stats.codes_rejected += 1;
-                return (false, None);
-            }
         }
-        self.foreign_streak = 0;
-
-        let session = self.session.as_mut().expect("session exists");
-        let outcome = session.assembler.push(&frame.packet);
-        self.stats.packets_unique = session.assembler.have();
-        match outcome {
-            Ok(Push::Complete) => (true, session.assembler.take_result()),
-            Ok(_) => (true, None),
-            Err(_) => {
-                self.stats.codes_rejected += 1;
-                (false, None)
-            }
-        }
+        (true, self.report_progress())
     }
 
     pub fn feed_image(&mut self, image: &GrayImage, decoder: &dyn QrDecoder) -> Option<Vec<u8>> {
@@ -250,7 +273,7 @@ pub fn collect(
     let mut first_valid: Option<Instant> = None;
     let overdue = || deadline.is_some_and(|d| Instant::now() >= d);
     let _watchdog = deadline.and_then(|d| frames.stopper().map(|stop| stop_at(d, stop)));
-    let ended = loop {
+    let mut ended = loop {
         if overdue() {
             break Ended::Timeout;
         }
@@ -272,6 +295,11 @@ pub fn collect(
             break Ended::Stopped;
         }
     };
+    if matches!(ended, Ended::SourceEnded | Ended::Timeout)
+        && let Some(payload) = receiver.finished_elsewhere()
+    {
+        ended = Ended::Complete(payload);
+    }
     Ok(Collected {
         ended,
         stats: receiver.stats,
@@ -361,7 +389,7 @@ pub fn run(opts: &RecvOpts) -> Result<RecvResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{QUIET, to_image};
+    use crate::render::{QUIET, QrMatrix, to_image};
     use crate::send::FrameMaker;
     use qrcode::EcLevel;
 
@@ -462,6 +490,148 @@ mod tests {
         }
         assert_eq!(result.unwrap(), second);
         assert_eq!(receiver.restarts, 1);
+    }
+
+    #[test]
+    fn a_still_picture_of_another_transfer_changes_nothing() {
+        let data = payload(20_000);
+        let mut ours = FrameMaker::with_transfer_id(&data, 20, EcLevel::L, 1).unwrap();
+        let still = FrameMaker::with_transfer_id(&payload(9000), 20, EcLevel::L, 2).unwrap().next_frame_bytes();
+        let tiny = FrameMaker::with_transfer_id(b"one frame is enough", 20, EcLevel::L, 3).unwrap().next_frame_bytes();
+        let mut receiver = Receiver::new();
+        for _ in 0..ours.frames_needed() - 1 {
+            assert!(receiver.feed_bytes(&ours.next_frame_bytes()).0);
+        }
+        for _ in 0..SWITCH_AFTER * 4 {
+            assert_eq!(receiver.feed_bytes(&still), (false, None));
+            assert_eq!(receiver.feed_bytes(&tiny), (false, None));
+        }
+        assert_eq!(receiver.stats.packets_unique, ours.frames_needed() - 1);
+        assert_eq!(receiver.feed_bytes(&ours.next_frame_bytes()), (true, Some(data)));
+        assert_eq!(receiver.restarts, 0);
+    }
+
+    #[test]
+    fn a_still_picture_seen_first_does_not_block_the_transfer() {
+        let still = FrameMaker::with_transfer_id(&payload(9000), 20, EcLevel::L, 2).unwrap().next_frame_bytes();
+        for data in [payload(20_000), b"small".to_vec()] {
+            let mut ours = FrameMaker::with_transfer_id(&data, 20, EcLevel::L, 1).unwrap();
+            let mut receiver = Receiver::new();
+            let mut result = None;
+            for _ in 0..ours.frames_needed() + SWITCH_AFTER as u64 + 5 {
+                receiver.feed_bytes(&still);
+                if let (_, Some(done)) = receiver.feed_bytes(&ours.next_frame_bytes()) {
+                    result = Some(done);
+                    break;
+                }
+            }
+            assert_eq!(result.unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn progress_survives_a_detour_to_another_transfer() {
+        let data = payload(60_000);
+        let mut ours = FrameMaker::with_transfer_id(&data, 20, EcLevel::L, 1).unwrap();
+        let mut receiver = Receiver::new();
+        for _ in 0..50 {
+            receiver.feed_bytes(&ours.next_frame_bytes());
+        }
+        for id in 10..20 {
+            let mut other = FrameMaker::with_transfer_id(&payload(90_000), 20, EcLevel::L, id).unwrap();
+            for _ in 0..SWITCH_AFTER + 5 {
+                receiver.feed_bytes(&other.next_frame_bytes());
+            }
+        }
+        assert!(receiver.sessions.len() <= MAX_SESSIONS);
+        let mut result = None;
+        for _ in 0..ours.frames_needed() - 50 + 5 {
+            if let (_, Some(done)) = receiver.feed_bytes(&ours.next_frame_bytes()) {
+                result = Some(done);
+                break;
+            }
+        }
+        assert_eq!(result.unwrap(), data);
+    }
+
+    #[test]
+    fn frames_that_are_too_large_leave_a_healthy_transfer_alone() {
+        let mut ours = FrameMaker::with_transfer_id(&payload(50_000), 20, EcLevel::L, 1).unwrap();
+        let mut huge = FrameMaker::with_transfer_id(&payload(300_000), 20, EcLevel::L, 2).unwrap();
+        let mut receiver = Receiver::with_limit(100_000);
+        receiver.feed_bytes(&ours.next_frame_bytes());
+        for _ in 0..SWITCH_AFTER * 2 {
+            receiver.feed_bytes(&huge.next_frame_bytes());
+        }
+        assert!(receiver.feed_bytes(&ours.next_frame_bytes()).0);
+        assert_eq!((receiver.restarts, &receiver.stats.refused, receiver.stats.packets_unique), (0, &None, 2));
+    }
+
+    struct Reel(std::vec::IntoIter<QrMatrix>);
+
+    impl FrameSource for Reel {
+        fn next_frame(&mut self) -> Result<Option<GrayImage>> {
+            Ok(self.0.next().map(|qr| to_image(&qr, 3, QUIET)))
+        }
+
+        fn label(&self) -> String {
+            "reel".into()
+        }
+
+        fn is_live(&self) -> bool {
+            false
+        }
+    }
+
+    fn play(reel: Vec<QrMatrix>) -> Collected {
+        collect(&mut Reel(reel.into_iter()), None, DEFAULT_MAX_BYTES, &mut |_| true).unwrap()
+    }
+
+    #[test]
+    fn a_finished_transfer_counts_even_when_another_code_came_first() {
+        let data = payload(4000);
+        let mut other = FrameMaker::with_transfer_id(&payload(9000), 20, EcLevel::L, 2).unwrap();
+        let mut ours = FrameMaker::with_transfer_id(&data, 20, EcLevel::L, 1).unwrap();
+        let mut reel = vec![other.next_qr().unwrap()];
+        reel.extend((0..ours.frames_needed() + 1).map(|_| ours.next_qr().unwrap()));
+        assert!(reel.len() < SWITCH_AFTER as usize);
+        let collected = play(reel);
+        assert!(matches!(&collected.ended, Ended::Complete(got) if *got == data));
+        assert_eq!(collected.stats.packets_unique, ours.frames_needed());
+        assert_eq!(collected.stats.packets_needed, ours.frames_needed());
+    }
+
+    #[test]
+    fn a_tiny_foreign_code_does_not_stand_in_for_an_unfinished_transfer() {
+        let mut ours = FrameMaker::with_transfer_id(&payload(9000), 20, EcLevel::L, 1).unwrap();
+        let mut tiny = FrameMaker::with_transfer_id(b"one frame is enough", 20, EcLevel::L, 2).unwrap();
+        let reel = vec![ours.next_qr().unwrap(), ours.next_qr().unwrap(), tiny.next_qr().unwrap()];
+        let collected = play(reel);
+        assert!(matches!(collected.ended, Ended::SourceEnded));
+        assert_eq!(collected.stats.packets_unique, 2);
+    }
+
+    #[test]
+    fn leftovers_of_restarts_and_a_still_picture_do_not_block_the_live_code() {
+        let data = payload(20_000);
+        let mut receiver = Receiver::new();
+        for id in 10..14 {
+            let mut stale = FrameMaker::with_transfer_id(&payload(9000), 20, EcLevel::L, id).unwrap();
+            for _ in 0..3 {
+                receiver.feed_bytes(&stale.next_frame_bytes());
+            }
+        }
+        let still = FrameMaker::with_transfer_id(&payload(9000), 20, EcLevel::L, 2).unwrap().next_frame_bytes();
+        let mut ours = FrameMaker::with_transfer_id(&data, 20, EcLevel::L, 1).unwrap();
+        let mut result = None;
+        for _ in 0..ours.frames_needed() + SWITCH_AFTER as u64 + 5 {
+            receiver.feed_bytes(&still);
+            if let (_, Some(done)) = receiver.feed_bytes(&ours.next_frame_bytes()) {
+                result = Some(done);
+                break;
+            }
+        }
+        assert_eq!(result.expect("the live transfer never finished"), data);
     }
 
     struct Stalls(Duration);
