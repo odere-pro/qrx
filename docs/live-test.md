@@ -1,0 +1,366 @@
+# Live test guide
+
+How to run a real transfer and check the result. Five ways, from least to most equipment:
+
+| Option | Needs | Uses a camera |
+|---|---|---|
+| [Self-test](#self-test-one-command) | one Mac, one terminal | no |
+| [A. Screen capture](#a-one-machine-screen-capture) | one Mac, two terminal windows | no |
+| [B. Screen recording file](#b-one-machine-screen-recording-file) | one Mac | no |
+| [C. iPhone as the camera](#c-one-mac-with-an-iphone-as-the-camera) | one Mac and an iPhone | yes |
+| [D. Two machines](#d-two-machines) | two computers, one with a camera | yes |
+
+The self-test, A and B prove the whole chain on a perfect picture. C and D measure what a real camera achieves.
+
+> **Status.** The pipeline is tested without hardware (`make check`), including the live sender's terminal output and video-file input. The self-test's own logic is tested with stored frames in place of the screen. None of the options below has been run against a real camera or screen capture yet. If a step does not behave as written, see [Troubleshooting](#troubleshooting).
+
+## Before you start
+
+Build the binary:
+
+```bash
+make build
+```
+
+Check the tools are in place:
+
+```bash
+ffmpeg -version
+```
+
+```bash
+make check
+```
+
+`ffmpeg` is needed on the receiving side only. `make check` runs every test and takes about half a minute.
+
+Terminal settings on the sending side:
+
+- **Line spacing 1.0.** Anything larger leaves gaps through the code.
+- **Dark or light theme, either works.** The code is drawn in fixed black on white.
+- **Window size sets the code size.** A smaller font or a larger window fits a larger QR version.
+
+Check the window is big enough before you start. This prints rows, then columns:
+
+```bash
+stty size
+```
+
+| QR version | Columns | Rows | Bytes per frame |
+|---|---:|---:|---:|
+| 6 | 45 | 24 | 104 |
+| 10 | 61 | 32 | 240 |
+| 15 | 81 | 42 | 488 |
+| 20 | 101 | 52 | 832 |
+| 25 | 121 | 62 | 1 248 |
+| 30 | 141 | 72 | 1 704 |
+| 40 | 181 | 92 | 2 928 |
+
+The commands below use `V=15`, a safe start for a camera, which needs 81 x 42. A default 80 x 24 window fits only version 6. If you cannot enlarge the window, leave `V=` out: the sender then picks the largest version that fits.
+
+## Pick a sample
+
+Each `make` command below takes `S=<sample>`, a path inside `samples/`, or `S=all` for the whole folder.
+
+| `S=` | Contents | Payload | Frames at v20 | Time at 10 fps |
+|---|---|---:|---:|---:|
+| `project` | small repo with `.claude`, `.env`, `.github` | 1.8 KB | 3 | under 1 s |
+| `pdfs` | two PDFs | 4.9 KB | 6 | under 1 s |
+| `docs` | Markdown, DOCX, CSV, JSON, YAML | 9.7 KB | 12 | 1 s |
+| `archives` | ZIP and tar.gz | 46.2 KB | 57 | 6 s |
+| `images` | PNG, JPEG, SVG, GIF | 87.5 KB | 108 | 11 s |
+| `edge/random-256k.bin` | random bytes | 256.7 KB | 316 | 32 s |
+| `all` | everything | 406.4 KB | 501 | 50 s |
+
+Times are the minimum, on a channel that loses nothing. Start with `docs` to see it work. Use `edge/random-256k.bin` or `all` to measure speed: they run long enough for a steady figure.
+
+## Self-test, one command
+
+The sender draws the code in this terminal, the same program reads the screen, and when everything has arrived it stops and compares what it read with the files on disk. No second window, and it works in a small one: an 80 x 24 terminal uses QR version 6.
+
+```bash
+make selftest S=docs FPS=8
+```
+
+Keep the terminal fully visible on the main display until it finishes. The status line under the code shows the reader's progress, for example `read 41/96 packets`. `q` stops early.
+
+The first time, macOS asks to allow **Screen & System Audio Recording** for the app the terminal runs in. Allow it, quit and reopen that app, and run the command again. If no prompt appears, the command gives up after 15 seconds and says so; add the app by hand under System Settings > Privacy & Security > Screen & System Audio Recording.
+
+The result:
+
+```
+self-test PASS  docs: 7 entries, 37.0 KB, read back identical
+  shown  v6-L, 104 B/frame at 8 fps (0.8 KB/s on screen); 131 frames, 96 needed
+  read   camera:6 (3456x2234): 402 pictures, 371 with a valid frame, 96 of 96 packets
+  speed  12.4 s, 0.8 KB/s
+```
+
+| Line | Meaning |
+|---|---|
+| `PASS` | every path, size, SHA-256 and permission read back matches the files sent, dot files included |
+| `shown` | QR version, data per frame, frame rate, frames drawn and the minimum a reader needs |
+| `read` | the capture device and its picture size, pictures taken, pictures holding a valid frame, packets collected |
+| `speed` | time from the first frame read to the last, and payload bytes per second |
+
+On failure the first line says why (`timeout`, `stopped`, or which entries differ) and a `hint` line says what to try.
+
+Options, all optional:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `S=` | sample to send, or `all` | `project` |
+| `V=` | QR version | largest that fits the window |
+| `FPS=` | frames per second | 10 |
+| `SCREEN=camera:N` | read another device: a second display, or a camera pointed at the screen | the main display |
+
+To test your own files, or for JSON output, call the binary:
+
+```bash
+target/release/qrx selftest ~/work/my-folder notes.pdf --fps 8 --json
+```
+
+Exit codes: `0` pass, `1` differences or an error, `2` stopped or incomplete, `3` timeout. Add `--keep <dir>` to keep the files read back.
+
+## A. One machine, screen capture
+
+The receiver reads the screen itself, so there is no camera and no focus or glare to deal with.
+
+1. Find the screen device number:
+
+   ```bash
+   target/release/qrx recv --list-cameras
+   ```
+
+   Look for `Capture screen 0` and note the number in front of it, for example `[6]`.
+
+2. Open two terminal windows or tabs. The sender's must stay fully visible on screen for the whole transfer. The receiver's does not need to be visible, as long as it does not cover the code.
+
+3. In the first window, start the sender:
+
+   ```bash
+   make live-send S=docs V=15 FPS=8
+   ```
+
+4. In the second window, start the receiver with the number from step 1:
+
+   ```bash
+   make live-recv S=docs SRC=camera:6
+   ```
+
+5. The first time, macOS asks to allow **Screen & System Audio Recording** for the app the terminal runs in. Allow it, quit and reopen that app, and repeat steps 3 and 4. If no prompt appears, the receiver gives up after 15 seconds with `camera 6 gave no picture`; add the app by hand under System Settings > Privacy & Security > Screen & System Audio Recording.
+
+6. The receiver stops by itself and prints `PASS`. Stop the sender with `q`.
+
+## B. One machine, screen recording file
+
+No live capture and no permission for the terminal: record the screen to a file, then feed the file to the receiver.
+
+1. Start the sender:
+
+   ```bash
+   make live-send S=docs V=15 FPS=8
+   ```
+
+2. Press `Cmd+Shift+5`, choose **Record Selected Portion**, drag the frame around the code, and record. For `docs` at these settings 10 seconds is plenty; in general record for twice the time shown in the sender's status line.
+
+3. Stop the recording from the menu bar and stop the sender with `q`. The recording lands on the Desktop as a `.mov` file.
+
+4. Receive from the file and verify:
+
+   ```bash
+   target/release/qrx recv -o out/live --source "video:$HOME/Desktop/<recording name>.mov"
+   ```
+
+   ```bash
+   target/release/qrx verify samples/docs out/live/docs
+   ```
+
+The same works for a phone video of the screen: record, move the file to the computer, and pass it as `video:<file>`.
+
+## C. One Mac with an iPhone as the camera
+
+Continuity Camera makes the iPhone a camera of the Mac, so a single Mac can film its own screen.
+
+1. Put the iPhone on a stand facing the Mac's screen, about 30–40 cm away, with the sender's window filling most of the picture.
+
+2. Find the iPhone's device number:
+
+   ```bash
+   target/release/qrx recv --list-cameras
+   ```
+
+   Look for `iPhone Camera`, for example `[1]`.
+
+3. Start the sender in one terminal window:
+
+   ```bash
+   make live-send S=docs V=15 FPS=8
+   ```
+
+4. Start the receiver in another:
+
+   ```bash
+   make live-recv S=docs SRC=camera:1
+   ```
+
+5. The first time, macOS asks to allow **Camera** for the terminal app. Allow it, restart the terminal app, and repeat.
+
+## D. Two machines
+
+Both machines need this repository built, so the receiver can compare against its own copy of the sample.
+
+1. On the sending machine:
+
+   ```bash
+   make live-send S=docs V=15 FPS=8
+   ```
+
+2. Point the receiving machine's camera at the sender's screen. Fill the picture with the code, keep it sharp, avoid reflections. Raise the sender's screen brightness.
+
+3. On the receiving machine:
+
+   ```bash
+   make live-recv S=docs
+   ```
+
+   Add `SRC=camera:N` to use a camera other than the default; `target/release/qrx recv --list-cameras` shows the numbers.
+
+4. The receiver stops by itself and prints `PASS`. Stop the sender with `q`.
+
+To send your own files instead of a sample, call the binary directly and compare with `verify` afterwards if both sides have the original:
+
+```bash
+target/release/qrx send ~/work/my-folder notes.pdf
+```
+
+```bash
+target/release/qrx recv -o received/
+```
+
+## Reading the output
+
+The sender's status line, under the code:
+
+```
+v15-L 488 B/frame x 8 fps = 3.8 KB/s | 9.7 KB in 21 frames (~3 s) | frame 63 (3.0x) | q quits
+```
+
+| Part | Meaning |
+|---|---|
+| `v15-L` | QR version and error-correction level in use |
+| `488 B/frame x 8 fps = 3.8 KB/s` | data per frame, frame rate, and the rate on screen |
+| `9.7 KB in 21 frames (~3 s)` | payload size, frames a receiver needs at minimum, time for one pass |
+| `frame 63 (3.0x)` | frames shown so far, as a multiple of the minimum |
+
+The receiver while running:
+
+```
+frames 62 | decoded 55 | packets 14/21 (66%) | 2 s
+```
+
+| Part | Meaning |
+|---|---|
+| `frames` | pictures taken from the camera |
+| `decoded` | pictures in which a valid qrx frame was read |
+| `packets 14/21` | distinct useful packets held, of those needed |
+
+`decoded` close to `frames` means the picture is good. `decoded` far below `frames` means the code is too dense, out of focus, too small in the picture, or changing too fast. Many pictures show the same frame, so `decoded` is normally several times larger than `packets`.
+
+The result:
+
+```
+received docs (7 entries, 37888 bytes) into out/live
+76 of 88 frames decoded, 21 of 21 packets; 2.9 s, 3.3 KB/s
+sha256 5f1c…
+PASS  6 entries identical
+```
+
+`KB/s` is payload bytes divided by the time from the first decoded frame to completion. `PASS` comes from `verify`: every path, size, SHA-256 and executable bit matches the local sample, dot files included. `FAIL` lists each missing, extra or changed entry.
+
+## Measuring speed
+
+Use a sample long enough to give a steady figure, and change one setting at a time:
+
+```bash
+make live-send S=edge/random-256k.bin V=15 FPS=8
+```
+
+```bash
+make live-recv S=edge/random-256k.bin
+```
+
+A grid to fill in, KB/s as reported by the receiver:
+
+| | 5 fps | 10 fps | 15 fps | 20 fps | 30 fps |
+|---|---|---|---|---|---|
+| **v10** | | | | | |
+| **v15** | | | | | |
+| **v20** | | | | | |
+| **v25** | | | | | |
+| **v30** | | | | | |
+
+What to expect:
+
+- **Screen capture (A, B)** should come close to the sender's on-screen rate at any setting the terminal can draw.
+- **A camera (C, D)** reads low versions at high frame rates and high versions at low frame rates. The best rate is usually somewhere in the middle.
+- **Above half the camera's frame rate**, some frames are never seen. That costs time, never correctness.
+- **A version that does not decode at all** gives `decoded 0`. Go down five versions and try again.
+
+For a machine-readable record, run the receiver directly:
+
+```bash
+target/release/qrx recv -o out/live --json --timeout 300 > result.json
+```
+
+`result.json` holds `kb_per_s`, `seconds`, `frames_seen`, `frames_decoded`, `packets_unique`, `packets_needed` and the SHA-256.
+
+## Troubleshooting
+
+| What you see | Likely cause | What to do |
+|---|---|---|
+| `camera N gave no picture within 15 s` | macOS is holding the device back until permission is given | In System Settings > Privacy & Security, allow Screen & System Audio Recording (screen device) or Camera for the app the terminal runs in. Quit and reopen that app. |
+| `cannot open camera N` | wrong number, or no permission | Run `recv --list-cameras`. Allow Camera (or Screen & System Audio Recording) for the terminal app in System Settings > Privacy & Security, then restart the terminal app. |
+| Receiver prints nothing after `opening camera N` | macOS has not answered the device request yet | Wait: it gives up after 15 seconds with advice. Ctrl-C stops it at once and stops its `ffmpeg` too. |
+| `ffmpeg is not installed` | ffmpeg missing on the receiver | `brew install ffmpeg` |
+| `frames` rises, `decoded` stays 0 | code not readable | Lower `V` by 5. Move closer so the code fills the picture. Check focus and glare. Set terminal line spacing to 1.0. |
+| `decoded` rises, `packets` stuck | receiver is seeing an old or different transfer | Restart the receiver. It also follows a restarted sender by itself after 15 frames. |
+| `decoded` much lower than `frames` | frames change faster than the camera can read | Lower `FPS`, or lower `V`. |
+| Stripes or gaps through the code | terminal line spacing above 1.0 | Set it to 1.0 in the terminal's settings. |
+| Self-test: `no code yet in N pictures` and N keeps rising | the terminal is not on the captured display, or is covered | Move the terminal to the main display and keep it uncovered, or pass `SCREEN=camera:N` for the display it is on. Enlarge the font if the code is tiny. |
+| `QR version N needs a WxH terminal` | window too small | The message names the largest version that fits. Use it, leave `V=` out, or enlarge the window or shrink the font. |
+| `terminal too small` after resizing | window shrank during a transfer | Enlarge it again; the transfer continues. |
+| Receiver never finishes on a large transfer | too few frames getting through | Check `decoded` is rising. Leave the sender running; it repeats forever. |
+| `FAIL` from `verify` | the two machines have different samples | Run `make samples` on both. A transfer with a wrong hash is never written, so `FAIL` means the reference differs. |
+| `incomplete: source ended` (video file) | recording too short | Record for longer: at least twice the pass time in the sender's status line. |
+| `FAILED: docs already exists in out/live` | An earlier run left its files in the output folder | Remove the folder, pick another with `-o`, or pass `--force` to replace them |
+| `refused: transfer of ... bytes is over the ...-byte limit` | The transfer is larger than the receiver accepts | Pass `--max-size`, for example `--max-size 1G` |
+
+## Checking without any hardware
+
+Run the same round trip through a simulated camera:
+
+```bash
+make demo S=docs PROFILE=camera
+```
+
+The self-test with stored frames in place of the screen (replace both paths as you like):
+
+```bash
+target/release/qrx send samples/docs --qr-version 6 --frames-out out/frames
+```
+
+```bash
+target/release/qrx selftest samples/docs --source images:out/frames
+```
+
+The frame sequence in memory, across every sample, QR version and channel fault:
+
+```bash
+make synthetic
+```
+
+Everything:
+
+```bash
+make check
+```
