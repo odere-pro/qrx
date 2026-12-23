@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use image::GrayImage;
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::str::FromStr;
@@ -188,7 +188,8 @@ impl FfmpegSource {
             });
         }
         let child = Arc::new(Mutex::new(child));
-        stop_on_interrupt(&child);
+        handle_interrupts();
+        kill_on_interrupt(&child);
         Ok(FfmpegSource {
             child,
             reader: BufReader::with_capacity(1 << 20, stdout),
@@ -359,23 +360,19 @@ impl Drop for FfmpegSource {
 static CHILDREN: Mutex<Vec<Weak<Mutex<Child>>>> = Mutex::new(Vec::new());
 static INTERRUPT_HANDLER: Once = Once::new();
 
-fn stop_on_interrupt(child: &Arc<Mutex<Child>>) {
+pub fn handle_interrupts() {
     INTERRUPT_HANDLER.call_once(|| {
         let _ = ctrlc::set_handler(|| {
-            let children: Vec<_> = match CHILDREN.lock() {
-                Ok(list) => list.iter().filter_map(Weak::upgrade).collect(),
-                Err(_) => Vec::new(),
-            };
-            for child in children {
-                if let Ok(mut child) = child.try_lock() {
-                    let _ = child.kill();
-                }
-            }
-            crate::send::restore_terminal();
-            eprintln!();
+            stop_all();
+            let _unpacked = crate::bundle::stop_unpacking();
+            let _screen = crate::send::release_terminal();
+            let _ = writeln!(std::io::stderr());
             std::process::exit(130);
         });
     });
+}
+
+fn kill_on_interrupt(child: &Arc<Mutex<Child>>) {
     let mut list = CHILDREN.lock().unwrap();
     list.retain(|c| c.strong_count() > 0);
     list.push(Arc::downgrade(child));

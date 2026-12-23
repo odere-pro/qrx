@@ -732,6 +732,7 @@ dependencies = [
  "qrcode",
  "rand",
  "raptorq",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

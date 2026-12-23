@@ -285,6 +285,7 @@ fn explain(error: &Error) -> String {
 }
 
 pub fn run(opts: &RecvOpts) -> Result<RecvResult> {
+    source::handle_interrupts();
     if let SourceSpec::Camera(index) = &opts.source
         && !opts.json
     {

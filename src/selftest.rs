@@ -126,9 +126,7 @@ fn default_timeout(opts: &SendOpts, prepared: &Prepared, version: u8) -> Result<
 
 pub fn run(opts: &SelfTestOpts) -> Result<SelfTestResult> {
     let send_opts = &opts.send;
-    if send_opts.fps.is_nan() || send_opts.fps <= 0.0 || send_opts.fps > 240.0 {
-        bail!("--fps must be between 0 and 240");
-    }
+    send::check_fps(send_opts.fps)?;
     if send_opts.inputs.iter().any(|p| p.as_os_str() == "-") {
         bail!("selftest compares with files on disk; give it files or folders, not stdin");
     }
