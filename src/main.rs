@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use qrcode::EcLevel;
 use std::io::{ErrorKind, Write};
@@ -70,7 +70,7 @@ struct SendArgs {
     ec: EcLevel,
     #[arg(long, help = "Send the bundle without zstd compression")]
     no_compress: bool,
-    #[arg(long, value_name = "DIR", help = "Write frames as PNG files here instead of drawing them")]
+    #[arg(long, value_name = "DIR", help = "Write frames as PNG files here instead of drawing them; the folder must hold no images yet")]
     frames_out: Option<PathBuf>,
     #[arg(long, default_value_t = 1.3, help = "With --frames-out: frames to write, as a multiple of the minimum")]
     overhead: f64,
@@ -267,9 +267,6 @@ fn run(cli: Cli) -> Result<u8> {
             }
             if let Some(v) = args.rotate {
                 opts.rotate = v;
-            }
-            if args.input == args.output {
-                bail!("input and output folders must differ");
             }
             let done = sim::run(&args.input, &args.output, &opts)?;
             report(args.json, &done, || {

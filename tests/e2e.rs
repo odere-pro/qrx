@@ -792,6 +792,22 @@ fn deep_folders_need_few_open_files() {
 }
 
 #[test]
+fn used_frame_folders_are_refused() {
+    let work = TempDir::new().unwrap();
+    let frames = work.path().join("frames");
+    let sample = samples().join("docs/notes.txt");
+    run(qrx().arg("send").arg(&sample).arg("--frames-out").arg(&frames));
+    let before = fs::read(frames.join("frame-000001.png")).unwrap();
+
+    let again = qrx().arg("send").arg(&sample).arg("--frames-out").arg(&frames).output().unwrap();
+    assert_eq!(again.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already holds"));
+    let onto_itself = qrx().current_dir(work.path()).args(["sim", "frames", "./frames"]).output().unwrap();
+    assert_eq!(onto_itself.status.code(), Some(1));
+    assert_eq!(fs::read(frames.join("frame-000001.png")).unwrap(), before);
+}
+
+#[test]
 fn a_closed_pipe_is_not_a_crash() {
     let work = TempDir::new().unwrap();
     let errors = work.path().join("errors");
