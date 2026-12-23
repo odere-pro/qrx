@@ -168,7 +168,9 @@ fn every_sample_file_on_its_own() {
     assert!(files.iter().any(|f| f.ends_with(".env")), "dot files must be walked");
     for file in files {
         let outcome = round_trip(std::slice::from_ref(&file), 20, EcLevel::L, &Channel::CLEAN);
-        assert_eq!(outcome.sent, outcome.stats.packets_needed, "{}", file.display());
+        let needed = outcome.stats.packets_needed;
+        let repeated_heads = (outcome.sent - 1) / 64;
+        assert_eq!(outcome.sent, needed + repeated_heads, "{}", file.display());
     }
 }
 

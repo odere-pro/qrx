@@ -5,13 +5,14 @@ use rand::SeedableRng;
 use raptorq::{Decoder, Encoder, EncodingPacket, ObjectTransmissionInformation};
 use std::collections::HashSet;
 
-use crate::protocol::{OTI_LEN, PACKET_ID_LEN};
+use crate::protocol::{HEAD_BYTES, OTI_LEN, PACKET_ID_LEN};
 
 pub const DEFAULT_BLOCK_SYMBOLS: u32 = 8192;
 const MAX_BLOCK_SYMBOLS: u64 = 56403;
 pub const MAX_PACKETS: u64 = 1 << 20;
 const REPAIR_ID_WRAP: u32 = 1 << 23;
 const REPAIR_BATCH: u32 = 16;
+const HEAD_EVERY: u64 = 64;
 
 fn block_symbol_counts(transfer_len: u64, symbol_size: u16, blocks: u8) -> Vec<u32> {
     let total = transfer_len.div_ceil(symbol_size as u64);
@@ -20,6 +21,10 @@ fn block_symbol_counts(transfer_len: u64, symbol_size: u16, blocks: u8) -> Vec<u
     let short = total / z;
     let long_blocks = total - short * z;
     (0..z).map(|i| if i < long_blocks { long as u32 } else { short as u32 }).collect()
+}
+
+fn head_packets(symbol_size: usize, first_block: usize) -> usize {
+    HEAD_BYTES.div_ceil(symbol_size).min(first_block)
 }
 
 struct BlockCursor {
@@ -38,6 +43,7 @@ pub struct PacketStream {
     rng: StdRng,
     source_packets: u64,
     symbol_size: u16,
+    produced: u64,
 }
 
 impl PacketStream {
@@ -85,6 +91,7 @@ impl PacketStream {
             rng,
             source_packets,
             symbol_size,
+            produced: 0,
         })
     }
 
@@ -96,6 +103,13 @@ impl PacketStream {
         self.source_packets
     }
 
+    pub fn frames_for(&self, overhead: f64) -> u64 {
+        let longest = self.blocks.iter().map(|block| block.source.len() as u64).max().unwrap_or(0);
+        let every_source_packet = longest * self.blocks.len() as u64;
+        let distinct = ((self.source_packets as f64 * overhead).ceil() as u64 + 2).max(every_source_packet);
+        distinct + (distinct - 2) / (HEAD_EVERY - 1)
+    }
+
     pub fn symbol_size(&self) -> u16 {
         self.symbol_size
     }
@@ -105,6 +119,13 @@ impl PacketStream {
     }
 
     pub fn next_packet(&mut self) -> Vec<u8> {
+        let number = self.produced;
+        self.produced += 1;
+        if number > 0 && number.is_multiple_of(HEAD_EVERY) {
+            let first = &self.blocks[0].source;
+            let count = head_packets(self.symbol_size as usize, first.len()) as u64;
+            return first[((number / HEAD_EVERY - 1) % count) as usize].serialize();
+        }
         if self.turn >= self.order.len() {
             self.order.shuffle(&mut self.rng);
             self.turn = 0;
@@ -143,7 +164,9 @@ pub struct Assembler {
     block_needed: Vec<u32>,
     block_seen: Vec<u32>,
     seen: HashSet<u32>,
+    head: Vec<Option<Vec<u8>>>,
     result: Option<Vec<u8>>,
+    complete: bool,
     transfer_len: u64,
 }
 
@@ -178,17 +201,16 @@ impl Assembler {
             decoder: Decoder::new(config),
             symbol_size: symbol as usize,
             block_seen: vec![0; block_needed.len()],
+            head: vec![None; head_packets(symbol as usize, block_needed[0] as usize)],
             block_needed,
             seen: HashSet::new(),
             result: None,
+            complete: false,
             transfer_len: len,
         })
     }
 
     pub fn push(&mut self, packet: &[u8]) -> Result<Push> {
-        if self.result.is_some() {
-            return Ok(Push::Duplicate);
-        }
         if packet.len() != PACKET_ID_LEN + self.symbol_size {
             bail!("packet is {} bytes, expected {}", packet.len(), PACKET_ID_LEN + self.symbol_size);
         }
@@ -200,10 +222,17 @@ impl Assembler {
         if !self.seen.insert(key) {
             return Ok(Push::Duplicate);
         }
+        if self.complete {
+            return Ok(Push::Accepted);
+        }
         self.block_seen[block] += 1;
+        if let Some(slot) = self.head.get_mut(key as usize) {
+            *slot = Some(packet[PACKET_ID_LEN..].to_vec());
+        }
         match self.decoder.decode(EncodingPacket::deserialize(packet)) {
             Some(data) => {
                 self.result = Some(data);
+                self.complete = true;
                 Ok(Push::Complete)
             }
             None => Ok(Push::Accepted),
@@ -227,7 +256,13 @@ impl Assembler {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.result.is_some()
+        self.complete
+    }
+
+    pub fn head(&self) -> Vec<u8> {
+        let mut bytes: Vec<u8> = self.head.iter().map_while(|part| part.as_deref()).flatten().copied().collect();
+        bytes.truncate(self.transfer_len as usize);
+        bytes
     }
 
     pub fn take_result(&mut self) -> Option<Vec<u8>> {
@@ -272,7 +307,49 @@ mod tests {
         assert_eq!(asm.needed(), k);
         let (out, pushed) = receive(&mut asm, std::iter::from_fn(|| Some(stream.next_packet())));
         assert_eq!(out.unwrap(), data);
-        assert_eq!(pushed, k);
+        assert_eq!(pushed, k + k / HEAD_EVERY);
+    }
+
+    #[test]
+    fn planned_frames_make_up_for_the_repeats() {
+        for (size, symbol, block_symbols) in [(1, 832, 500), (100_000, 832, 500), (100_000, 104, 90), (52_416, 832, 500)] {
+            let data = payload(size, 9);
+            let mut stream = PacketStream::with_block_symbols(&data, symbol, block_symbols).unwrap();
+            for overhead in [1.0, 1.3] {
+                let planned = stream.frames_for(overhead);
+                let mut fresh = PacketStream::with_block_symbols(&data, symbol, block_symbols).unwrap();
+                let distinct: HashSet<Vec<u8>> = (0..planned).map(|_| fresh.next_packet()).collect();
+                let wanted = (stream.source_packets() as f64 * overhead).ceil() as u64 + 2;
+                assert!(distinct.len() as u64 >= wanted, "{size}: {} of {wanted}", distinct.len());
+            }
+            let planned = stream.frames_for(1.0);
+            let mut asm = Assembler::new(stream.oti(), LIMIT).unwrap();
+            let (out, _) = receive(&mut asm, (0..planned).map(|_| stream.next_packet()));
+            assert!(out.is_some_and(|out| out == data), "{size} bytes in {planned} frames");
+        }
+    }
+
+    #[test]
+    fn late_joiners_soon_learn_what_is_coming() {
+        let data = payload(200_000, 8);
+        for symbol in [104u16, 832] {
+            let mut stream = PacketStream::with_block_symbols(&data, symbol, 500).unwrap();
+            for _ in 0..stream.source_packets() / 2 {
+                stream.next_packet();
+            }
+            let mut asm = Assembler::new(stream.oti(), LIMIT).unwrap();
+            let parts = HEAD_BYTES.div_ceil(symbol as usize) as u64;
+            for _ in 0..HEAD_EVERY * parts {
+                asm.push(&stream.next_packet()).unwrap();
+            }
+            let head = asm.head();
+            assert!(head.len() >= HEAD_BYTES, "{symbol}: {} bytes", head.len());
+            assert_eq!(head, data[..head.len()]);
+        }
+        let mut stream = PacketStream::new(b"tiny", 832).unwrap();
+        let mut asm = Assembler::new(stream.oti(), LIMIT).unwrap();
+        asm.push(&stream.next_packet()).unwrap();
+        assert_eq!(asm.head(), b"tiny");
     }
 
     #[test]
@@ -369,7 +446,14 @@ mod tests {
         assert!(blocks >= 3);
         let mut orders = std::collections::HashSet::new();
         for _ in 0..50 {
-            let mut round: Vec<u8> = (0..blocks).map(|_| stream.next_packet()[0]).collect();
+            let mut round: Vec<u8> = Vec::new();
+            while round.len() < blocks {
+                let repeats_the_head = stream.produced > 0 && stream.produced.is_multiple_of(HEAD_EVERY);
+                let packet = stream.next_packet();
+                if !repeats_the_head {
+                    round.push(packet[0]);
+                }
+            }
             orders.insert(round.clone());
             round.sort();
             assert_eq!(round, (0..blocks as u8).collect::<Vec<_>>());
