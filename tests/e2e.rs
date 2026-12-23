@@ -765,6 +765,15 @@ fn errors_are_json_when_json_is_asked_for() {
 }
 
 #[test]
+fn the_smallest_overhead_is_enough_when_no_frame_is_lost() {
+    let work = TempDir::new().unwrap();
+    let (frames, out) = (work.path().join("frames"), work.path().join("out"));
+    run(qrx().arg("send").arg(samples().join("edge/random-256k.bin")).args(["--overhead", "1.0", "--px", "2", "--frames-out"]).arg(&frames));
+    let received = recv_images(&frames, &out, &[]);
+    assert_eq!(received.status.code(), Some(0), "{}", String::from_utf8_lossy(&received.stderr));
+}
+
+#[test]
 fn deep_folders_need_few_open_files() {
     let work = TempDir::new().unwrap();
     let deep = work.path().join("deep");

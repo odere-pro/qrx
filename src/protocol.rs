@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
+use crate::bundle::printable;
+
 pub const MAGIC: u8 = 0xD0;
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const OTI_LEN: usize = 12;
@@ -81,6 +83,7 @@ const PAYLOAD_MAGIC: &[u8; 4] = b"QRX1";
 pub const MAX_BUNDLE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const ENVELOPE_ROOM: u64 = 6 + u16::MAX as u64;
+pub const HEAD_BYTES: usize = 512;
 
 pub fn transfer_limit(max_bytes: u64) -> u64 {
     max_bytes.min(MAX_BUNDLE_BYTES) + ENVELOPE_ROOM
@@ -92,6 +95,8 @@ pub struct Meta {
     pub size: u64,
     pub sha256: String,
     pub compressed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roots: Vec<String>,
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -99,19 +104,28 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 pub fn wrap(tar: &[u8], entries: u64, compress: bool) -> Result<Vec<u8>> {
+    wrap_named(tar, entries, &[], compress)
+}
+
+pub fn wrap_named(tar: &[u8], entries: u64, roots: &[String], compress: bool) -> Result<Vec<u8>> {
     let packed = if compress {
         let z = zstd::bulk::compress(tar, 19).context("zstd compression failed")?;
         (z.len() < tar.len()).then_some(z)
     } else {
         None
     };
-    let meta = Meta {
+    let mut meta = Meta {
         entries,
         size: tar.len() as u64,
         sha256: sha256_hex(tar),
         compressed: packed.is_some(),
+        roots: roots.to_vec(),
     };
-    let meta_json = serde_json::to_vec(&meta)?;
+    let mut meta_json = serde_json::to_vec(&meta)?;
+    if meta_json.len() > HEAD_BYTES - 6 {
+        meta.roots.clear();
+        meta_json = serde_json::to_vec(&meta)?;
+    }
     let meta_len = u16::try_from(meta_json.len()).context("metadata too large")?;
     let body = packed.as_deref().unwrap_or(tar);
 
@@ -123,7 +137,7 @@ pub fn wrap(tar: &[u8], entries: u64, compress: bool) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub fn unwrap(payload: &[u8], max_bytes: u64) -> Result<(Meta, Vec<u8>)> {
+fn split(payload: &[u8]) -> Result<(Meta, &[u8])> {
     if payload.len() < 6 || &payload[..4] != PAYLOAD_MAGIC {
         bail!("payload is not a qrx bundle");
     }
@@ -133,11 +147,24 @@ pub fn unwrap(payload: &[u8], max_bytes: u64) -> Result<(Meta, Vec<u8>)> {
         bail!("payload metadata is truncated");
     }
     let (meta_json, body) = rest.split_at(meta_len);
-    let meta: Meta = serde_json::from_slice(meta_json).context("payload metadata is corrupt")?;
+    Ok((serde_json::from_slice(meta_json).context("payload metadata is corrupt")?, body))
+}
+
+pub fn peek(head: &[u8]) -> Option<Meta> {
+    split(head).ok().map(|(meta, _)| meta)
+}
+
+pub fn check_size(meta: &Meta, max_bytes: u64) -> Result<()> {
     let limit = max_bytes.min(MAX_BUNDLE_BYTES);
     if meta.size > limit {
         bail!("bundle is {} bytes, over the {limit}-byte limit; raise --max-size to accept it", meta.size);
     }
+    Ok(())
+}
+
+pub fn unwrap(payload: &[u8], max_bytes: u64) -> Result<(Meta, Vec<u8>)> {
+    let (meta, body) = split(payload)?;
+    check_size(&meta, max_bytes)?;
     let tar = if meta.compressed {
         zstd::bulk::decompress(body, meta.size as usize).context("zstd decompression failed")?
     } else {
@@ -148,7 +175,7 @@ pub fn unwrap(payload: &[u8], max_bytes: u64) -> Result<(Meta, Vec<u8>)> {
     }
     let actual = sha256_hex(&tar);
     if actual != meta.sha256 {
-        bail!("SHA-256 mismatch: expected {}, got {}", meta.sha256, actual);
+        bail!("SHA-256 mismatch: expected {}, got {}", printable(&meta.sha256), actual);
     }
     Ok((meta, tar))
 }
@@ -266,13 +293,43 @@ mod tests {
     #[test]
     fn body_larger_than_it_claims_is_rejected() {
         let body = zstd::bulk::compress(&vec![0u8; 1024 * 1024], 3).unwrap();
-        let meta = Meta { entries: 1, size: 10, sha256: sha256_hex(&[0u8; 10]), compressed: true };
+        let meta = Meta { entries: 1, size: 10, sha256: sha256_hex(&[0u8; 10]), compressed: true, roots: vec![] };
         let meta_json = serde_json::to_vec(&meta).unwrap();
         let mut payload = PAYLOAD_MAGIC.to_vec();
         payload.extend_from_slice(&(meta_json.len() as u16).to_be_bytes());
         payload.extend_from_slice(&meta_json);
         payload.extend_from_slice(&body);
         assert!(unwrap(&payload, MAX_BUNDLE_BYTES).is_err());
+    }
+
+    #[test]
+    fn first_bytes_tell_what_is_coming() {
+        let tar = vec![7u8; 5000];
+        let names = ["docs".to_string(), "notes.txt".to_string()];
+        let payload = wrap_named(&tar, 2, &names, false).unwrap();
+        let meta = peek(&payload[..HEAD_BYTES]).unwrap();
+        assert_eq!((meta.size, meta.entries, &meta.roots[..]), (5000, 2, &names[..]));
+        assert_eq!(peek(&payload[..60]), None);
+        assert_eq!(peek(b""), None);
+        assert!(check_size(&meta, 4999).unwrap_err().to_string().contains("--max-size"));
+        assert!(check_size(&meta, 5000).is_ok());
+
+        let many: Vec<String> = (0..5000).map(|i| format!("file-{i}.txt")).collect();
+        let payload = wrap_named(&tar, 5000, &many, false).unwrap();
+        assert_eq!(peek(&payload[..HEAD_BYTES]).unwrap().roots, Vec::<String>::new());
+        assert_eq!(unwrap(&payload, MAX_BUNDLE_BYTES).unwrap().1, tar);
+    }
+
+    #[test]
+    fn hash_from_the_sender_is_escaped_in_errors() {
+        let meta = Meta { entries: 1, size: 3, sha256: "\u{1b}[2J\u{9b}31m".into(), compressed: false, roots: vec![] };
+        let meta_json = serde_json::to_vec(&meta).unwrap();
+        let mut payload = PAYLOAD_MAGIC.to_vec();
+        payload.extend_from_slice(&(meta_json.len() as u16).to_be_bytes());
+        payload.extend_from_slice(&meta_json);
+        payload.extend_from_slice(b"abc");
+        let err = unwrap(&payload, MAX_BUNDLE_BYTES).unwrap_err().to_string();
+        assert!(err.contains("SHA-256 mismatch") && !err.contains(char::is_control), "{err:?}");
     }
 
     #[test]

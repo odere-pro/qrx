@@ -54,7 +54,7 @@ pub fn prepare(opts: &SendOpts) -> Result<Prepared> {
     } else {
         bundle::pack(&opts.inputs)?
     };
-    let payload = protocol::wrap(&bundle.tar, bundle.entries, opts.compress)?;
+    let payload = protocol::wrap_named(&bundle.tar, bundle.entries, &bundle.roots, opts.compress)?;
     Ok(Prepared { payload, bundle_bytes: bundle.tar.len() as u64, entries: bundle.entries, roots: bundle.roots })
 }
 
@@ -92,6 +92,10 @@ impl FrameMaker {
 
     pub fn frames_needed(&self) -> u64 {
         self.stream.source_packets()
+    }
+
+    pub fn frames_for(&self, overhead: f64) -> u64 {
+        self.stream.frames_for(overhead)
     }
 
     pub fn symbol_size(&self) -> u16 {
@@ -143,7 +147,7 @@ fn dump_frames(opts: &SendOpts, prepared: &Prepared, dir: &PathBuf) -> Result<St
     let version = opts.qr_version.unwrap_or(DEFAULT_DUMP_VERSION);
     let mut maker = FrameMaker::new(&prepared.payload, version, opts.ec)?;
     let needed = maker.frames_needed();
-    let count = opts.max_frames.unwrap_or_else(|| (needed as f64 * opts.overhead).ceil() as u64 + 2);
+    let count = opts.max_frames.unwrap_or_else(|| maker.frames_for(opts.overhead));
 
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     for i in 0..count {
