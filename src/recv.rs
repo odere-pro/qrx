@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Error, Result};
 use image::GrayImage;
 use serde::Serialize;
 use std::io::{IsTerminal, Write};
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::bundle;
+use crate::bundle::{self, AlreadyExists};
 use crate::decode::{QrDecoder, ZxingDecoder};
 use crate::fountain::{Assembler, Push};
 use crate::protocol::{self, DEFAULT_MAX_BYTES, Frame, OTI_LEN};
@@ -279,6 +279,11 @@ pub fn collect(
     })
 }
 
+fn explain(error: &Error) -> String {
+    let hint = if error.downcast_ref::<AlreadyExists>().is_some() { "; pass --force to replace it" } else { "" };
+    format!("{error:#}{hint}")
+}
+
 pub fn run(opts: &RecvOpts) -> Result<RecvResult> {
     if let SourceSpec::Camera(index) = &opts.source
         && !opts.json
@@ -332,7 +337,7 @@ pub fn run(opts: &RecvOpts) -> Result<RecvResult> {
     });
     let (meta, roots) = match unpacked {
         Ok(v) => v,
-        Err(e) => return Ok(RecvResult::failed(opts, label, stats, format!("{e:#}"), 1)),
+        Err(error) => return Ok(RecvResult::failed(opts, label, stats, explain(&error), 1)),
     };
 
     Ok(RecvResult {

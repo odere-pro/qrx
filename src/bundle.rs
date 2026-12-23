@@ -1,10 +1,32 @@
 use anyhow::{Context, Result, bail};
-use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use tar::{Archive, Builder, EntryType, Header};
+
+use crate::protocol::MAX_BUNDLE_BYTES;
+
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_UNLISTED_FOLDERS: usize = 10_000;
+const SHOWN_CHARS: usize = 200;
+const TAR_BLOCK: u64 = 512;
+
+#[derive(Debug)]
+pub struct AlreadyExists {
+    name: String,
+    out: PathBuf,
+}
+
+impl std::fmt::Display for AlreadyExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} already exists in {}", self.name, self.out.display())
+    }
+}
+
+impl std::error::Error for AlreadyExists {}
 
 pub struct Bundle {
     pub tar: Vec<u8>,
@@ -25,7 +47,11 @@ pub fn printable(text: &str) -> String {
 }
 
 fn show(path: &Path) -> String {
-    printable(&path.to_string_lossy())
+    let text = path.to_string_lossy();
+    match text.char_indices().nth(SHOWN_CHARS) {
+        Some((end, _)) => format!("{}...", printable(&text[..end])),
+        None => printable(&text),
+    }
 }
 
 fn has_control(path: &Path) -> bool {
@@ -64,6 +90,10 @@ fn make_link(_target: &Path, _at: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "links are not supported on this system"))
 }
 
+pub(crate) fn children(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    fs::read_dir(folder)?.map(|child| child.map(|child| child.path())).collect()
+}
+
 fn is_folder(path: &Path) -> bool {
     fs::symlink_metadata(path).map(|m| m.file_type().is_dir()).unwrap_or(false)
 }
@@ -83,11 +113,9 @@ pub fn pack(inputs: &[PathBuf]) -> Result<Bundle> {
     if inputs.is_empty() {
         bail!("nothing to send");
     }
-    let mut builder = Builder::new(Vec::new());
-    let mut entries = 0u64;
-    let mut roots = Vec::new();
     let mut seen = BTreeSet::new();
-
+    let mut sources = Vec::new();
+    let mut total = 0u64;
     for input in inputs {
         let meta = fs::symlink_metadata(input).with_context(|| format!("cannot read {}", input.display()))?;
         let name = top_level_name(input)?;
@@ -102,12 +130,45 @@ pub fn pack(inputs: &[PathBuf]) -> Result<Bundle> {
         } else {
             input.clone()
         };
-        add_path(&mut builder, &source, Path::new(&name), &mut entries)?;
+        let kind = fs::symlink_metadata(&source).with_context(|| format!("cannot read {}", source.display()))?.file_type();
+        if !kind.is_dir() && !kind.is_file() {
+            bail!("cannot send {}: it is not a file, folder or link", input.display());
+        }
+        add_up(&source, &mut total)?;
+        sources.push((source, name));
+    }
+
+    let mut builder = Builder::new(Vec::new());
+    let mut entries = 0u64;
+    let mut roots = Vec::new();
+    for (source, name) in &sources {
+        add_path(&mut builder, source, Path::new(name), &mut entries)?;
         roots.push(name.to_string_lossy().into_owned());
     }
 
     let tar = builder.into_inner().context("failed to finish bundle")?;
+    check_total(tar.len() as u64)?;
     Ok(Bundle { tar, entries, roots })
+}
+
+fn check_total(bytes: u64) -> Result<()> {
+    if bytes > MAX_BUNDLE_BYTES {
+        bail!("the inputs hold over {} GB, more than a receiver accepts", MAX_BUNDLE_BYTES >> 30);
+    }
+    Ok(())
+}
+
+fn add_up(path: &Path, total: &mut u64) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(path) else { return Ok(()) };
+    *total += TAR_BLOCK;
+    if meta.file_type().is_file() {
+        *total = total.saturating_add(meta.len());
+    } else if meta.file_type().is_dir() {
+        for child in children(path).unwrap_or_default() {
+            add_up(&child, total)?;
+        }
+    }
+    check_total(*total)
 }
 
 pub fn pack_bytes(name: &str, data: &[u8]) -> Result<Bundle> {
@@ -121,10 +182,11 @@ pub fn pack_bytes(name: &str, data: &[u8]) -> Result<Bundle> {
     let mut builder = Builder::new(Vec::new());
     builder.append_data(&mut header(EntryType::Regular, data.len() as u64, 0o644), name, data)?;
     let tar = builder.into_inner()?;
+    check_total(tar.len() as u64)?;
     Ok(Bundle { tar, entries: 1, roots: vec![name.to_string()] })
 }
 
-fn top_level_name(input: &Path) -> Result<OsString> {
+pub(crate) fn top_level_name(input: &Path) -> Result<OsString> {
     if let Some(name) = input.file_name() {
         return Ok(name.to_os_string());
     }
@@ -135,9 +197,24 @@ fn top_level_name(input: &Path) -> Result<OsString> {
         .with_context(|| format!("{} has no name to send it under", input.display()))
 }
 
+fn append_link(builder: &mut Builder<Vec<u8>>, name: &Path, target: &OsStr) -> io::Result<()> {
+    let target = target.as_encoded_bytes();
+    let mut link = header(EntryType::Symlink, 0, 0o777);
+    if link.set_link_name_literal(target).is_err() {
+        let mut long = header(EntryType::GNULongLink, target.len() as u64 + 1, 0o644);
+        long.set_path("././@LongLink")?;
+        long.set_cksum();
+        builder.append(&long, target.chain(&[0u8][..]))?;
+    }
+    builder.append_data(&mut link, name, io::empty())
+}
+
 fn add_path(builder: &mut Builder<Vec<u8>>, src: &Path, name: &Path, entries: &mut u64) -> Result<()> {
     if has_control(name) {
         bail!("cannot send {}: its name has control characters in it", show(name));
+    }
+    if name.as_os_str().len() > MAX_PATH_BYTES {
+        bail!("cannot send {}: its path is longer than {MAX_PATH_BYTES} bytes", show(name));
     }
     let meta = fs::symlink_metadata(src).with_context(|| format!("cannot read {}", src.display()))?;
     let file_type = meta.file_type();
@@ -146,16 +223,14 @@ fn add_path(builder: &mut Builder<Vec<u8>>, src: &Path, name: &Path, entries: &m
     if file_type.is_dir() {
         builder.append_data(&mut header(EntryType::Directory, 0, mode_of(&meta)), name, io::empty()).with_context(failed)?;
         *entries += 1;
-        let mut children = fs::read_dir(src)
-            .with_context(|| format!("cannot list {}", src.display()))?
-            .collect::<std::io::Result<Vec<_>>>()?;
-        children.sort_by_key(|c| c.file_name());
-        for child in children {
-            add_path(builder, &child.path(), &name.join(child.file_name()), entries)?;
+        let mut inside = children(src).with_context(|| format!("cannot list {}", src.display()))?;
+        inside.sort();
+        for child in inside {
+            add_path(builder, &child, &name.join(child.file_name().unwrap_or_default()), entries)?;
         }
     } else if file_type.is_symlink() {
         let target = fs::read_link(src).with_context(failed)?;
-        builder.append_link(&mut header(EntryType::Symlink, 0, 0o777), name, &target).with_context(failed)?;
+        append_link(builder, name, target.as_os_str()).with_context(failed)?;
         *entries += 1;
     } else if file_type.is_file() {
         let data = fs::read(src).with_context(failed)?;
@@ -173,6 +248,9 @@ fn check_entry_path(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
         bail!("bundle has an entry with an empty path");
     }
+    if path.as_os_str().len() > MAX_PATH_BYTES {
+        bail!("bundle entry {} is refused: its path is longer than {MAX_PATH_BYTES} bytes", show(path));
+    }
     if has_control(path) {
         bail!("bundle entry {} has control characters in its name", show(path));
     }
@@ -189,10 +267,22 @@ fn relative(path: &Path) -> PathBuf {
     path.components().filter(|c| matches!(c, Component::Normal(_))).collect()
 }
 
-fn inspect(tar_bytes: &[u8]) -> Result<Vec<String>> {
-    let mut roots: Vec<String> = Vec::new();
+fn unlisted_folders(listed: &BTreeSet<PathBuf>) -> usize {
+    let mut implied = 0;
+    let mut before = Path::new("");
+    for path in listed {
+        let shared = path.components().zip(before.components()).take_while(|(a, b)| a == b).count();
+        implied += path.components().count() - shared;
+        before = path;
+    }
+    implied - listed.len()
+}
+
+fn inspect(tar_bytes: &[u8]) -> Result<Vec<OsString>> {
+    let mut roots = Vec::new();
+    let mut known_roots = HashSet::new();
     let mut seen = BTreeSet::new();
-    let mut links = BTreeSet::new();
+    let mut links = Vec::new();
     let mut archive = Archive::new(tar_bytes);
     for entry in archive.entries().context("bundle is not a valid tar stream")? {
         let entry = entry.context("bundle is not a valid tar stream")?;
@@ -206,53 +296,77 @@ fn inspect(tar_bytes: &[u8]) -> Result<Vec<String>> {
         let Some(Component::Normal(first)) = rel.components().next() else {
             bail!("bundle has an entry with an empty path");
         };
-        if rel.ancestors().skip(1).any(|above| links.contains(above)) {
-            bail!("bundle entry {} would be written through a link", show(&path));
-        }
-        if !seen.insert(rel.clone()) {
-            bail!("bundle entry {} appears twice", show(&path));
+        if known_roots.insert(first.to_os_string()) {
+            roots.push(first.to_os_string());
         }
         if kind == EntryType::Symlink {
-            links.insert(rel.clone());
+            links.push(rel.clone());
         }
-        let first = first.to_string_lossy().into_owned();
-        if !roots.contains(&first) {
-            roots.push(first);
+        if !seen.insert(rel) {
+            bail!("bundle entry {} appears twice", show(&path));
         }
+    }
+    for link in &links {
+        let next = seen.range::<Path, _>((Bound::Excluded(link.as_path()), Bound::Unbounded)).next();
+        if let Some(inside) = next.filter(|path| path.starts_with(link)) {
+            bail!("bundle entry {} would be written through a link", show(inside));
+        }
+    }
+    let unlisted = unlisted_folders(&seen);
+    if unlisted > MAX_UNLISTED_FOLDERS {
+        bail!("bundle needs {unlisted} folders it does not list, over the limit of {MAX_UNLISTED_FOLDERS}");
     }
     Ok(roots)
 }
 
+fn make_folder(stage: &Path, rel: &Path, made: &mut HashSet<PathBuf>) -> io::Result<()> {
+    if rel.as_os_str().is_empty() || made.contains(rel) {
+        return Ok(());
+    }
+    if let Some(parent) = rel.parent() {
+        make_folder(stage, parent, made)?;
+    }
+    fs::create_dir(stage.join(rel))?;
+    made.insert(rel.to_path_buf());
+    Ok(())
+}
+
+fn cannot_write(rel: &Path, error: io::Error) -> anyhow::Error {
+    let taken = error.kind() == io::ErrorKind::AlreadyExists;
+    let mut error = anyhow::Error::new(error);
+    if taken {
+        error = error.context("an earlier entry has the same name on this disk");
+    }
+    error.context(format!("cannot write {}", show(rel)))
+}
+
 fn extract(tar_bytes: &[u8], stage: &Path, umask: u32) -> Result<Vec<(PathBuf, u32)>> {
     let mut folders = Vec::new();
+    let mut made = HashSet::new();
     let mut archive = Archive::new(tar_bytes);
     for entry in archive.entries().context("bundle is not a valid tar stream")? {
         let mut entry = entry.context("bundle is not a valid tar stream")?;
         let rel = relative(&entry.path().context("bundle entry has an unreadable path")?);
         let target = stage.join(&rel);
         let mode = entry.header().mode().unwrap_or(0o644) & 0o777 & !umask;
-        let shown = show(&rel);
-        let failed = || format!("cannot write {shown}");
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).with_context(failed)?;
+        let failed = |error| cannot_write(&rel, error);
+        if let Some(parent) = rel.parent() {
+            make_folder(stage, parent, &mut made).map_err(failed)?;
         }
         match entry.header().entry_type() {
             EntryType::Directory => {
-                match fs::create_dir(&target) {
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_folder(&target) => {}
-                    other => other.with_context(failed)?,
-                }
+                make_folder(stage, &rel, &mut made).map_err(failed)?;
                 folders.push((rel, mode));
             }
             EntryType::Symlink => {
-                let link = entry.link_name().with_context(failed)?.with_context(|| format!("link {shown} has no target"))?;
-                make_link(&link, &target).with_context(failed)?;
+                let link = entry.link_name().map_err(failed)?.with_context(|| format!("link {} has no target", show(&rel)))?;
+                make_link(&link, &target).map_err(failed)?;
             }
             _ => {
-                let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&target).with_context(failed)?;
-                io::copy(&mut entry, &mut file).with_context(failed)?;
+                let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(failed)?;
+                io::copy(&mut entry, &mut file).map_err(failed)?;
                 drop(file);
-                set_mode(&target, mode).with_context(failed)?;
+                set_mode(&target, mode).map_err(failed)?;
             }
         }
     }
@@ -266,7 +380,7 @@ fn seal<'a>(base: &Path, folders: impl Iterator<Item = &'a (PathBuf, u32)>) -> R
     Ok(())
 }
 
-fn remove_tree(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -276,62 +390,98 @@ fn remove_tree(path: &Path) -> io::Result<()> {
         return fs::remove_file(path);
     }
     set_mode(path, 0o700)?;
-    for child in fs::read_dir(path)? {
-        remove_tree(&child?.path())?;
+    for child in children(path)? {
+        remove_tree(&child)?;
     }
     fs::remove_dir(path)
 }
 
-fn refuse_existing(out: &Path, roots: &[String]) -> Result<()> {
-    for root in roots {
-        if fs::symlink_metadata(out.join(root)).is_ok() {
-            bail!(
-                "{} already exists in {}; pass --force to replace it, or choose another folder",
-                printable(root),
-                out.display()
-            );
+pub(crate) fn refuse_existing<S: AsRef<OsStr>>(out: &Path, roots: &[S]) -> Result<()> {
+    for root in roots.iter().map(|root| Path::new(root.as_ref())) {
+        let mut parts = root.components();
+        let plain = matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None));
+        if plain && fs::symlink_metadata(out.join(root)).is_ok() {
+            return Err(AlreadyExists { name: show(root), out: out.to_path_buf() }.into());
         }
     }
     Ok(())
 }
 
-fn publish(stage: &Path, out: &Path, roots: &[String], replace: bool) -> Result<()> {
-    let aside = stage.join("old");
-    fs::create_dir(&aside).with_context(|| format!("cannot create {}", aside.display()))?;
+struct Aside {
+    kept: PathBuf,
+    locked: Option<fs::Permissions>,
+}
+
+fn move_aside(from: &Path, kept: PathBuf) -> io::Result<Aside> {
+    match fs::rename(from, &kept) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_folder(from) => {}
+        moved => return moved.map(|()| Aside { kept, locked: None }),
+    }
+    let meta = fs::symlink_metadata(from)?;
+    set_mode(from, mode_of(&meta) | 0o700)?;
+    if let Err(error) = fs::rename(from, &kept) {
+        let _ = fs::set_permissions(from, meta.permissions());
+        return Err(error);
+    }
+    Ok(Aside { kept, locked: Some(meta.permissions()) })
+}
+
+fn put_back(aside: &Aside, to: &Path, stranded: &mut Vec<PathBuf>) {
+    if fs::rename(&aside.kept, to).is_err() {
+        stranded.push(aside.kept.clone());
+    } else if let Some(locked) = &aside.locked {
+        let _ = fs::set_permissions(to, locked.clone());
+    }
+}
+
+fn publish(stage: &Path, out: &Path, roots: &[OsString], replace: bool, stranded: &mut Vec<PathBuf>) -> Result<()> {
+    let old = stage.join("old");
+    fs::create_dir(&old).with_context(|| format!("cannot create {}", old.display()))?;
     if !replace {
         refuse_existing(out, roots)?;
     }
-    let mut placed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let mut placed: Vec<(PathBuf, Option<Aside>)> = Vec::new();
     let mut outcome = Ok(());
     for (index, root) in roots.iter().enumerate() {
         let to = out.join(root);
-        let kept = aside.join(index.to_string());
-        let had_old = fs::symlink_metadata(&to).is_ok();
-        if had_old && let Err(e) = fs::rename(&to, &kept) {
-            outcome = Err(e).with_context(|| format!("cannot replace {}", show(&to)));
-            break;
-        }
-        if let Err(e) = fs::rename(stage.join("new").join(root), &to) {
-            if had_old {
-                let _ = fs::rename(&kept, &to);
+        let mut aside = None;
+        if fs::symlink_metadata(&to).is_ok() {
+            match move_aside(&to, old.join(index.to_string())) {
+                Ok(moved) => aside = Some(moved),
+                Err(error) => {
+                    outcome = Err(error).with_context(|| format!("cannot replace {}", show(&to)));
+                    break;
+                }
             }
-            outcome = Err(e).with_context(|| format!("cannot move {} into place", printable(root)));
+        }
+        if let Err(error) = fs::rename(stage.join("new").join(root), &to) {
+            if let Some(aside) = &aside {
+                put_back(aside, &to, stranded);
+            }
+            outcome = Err(error).with_context(|| format!("cannot move {} into place", show(Path::new(root))));
             break;
         }
-        placed.push((to, had_old.then_some(kept)));
+        placed.push((to, aside));
     }
     if outcome.is_err() {
-        for (to, kept) in placed.iter().rev() {
+        for (to, aside) in placed.iter().rev() {
             let _ = remove_tree(to);
-            if let Some(kept) = kept {
-                let _ = fs::rename(kept, to);
+            if let Some(aside) = aside {
+                put_back(aside, to, stranded);
             }
         }
     }
     outcome
 }
 
-fn stage_and_publish(tar_bytes: &[u8], out: &Path, stage: &Path, roots: &[String], replace: bool) -> Result<()> {
+fn stage_and_publish(
+    tar_bytes: &[u8],
+    out: &Path,
+    stage: &Path,
+    roots: &[OsString],
+    replace: bool,
+    stranded: &mut Vec<PathBuf>,
+) -> Result<()> {
     fs::create_dir(stage).with_context(|| format!("cannot create {}", stage.display()))?;
     let umask = !mode_of(&fs::symlink_metadata(stage)?) & 0o777;
     set_mode(stage, 0o700)?;
@@ -340,8 +490,15 @@ fn stage_and_publish(tar_bytes: &[u8], out: &Path, stage: &Path, roots: &[String
     let folders = extract(tar_bytes, &fresh, umask)?;
     let is_root = |entry: &&(PathBuf, u32)| entry.0.components().count() == 1;
     seal(&fresh, folders.iter().rev().filter(|entry| !is_root(entry)))?;
-    publish(stage, out, roots, replace)?;
+    publish(stage, out, roots, replace, stranded)?;
     seal(out, folders.iter().rev().filter(is_root))
+}
+
+fn clear_stage(stage: &Path, stranded: &[PathBuf]) {
+    let leftover = if stranded.is_empty() { stage.to_path_buf() } else { stage.join("new") };
+    if let Err(error) = remove_tree(&leftover) {
+        let _ = writeln!(io::stderr(), "qrx: could not remove {}: {error}", leftover.display());
+    }
 }
 
 pub fn unpack(tar_bytes: &[u8], out: &Path) -> Result<Vec<String>> {
@@ -353,15 +510,26 @@ pub fn unpack_into(tar_bytes: &[u8], out: &Path, replace: bool) -> Result<Vec<St
     if !replace {
         refuse_existing(out, &roots)?;
     }
-    let created_out = fs::symlink_metadata(out).is_err();
-    fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
+    let missing: Vec<&Path> = out
+        .ancestors()
+        .take_while(|folder| !folder.as_os_str().is_empty() && fs::symlink_metadata(folder).is_err())
+        .collect();
     let stage = out.join(format!(".qrx-incoming-{}-{:08x}", std::process::id(), rand::random::<u32>()));
-    let result = stage_and_publish(tar_bytes, out, &stage, &roots, replace);
-    let _ = remove_tree(&stage);
-    if result.is_err() && created_out {
-        let _ = fs::remove_dir(out);
+    let mut stranded = Vec::new();
+    let result = fs::create_dir_all(out)
+        .with_context(|| format!("cannot create {}", out.display()))
+        .and_then(|()| stage_and_publish(tar_bytes, out, &stage, &roots, replace, &mut stranded));
+    clear_stage(&stage, &stranded);
+    if let Err(error) = result {
+        for folder in missing {
+            let _ = fs::remove_dir(folder);
+        }
+        return Err(match stranded.first() {
+            Some(kept) => error.context(format!("the earlier copy could not be put back and is kept in {}", kept.display())),
+            None => error,
+        });
     }
-    result.map(|()| roots)
+    Ok(roots.iter().map(|root| root.to_string_lossy().into_owned()).collect())
 }
 
 pub fn list(tar_bytes: &[u8]) -> Result<Vec<(PathBuf, u64)>> {
@@ -643,7 +811,6 @@ mod tests {
 
         let err = unpack(&tar, &out).unwrap_err().to_string();
         assert!(err.contains("config.json already exists"), "{err}");
-        assert!(err.contains("--force"), "{err}");
         assert_eq!(fs::read(out.join("config.json")).unwrap(), b"mine");
         assert_eq!(names_in(&out), vec!["config.json", "site"]);
 
@@ -753,6 +920,197 @@ mod tests {
 
         assert_eq!(printable("plain name.txt"), "plain name.txt");
         assert_eq!(printable("a\x1b[2Jb\n"), "a\\u{1b}[2Jb\\u{a}");
+    }
+
+    #[test]
+    fn links_are_not_followed_under_another_spelling() {
+        let base = tempdir().unwrap();
+        let outside = base.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let target = outside.to_str().unwrap();
+        for (link, alias) in [("d/L", "d/l"), ("d/caf\u{e9}", "d/cafe\u{301}")] {
+            let (planted, folder) = (format!("{alias}/planted"), format!("{alias}/sub"));
+            for hidden in [Raw::File(&planted, 0o755, b"planted"), Raw::Folder(&folder, 0o755)] {
+                let out = base.path().join("out");
+                let _ = unpack(&raw_tar(&[Raw::Folder("d", 0o755), Raw::Link(link, target), hidden]), &out);
+                assert_eq!(names_in(&outside), Vec::<String>::new(), "{alias} was written through {link}");
+                let _ = remove_tree(&out);
+            }
+        }
+    }
+
+    #[test]
+    fn names_that_are_equal_on_this_disk_are_refused_not_merged() {
+        let base = tempdir().unwrap();
+        fs::write(base.path().join("probe"), b"").unwrap();
+        if !base.path().join("PROBE").exists() {
+            return;
+        }
+        for entries in [
+            vec![Raw::Folder("x", 0o755), Raw::Folder("x/Docs", 0o755), Raw::Folder("x/docs", 0o755)],
+            vec![Raw::File("x/Docs/a", 0o644, b"a"), Raw::File("x/docs/b", 0o644, b"b")],
+            vec![Raw::File("x/Makefile", 0o644, b"a"), Raw::File("x/makefile", 0o644, b"b")],
+        ] {
+            let out = base.path().join("out");
+            let err = format!("{:#}", unpack(&raw_tar(&entries), &out).unwrap_err());
+            assert!(err.contains("same name on this disk"), "{err}");
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    fn old_copy_is_kept_when_it_cannot_be_moved_back() {
+        let base = tempdir().unwrap();
+        let (to, stage) = (base.path().join("site"), base.path().join(".stage"));
+        write(&to.join("mine.html"), b"mine");
+        write(&stage.join("new/site/theirs.html"), b"theirs");
+        fs::create_dir(stage.join("old")).unwrap();
+        let aside = move_aside(&to, stage.join("old/0")).unwrap();
+        write(&to.join("recreated.html"), b"by another program");
+
+        let mut stranded = Vec::new();
+        put_back(&aside, &to, &mut stranded);
+        clear_stage(&stage, &stranded);
+        assert_eq!(stranded, vec![stage.join("old/0")]);
+        assert_eq!(fs::read(stage.join("old/0/mine.html")).unwrap(), b"mine");
+        assert!(!stage.join("new").exists());
+
+        remove_tree(&to).unwrap();
+        stranded.clear();
+        put_back(&aside, &to, &mut stranded);
+        clear_stage(&stage, &stranded);
+        assert_eq!(names_in(&to), vec!["mine.html"]);
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn folders_a_bundle_does_not_list_are_limited() {
+        let (src, base) = (tempdir().unwrap(), tempdir().unwrap());
+        let deep = "a/".repeat(300);
+        let mut builder = Builder::new(Vec::new());
+        for number in 0..40 {
+            let name = format!("{number}/{deep}end");
+            builder.append_data(&mut header(EntryType::Regular, 0, 0o644), name, io::empty()).unwrap();
+        }
+        let out = base.path().join("out");
+        let err = format!("{:#}", unpack(&builder.into_inner().unwrap(), &out).unwrap_err());
+        assert!(err.contains("folders it does not list"), "{err}");
+        assert!(!out.exists());
+
+        fs::create_dir_all(src.path().join(format!("tree/{deep}"))).unwrap();
+        let listed = pack(&[src.path().join("tree")]).unwrap();
+        assert_eq!(listed.entries, 301);
+        unpack(&listed.tar, &out).unwrap();
+        assert!(out.join(format!("tree/{deep}")).is_dir());
+    }
+
+    #[test]
+    fn a_folder_that_is_put_back_keeps_all_its_mode_bits() {
+        let base = tempdir().unwrap();
+        for mode in [0o1755, 0o1555] {
+            let (site, kept) = (base.path().join("site"), base.path().join("old/0"));
+            fs::create_dir_all(&site).unwrap();
+            fs::create_dir_all(base.path().join("old")).unwrap();
+            fs::set_permissions(&site, fs::Permissions::from_mode(mode)).unwrap();
+            let aside = move_aside(&site, kept).unwrap();
+            let mut stranded = Vec::new();
+            put_back(&aside, &site, &mut stranded);
+            assert_eq!((mode_bits(&site), stranded), (mode, vec![]));
+            remove_tree(&site).unwrap();
+        }
+    }
+
+    #[test]
+    fn link_targets_arrive_exactly_as_written() {
+        let (src, out) = (tempdir().unwrap(), tempdir().unwrap());
+        let tree = src.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        let long = format!("..//{}./end/", "deep//".repeat(60));
+        let targets = ["a//b", "./a/./b", "folder/", "/abs//olute", &long];
+        for (number, target) in targets.iter().enumerate() {
+            std::os::unix::fs::symlink(target, tree.join(format!("{}{number}", "n".repeat(120)))).unwrap();
+        }
+        unpack(&pack(&[tree]).unwrap().tar, out.path()).unwrap();
+        for (number, target) in targets.iter().enumerate() {
+            let arrived = fs::read_link(out.path().join(format!("tree/{}{number}", "n".repeat(120)))).unwrap();
+            assert_eq!(arrived.to_str().unwrap(), *target);
+        }
+    }
+
+    #[test]
+    fn read_only_folders_can_be_replaced() {
+        let base = tempdir().unwrap();
+        let tar = raw_tar(&[Raw::Folder("vendor", 0o555), Raw::File("vendor/lib.rs", 0o444, b"code")]);
+        unpack(&tar, base.path()).unwrap();
+        let again = unpack_into(&tar, base.path(), true);
+        let mode = mode_bits(&base.path().join("vendor"));
+        fs::set_permissions(base.path().join("vendor"), fs::Permissions::from_mode(0o755)).unwrap();
+        again.unwrap();
+        assert_eq!(mode, 0o555);
+        assert_eq!(names_in(base.path()), vec!["vendor"]);
+    }
+
+    #[test]
+    fn folders_created_for_a_failed_bundle_are_removed() {
+        let base = tempdir().unwrap();
+        let clash = raw_tar(&[Raw::File("a", 0o644, b"a"), Raw::File("a/b", 0o644, b"b")]);
+        assert!(unpack(&clash, &base.path().join("one/two/three")).is_err());
+        assert_eq!(names_in(base.path()), Vec::<String>::new());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_are_not_utf8_arrive() {
+        use std::os::unix::ffi::OsStrExt;
+        let (src, out) = (tempdir().unwrap(), tempdir().unwrap());
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        fs::write(src.path().join(name), b"menu").unwrap();
+        unpack(&pack(&[src.path().join(name)]).unwrap().tar, out.path()).unwrap();
+        assert_eq!(fs::read(out.path().join(name)).unwrap(), b"menu");
+    }
+
+    #[test]
+    fn very_long_paths_are_refused_quickly() {
+        let base = tempdir().unwrap();
+        let deep = "a/".repeat(500_000);
+        let mut builder = Builder::new(Vec::new());
+        for (kind, name) in [(EntryType::Symlink, format!("{deep}link")), (EntryType::Regular, format!("{deep}file"))] {
+            let mut long = header(EntryType::GNULongName, name.len() as u64 + 1, 0o644);
+            long.set_cksum();
+            builder.append(&long, [name.as_bytes(), &[0]].concat().as_slice()).unwrap();
+            let mut entry = header(kind, 0, 0o644);
+            entry.as_gnu_mut().unwrap().name[..1].copy_from_slice(b"x");
+            entry.as_gnu_mut().unwrap().linkname[..1].copy_from_slice(b"y");
+            entry.set_cksum();
+            builder.append(&entry, io::empty()).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let err = format!("{:#}", unpack(&builder.into_inner().unwrap(), &base.path().join("out")).unwrap_err());
+        assert!(err.contains("path is longer than"), "{}", &err[..err.len().min(200)]);
+        assert!(err.len() < 1000, "the path itself must not flood the message");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn special_files_are_not_sent_as_an_empty_bundle() {
+        let base = tempdir().unwrap();
+        let socket = base.path().join("app.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let err = format!("{:#}", pack(&[socket]).err().unwrap());
+        assert!(err.contains("not a file, folder or link"), "{err}");
+        write(&base.path().join("notes.txt"), b"notes");
+        assert_eq!(pack(&[base.path().to_path_buf()]).unwrap().entries, 2, "inside a folder it is only skipped");
+    }
+
+    #[test]
+    fn inputs_over_the_limit_are_refused_before_reading() {
+        let base = tempdir().unwrap();
+        let huge = fs::File::create(base.path().join("disk.img")).unwrap();
+        huge.set_len(crate::protocol::MAX_BUNDLE_BYTES + 1).unwrap();
+        let started = std::time::Instant::now();
+        let err = format!("{:#}", pack(&[base.path().to_path_buf()]).err().unwrap());
+        assert!(err.contains("more than a receiver accepts"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
     }
 
     #[test]
