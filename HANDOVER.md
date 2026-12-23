@@ -1,6 +1,6 @@
 # qrx handover
 
-State of the qrx project on 2026-12-22, and what to do first on the next machine.
+State of the qrx project on 2026-12-23, and what to do first on the next machine.
 For: the developer continuing on another machine, and any coding agent working with them
 
 ## Status at handover
@@ -8,11 +8,11 @@ For: the developer continuing on another machine, and any coding agent working w
 | Area                     | State                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------- |
 | Build                    | Release and debug builds pass; `cargo clippy --all-targets` reports nothing                  |
-| Tests                    | 181 pass: 98 unit, 12 synthetic, 71 end-to-end                                               |
+| Tests                    | 227 pass: 134 unit, 12 synthetic, 81 end-to-end                                              |
 | Checked without hardware | Whole pipeline through stored frames, a simulated camera, a video file and a pseudo-terminal |
 | Not checked              | Reading a real screen, reading a real camera, real transfer speed                            |
 | Version control          | Git, branch `main`, no remote yet; each commit builds and passes its own tests               |
-| Code review              | Done on 2026-12-22; all ten findings fixed the same day, each with a test                    |
+| Code review              | Done twice, on 2026-12-22 and 2026-12-23; every reported finding is fixed                    |
 | Built on                 | macOS 27.2.1 arm64, rustc 1.92.0, CMake 4.2.1, ffmpeg 9.1                                    |
 
 > [!important]
@@ -27,8 +27,8 @@ The receiver reads frames from a camera, a screen, images or a video, and writes
 
 ## Move the project
 
-Copy the folder without `target/` (3.6 GB of build output) and `out/`.
-The rest is 1.7 MB.
+Copy the folder without `target/` (4.4 GB of build output) and `out/`.
+The archive is about 1.1 MB, git history included.
 Run this from the folder that contains `qr-reader`:
 
 ```bash
@@ -40,6 +40,14 @@ Unpack it on the new machine:
 ```bash
 tar -xzf qr-reader.tgz
 ```
+
+Then rebuild the samples there, once Rust and CMake are installed:
+
+```bash
+make samples
+```
+
+macOS `tar` changes the spelling of the umlaut in `überblick.md`; without this step `verify` reports a false `FAIL` for `S=project` and `S=all` between two machines.
 
 Install these before building:
 
@@ -100,21 +108,28 @@ Run these in order, in Terminal or iTerm, and stop at the first one that fails.
 
 ## Live attempts on the first machine
 
-All three ran inside the Claude desktop app's terminal pane, 80 columns by 24 rows.
+All four ran inside the Claude desktop app's terminal pane, 80 columns by 24 rows.
 
-| Attempt                              | Result                                             | What changed afterwards                                                                        |
-| ------------------------------------ | -------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `make live-send S=docs V=15 FPS=8`   | Refused: version 15 needs 81x42                    | The error now names the largest version that fits (6 in 80x24)                                 |
-| `make live-recv S=docs SRC=camera:6` | No output; Ctrl-C left `ffmpeg` running            | 15 s first-frame limit, an `opening camera` line, and an interrupt handler that stops `ffmpeg` |
-| `make selftest S=docs FPS=8`         | `camera 6 gave no picture within 15 s`, clean exit | Nothing; see the findings below                                                                |
+| Attempt                                               | Result                                                                   | What changed afterwards                                                                        |
+| ----------------------------------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `make live-send S=docs V=15 FPS=8`                    | Refused: version 15 needs 81x42                                          | The error now names the largest version that fits (6 in 80x24)                                 |
+| `make live-recv S=docs SRC=camera:6`                  | No output; Ctrl-C left `ffmpeg` running                                  | 15 s first-frame limit, an `opening camera` line, and an interrupt handler that stops `ffmpeg` |
+| `make selftest S=docs FPS=8`                          | `camera 6 gave no picture within 15 s`, clean exit                       | The capture command now passes each picture on once; see below                                 |
+| `make selftest S=docs FPS=8`, after the second review | Stopped with Ctrl-C while opening the screen; exit 130, no `ffmpeg` left | Nothing; the capture fix is still unproven                                                     |
 
 Findings from the third attempt:
 
 - ffmpeg opens the screen device, configures it, picks the `uyvy422` pixel format, then waits for a first frame that never arrives.
 - That is what a missing Screen Recording permission looks like.
-- Whether macOS showed a permission prompt is not known.
+- On 2026-12-23 macOS reported that Screen Recording is not allowed for commands started from this app; that was asked from the coding agent's shell, not from the terminal pane.
+- Whether macOS ever showed a permission prompt is not known.
 - The app starts child processes through a helper named `disclaimer`, so the permission may not attach to the app itself.
 - While it waits, ffmpeg ignores both interrupt and terminate signals; only a kill signal stops it.
+
+The second review found another reason for live capture to fail, separate from the permission.
+ffmpeg was started without a frame-rate mode, so it would fill the time between two macOS pictures with about 33,000 copies of the first one, and the receiver would never reach the second.
+This comes from reading ffmpeg's code path, not from a live run.
+The receiver now passes `-fps_mode passthrough` (`-vsync passthrough` before ffmpeg 5.1), so every picture arrives once.
 
 ## Open questions
 
@@ -151,7 +166,11 @@ target/release/qrx recv --list-cameras
 
 ## Review findings and fixes
 
-A code review on 2026-12-22 covered performance, security, practices, patterns, testability, maintainability and documentation.
+Two reviews were done: a broad one on 2026-12-22 and a bug hunt over the whole code on 2026-12-23.
+
+### First review, 2026-12-22
+
+It covered performance, security, practices, patterns, testability, maintainability and documentation.
 All ten findings are fixed, and each fix has a test.
 The receiver now treats the sender as untrusted; the README lists what it refuses.
 
@@ -169,9 +188,10 @@ The receiver now treats the sender as untrusted; the README lists what it refuse
 | Build       | `rust-version` said 1.87; the code needs 1.88                        | Set to 1.88 in `Cargo.toml` and the README                                                               |
 
 The old attack frame is now refused with no allocation.
-The largest claim still accepted now costs 33 to 37 MB of memory, measured, against 334 MB before.
+The largest claim still accepted costs 33 to 37 MB of memory, measured, against 334 MB before.
+Since the second review the receiver holds up to four transfers side by side, so four such claims would cost about 150 MB; that sum is calculated, not measured.
 
-Measured during the review, on the first machine:
+Measured during the first review, on the first machine:
 
 | Step                                                   | Cost    |
 | ------------------------------------------------------ | ------- |
@@ -181,6 +201,36 @@ Measured during the review, on the first machine:
 | Encode and render one version 40 frame                 | 11.5 ms |
 
 Processing is far faster than any camera frame rate, so the optical channel sets the speed, not the code.
+
+### Second review, 2026-12-23
+
+| Area        | Finding                                                                                    | Fix                                                                                                      |
+| ----------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| Capture     | ffmpeg repeated every macOS capture picture thousands of times                             | Frame-rate mode `passthrough`; not yet checked on a real capture                                         |
+| Security    | A link spelled in another case or accent form let a bundle write outside the output folder | Folders are created one by one and links are never followed                                              |
+| Security    | Very long paths in a bundle kept the receiver busy for over a minute                       | Paths over 4096 bytes and more than 10,000 unlisted folders are refused; link checks use a sorted lookup |
+| Data loss   | `selftest --keep` replaced files of the same name                                          | Existing names are refused before anything is shown                                                      |
+| Data loss   | `recv --force` could delete the earlier copy when putting the new one in place failed      | The earlier copy is moved back, or kept and named in the error                                           |
+| Correctness | `tar ... \| qrx send -` failed on macOS                                                    | Keys are read from the terminal behind stdout                                                            |
+| Correctness | 10-bit video could not be read                                                             | ffmpeg converts every picture to 8-bit grey                                                              |
+| Correctness | A stray code could wipe or block a transfer                                                | Up to four transfers are collected side by side                                                          |
+| Correctness | A transfer that would be refused was refused only at the end                               | Size and names are checked within the first frames; the sender repeats them every 64th frame             |
+| Correctness | `--timeout` and `--json` were ignored while the source opened                              | Both cover opening the source                                                                            |
+| Correctness | `--force` could not replace a read-only folder                                             | Permissions are widened for the move and set again afterwards                                            |
+| Correctness | `send` hashed and packed inputs over 4 GiB, and sent pipes and sockets as nothing          | Sizes are added up first; inputs with nothing to send are refused                                        |
+| Correctness | `verify` hung on named pipes                                                               | Pipes and sockets are not opened                                                                         |
+| Correctness | `sim` and `send --frames-out` mixed new frames with old ones                               | A folder that already holds images is refused                                                            |
+| Correctness | A complete transfer was reported as incomplete when another code had been seen first       | It counts when the source ends, if more of it was read than of the one followed                          |
+| Correctness | A full disk was noticed only after the whole transfer                                      | Free space is compared with the announced size within the first frames                                   |
+| Correctness | Ctrl-C while the self-test compared files left its temporary copy behind                   | The copy is removed before the program exits                                                             |
+| Correctness | Very deep folders ran out of open files, and a failed cleanup said nothing                 | One folder is open at a time; anything that cannot be removed is named                                   |
+| Correctness | Output into a closed pipe crashed                                                          | Results are written without panicking                                                                    |
+| Terminal    | A closed window or a stop signal left the terminal hidden or a process running             | One interrupt handler stops ffmpeg, restores the terminal and exits with 130                             |
+
+Known and left as they are:
+
+- One crafted frame that copies the visible transfer id can spoil a transfer; the hash check then refuses it. The channel has no authentication.
+- Links that point outside the output folder are created as links, and never written through.
 
 ## Design decisions
 
@@ -197,15 +247,15 @@ Processing is far faster than any camera frame rate, so the optical channel sets
 
 ## Test harness
 
-| Command                                                 | Covers                                                                                                                             | Size                 |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| `make test`                                             | Unit tests in every module                                                                                                         | 77 tests, under 1 s  |
-| `make synthetic`                                        | In memory: pack, frame sequence, faulty channel, read back, compare                                                                | 12 tests, 4 to 9 s   |
-| `make e2e`                                              | The real binary: 17 scenarios through clean, lossy and camera channels, plus video, pseudo-terminal, interrupt and self-test cases | 66 tests, 20 to 40 s |
-| `make check`                                            | All three                                                                                                                          | About 1 minute       |
-| `make demo S=<sample> PROFILE=<clean, lossy or camera>` | One sample through send, simulated channel, receive, verify                                                                        | Seconds              |
+| Command                                                 | Covers                                                                                                                                      | Size                 |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `make test`                                             | Unit tests in every module                                                                                                                  | 134 tests, under 1 s |
+| `make synthetic`                                        | In memory: pack, frame sequence, faulty channel, read back, compare                                                                         | 12 tests, 6 to 20 s  |
+| `make e2e`                                              | The real binary: 17 scenarios through clean, lossy and camera channels, plus video, pseudo-terminal, interrupt, refusal and self-test cases | 81 tests, 20 to 60 s |
+| `make check`                                            | All three                                                                                                                                   | About 1 minute       |
+| `make demo S=<sample> PROFILE=<clean, lossy or camera>` | One sample through send, simulated channel, receive, verify                                                                                 | Seconds              |
 
-Two end-to-end tests need `ffmpeg` and several need the `script` command.
+A few end-to-end tests need `ffmpeg` and several need the `script` command.
 A test that lacks its tool prints `SKIPPED` and passes; no test skipped on the first machine.
 
 ## Known limits
@@ -215,7 +265,7 @@ A test that lacks its tool prints `SKIPPED` and passes; no test skipped on the f
 - The self-test reads the screen on macOS only.
 - A full-resolution screen is a large picture to decode 30 times a second; the cost has not been measured.
 - Camera listing is written for macOS and Linux only.
-- Payloads are capped at 4 GiB and 1,048,576 packets; `recv` accepts 256 MB unless `--max-size` raises it.
+- Inputs and payloads are capped at 4 GiB, and a payload at 1,048,576 packets; `recv` accepts 256 MB unless `--max-size` raises it.
 
 ## Rules for continuing
 
