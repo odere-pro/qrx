@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use image::codecs::gif::{GifEncoder, Repeat};
 use image::codecs::jpeg::JpegEncoder;
 use image::{Delay, Frame, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
@@ -507,6 +507,11 @@ fn readme(g: &Gen) -> Result<()> {
 
 fn main() -> Result<()> {
     let root = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "samples".to_string()));
+    let readme_text = fs::read_to_string(root.join("README.md")).unwrap_or_default();
+    let used = fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_some());
+    if used && !readme_text.contains("cargo run --example gen-samples") {
+        bail!("{} holds other files; give an empty folder or an earlier samples folder", root.display());
+    }
     for dir in ["images", "pdfs", "archives", "docs", "project", "edge"] {
         let path = root.join(dir);
         if path.exists() {

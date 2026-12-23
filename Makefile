@@ -13,14 +13,14 @@ FPS     ?= 10
 SRC     ?= camera
 # Self-test reader: empty for the main screen, or camera:N.
 SCREEN  ?=
-OUT     ?= out
+OUT     := out
 
 ifeq ($(S),all)
 SAMPLE := samples
 NAME   := samples
 else
 SAMPLE := samples/$(S)
-NAME   := $(notdir $(S))
+NAME   := $(notdir $(patsubst %/,%,$(S)))
 endif
 
 .PHONY: help build test synthetic e2e check samples demo selftest live-send live-recv cameras clean
@@ -58,10 +58,10 @@ samples:
 
 # send -> frame images -> simulated channel -> recv -> verify, no camera needed.
 demo: build
-	rm -rf $(OUT)/demo
-	$(QRX) send "$(SAMPLE)" --frames-out $(OUT)/demo/frames --px 8 --overhead 1.6
-	$(QRX) sim $(OUT)/demo/frames $(OUT)/demo/seen --profile $(PROFILE)
-	$(QRX) recv -o $(OUT)/demo/received --source images:$(OUT)/demo/seen
+	rm -rf "$(OUT)/demo"
+	$(QRX) send "$(SAMPLE)" --frames-out "$(OUT)/demo/frames" --px 8 --overhead 1.6
+	$(QRX) sim "$(OUT)/demo/frames" "$(OUT)/demo/seen" --profile $(PROFILE)
+	$(QRX) recv -o "$(OUT)/demo/received" --source "images:$(OUT)/demo/seen"
 	$(QRX) verify "$(SAMPLE)" "$(OUT)/demo/received/$(NAME)"
 
 # One machine, one terminal: the sender draws here, the screen is read back, the result is compared.
@@ -72,8 +72,8 @@ live-send: build
 	$(QRX) send "$(SAMPLE)" --qr-version $(V) --fps $(FPS)
 
 live-recv: build
-	rm -rf $(OUT)/live
-	$(QRX) recv -o $(OUT)/live --source "$(SRC)"
+	rm -rf "$(OUT)/live"
+	$(QRX) recv -o "$(OUT)/live" --source "$(SRC)"
 	$(QRX) verify "$(SAMPLE)" "$(OUT)/live/$(NAME)"
 
 cameras: build
@@ -81,4 +81,4 @@ cameras: build
 
 clean:
 	$(CARGO) clean
-	rm -rf $(OUT)
+	rm -rf "$(OUT)/demo" "$(OUT)/live"
