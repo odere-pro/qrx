@@ -1,18 +1,19 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::bundle::{mode_of, printable};
+use crate::bundle::{children, mode_of, printable};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     File { size: u64, sha256: String, mode: u32 },
     Dir { mode: u32 },
     Link { target: String },
+    Special,
 }
 
 impl Entry {
@@ -21,6 +22,7 @@ impl Entry {
             Entry::File { .. } => "file",
             Entry::Dir { .. } => "folder",
             Entry::Link { .. } => "link",
+            Entry::Special => "special file",
         }
     }
 }
@@ -71,19 +73,20 @@ fn entry_for(path: &Path) -> Result<Entry> {
         Ok(Entry::Link { target })
     } else if file_type.is_dir() {
         Ok(Entry::Dir { mode: mode_of(&meta) })
-    } else {
+    } else if file_type.is_file() {
         let (size, sha256) = hash_file(path)?;
         Ok(Entry::File { size, sha256, mode: mode_of(&meta) })
+    } else {
+        Ok(Entry::Special)
     }
 }
 
 fn walk(root: &Path, rel: &str, out: &mut Manifest) -> Result<()> {
     let here = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
-    for child in fs::read_dir(&here).with_context(|| format!("cannot list {}", here.display()))? {
-        let child = child?;
-        let name = child.file_name().to_string_lossy().into_owned();
+    for child in children(&here).with_context(|| format!("cannot list {}", here.display()))? {
+        let name = child.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let child_rel = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-        let entry = entry_for(&child.path())?;
+        let entry = entry_for(&child)?;
         let is_dir = matches!(entry, Entry::Dir { .. });
         out.insert(child_rel.clone(), entry);
         if is_dir {
@@ -93,20 +96,24 @@ fn walk(root: &Path, rel: &str, out: &mut Manifest) -> Result<()> {
     Ok(())
 }
 
+fn resolve(path: &Path) -> Result<PathBuf> {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if is_link {
+        fs::canonicalize(path).with_context(|| format!("{} is a link that leads nowhere", path.display()))
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
 pub fn manifest(path: &Path) -> Result<Manifest> {
     let mut out = Manifest::new();
-    let is_link = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
-    let resolved = if is_link {
-        fs::canonicalize(path).with_context(|| format!("{} is a link that leads nowhere", path.display()))?
-    } else {
-        path.to_path_buf()
-    };
-    let path = resolved.as_path();
-    let top = entry_for(path)?;
-    if matches!(top, Entry::Dir { .. }) {
-        walk(path, "", &mut out)?;
-    } else {
-        out.insert(String::new(), top);
+    let resolved = resolve(path)?;
+    match entry_for(&resolved)? {
+        Entry::Dir { .. } => walk(&resolved, "", &mut out)?,
+        Entry::Special => bail!("{} is not a file, folder or link", path.display()),
+        top => {
+            out.insert(String::new(), top);
+        }
     }
     Ok(out)
 }
@@ -139,6 +146,7 @@ fn describe_difference(expected: &Entry, actual: &Entry) -> Option<String> {
         (Entry::Link { target: e }, Entry::Link { target: a }) => {
             (e != a).then(|| format!("link target {e} -> {a}"))
         }
+        (Entry::Special, Entry::Special) => None,
         (e, a) => Some(format!("{} -> {}", e.kind(), a.kind())),
     }
 }
@@ -146,11 +154,12 @@ fn describe_difference(expected: &Entry, actual: &Entry) -> Option<String> {
 pub fn compare(expected: &Manifest, actual: &Manifest) -> Report {
     let mut missing = Vec::new();
     let mut changed = Vec::new();
-    let mut identical = 0;
+    let (mut identical, mut skipped) = (0, 0);
     let show = |p: &str| if p.is_empty() { ".".to_string() } else { p.to_string() };
 
     for (path, want) in expected {
         match actual.get(path) {
+            None if matches!(want, Entry::Special) => skipped += 1,
             None => missing.push(show(path)),
             Some(got) => match describe_difference(want, got) {
                 None => identical += 1,
@@ -162,7 +171,7 @@ pub fn compare(expected: &Manifest, actual: &Manifest) -> Report {
 
     Report {
         ok: missing.is_empty() && extra.is_empty() && changed.is_empty(),
-        entries: expected.len(),
+        entries: expected.len() - skipped,
         identical,
         missing,
         extra,
@@ -189,7 +198,14 @@ pub fn verify(expected: &Path, actual: &Path) -> Result<Report> {
             }],
         });
     }
-    Ok(compare(&want, &got))
+    let mut report = compare(&want, &got);
+    if want_is_tree
+        && let Some(reason) = describe_difference(&entry_for(&resolve(expected)?)?, &entry_for(&resolve(actual)?)?)
+    {
+        report.changed.insert(0, Change { path: ".".into(), reason });
+        report.ok = false;
+    }
+    Ok(report)
 }
 
 impl Report {
@@ -402,5 +418,40 @@ mod tests {
 
         std::os::unix::fs::symlink("gone", dir.path().join("dangling")).unwrap();
         assert!(verify(&dir.path().join("dangling"), &dir.path().join("copy")).is_err());
+    }
+
+    #[test]
+    fn widened_top_folder_is_reported() {
+        let base = tempdir().unwrap();
+        let (a, b) = (base.path().join("a"), base.path().join("b"));
+        write(&a.join("f"), b"same");
+        write(&b.join("f"), b"same");
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o777)).unwrap();
+        let report = verify(&a, &b).unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.changed, vec![Change { path: ".".into(), reason: "permissions widened 700 -> 777".into() }]);
+        assert!(verify(&b, &a).unwrap().ok, "narrower is fine");
+    }
+
+    #[test]
+    fn sockets_and_pipes_are_not_opened() {
+        let base = tempdir().unwrap();
+        let (a, b) = (base.path().join("a"), base.path().join("b"));
+        write(&a.join("f"), b"same");
+        write(&b.join("f"), b"same");
+        let _listener = std::os::unix::net::UnixListener::bind(a.join("sock")).unwrap();
+        let pipe = std::process::Command::new("mkfifo").arg(a.join("pipe")).status().is_ok_and(|s| s.success());
+        assert!(pipe, "mkfifo is needed for this test");
+
+        let report = verify(&a, &b).unwrap();
+        assert!(report.ok, "{}", report.render());
+        assert_eq!((report.entries, report.identical), (1, 1));
+        assert_eq!(verify(&b, &a).unwrap().extra, vec!["pipe", "sock"]);
+        assert!(verify(&a, &a).unwrap().ok);
+        assert!(verify(&a.join("pipe"), &a.join("pipe")).is_err());
+        fs::remove_file(b.join("f")).unwrap();
+        std::os::unix::fs::symlink("nowhere", b.join("pipe")).unwrap();
+        assert_eq!(verify(&a, &b).unwrap().changed[0].reason, "special file -> link");
     }
 }

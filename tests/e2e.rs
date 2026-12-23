@@ -744,3 +744,21 @@ fn timeout_fires_while_the_source_is_silent() {
     assert!(took < std::time::Duration::from_secs(8), "took {took:?}");
     assert!(!work.path().join("out").exists());
 }
+
+#[test]
+fn deep_folders_need_few_open_files() {
+    let work = TempDir::new().unwrap();
+    let deep = work.path().join("deep");
+    fs::create_dir_all(deep.join("d/".repeat(120))).unwrap();
+    fs::write(deep.join("d/".repeat(120)).join("end.txt"), "end").unwrap();
+    let limited = |rest: &str| {
+        let shell = format!("ulimit -n 48; '{}' {rest}", env!("CARGO_BIN_EXE_qrx"));
+        run(Command::new("sh").current_dir(work.path()).args(["-c", &shell]));
+    };
+    limited("send deep --frames-out frames --px 2");
+    limited("recv -o out --source images:frames");
+    limited("recv -o out --source images:frames --force");
+    limited("verify deep out/deep");
+    let left: Vec<_> = fs::read_dir(work.path().join("out")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["deep"]);
+}
