@@ -3,6 +3,7 @@ pub mod decode;
 pub mod fountain;
 pub mod protocol;
 pub mod recv;
+pub mod selftest;
 pub mod render;
 pub mod send;
 pub mod sim;
