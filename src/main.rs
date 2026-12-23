@@ -1,0 +1,293 @@
+use anyhow::{Result, bail};
+use clap::{Args, Parser, Subcommand};
+use qrcode::EcLevel;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use qrx::protocol::MAX_BUNDLE_BYTES;
+use qrx::recv::{self, RecvOpts};
+use qrx::selftest::{self, SelfTestOpts};
+use qrx::send::{self, SendOpts};
+use qrx::sim::{self, SimOpts};
+use qrx::source::{self, SourceSpec};
+use qrx::{render, verify};
+
+#[derive(Parser)]
+#[command(name = "qrx", version, about = "Screen-to-screen file transfer over animated QR codes")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    #[command(about = "Show files and folders as QR frames in this terminal")]
+    Send(SendArgs),
+    #[command(about = "Read QR frames from a camera, images or a video and write the files")]
+    Recv(RecvArgs),
+    #[command(about = "Degrade dumped frames the way a camera would, for testing")]
+    Sim(SimArgs),
+    #[command(about = "Compare two files or trees: paths, sizes, hashes, permissions")]
+    Verify(VerifyArgs),
+    #[command(about = "Send in this terminal and read the frames back from the screen, then compare")]
+    Selftest(SelftestArgs),
+}
+
+#[derive(Args)]
+struct SelftestArgs {
+    #[arg(required = true, help = "Files and folders to send and read back")]
+    paths: Vec<PathBuf>,
+    #[arg(long, default_value_t = 10.0, help = "Frames per second")]
+    fps: f64,
+    #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version 3..40, or `auto` to fit the terminal")]
+    qr_version: QrVersion,
+    #[arg(long, default_value = "L", value_parser = render::parse_ec, help = "Error-correction level: L, M, Q or H")]
+    ec: EcLevel,
+    #[arg(long, help = "Send the bundle without zstd compression")]
+    no_compress: bool,
+    #[arg(long, help = "What reads the frames: camera:N, images:<dir> or video:<file> [default: the main screen]")]
+    source: Option<SourceSpec>,
+    #[arg(long, value_name = "SEC", help = "Give up after this many seconds [default: four passes plus 30]")]
+    timeout: Option<f64>,
+    #[arg(long, value_name = "DIR", help = "Keep the files read back in this folder")]
+    keep: Option<PathBuf>,
+    #[arg(long, help = "Print the result as JSON")]
+    json: bool,
+    #[arg(long, hide = true)]
+    max_frames: Option<u64>,
+}
+
+#[derive(Args)]
+struct SendArgs {
+    #[arg(required = true, help = "Files and folders to send, or `-` for stdin")]
+    paths: Vec<PathBuf>,
+    #[arg(long, default_value_t = 10.0, help = "Frames per second")]
+    fps: f64,
+    #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version 3..40, or `auto` to fit the terminal")]
+    qr_version: QrVersion,
+    #[arg(long, default_value = "L", value_parser = render::parse_ec, help = "Error-correction level: L, M, Q or H")]
+    ec: EcLevel,
+    #[arg(long, help = "Send the bundle without zstd compression")]
+    no_compress: bool,
+    #[arg(long, value_name = "DIR", help = "Write frames as PNG files here instead of drawing them")]
+    frames_out: Option<PathBuf>,
+    #[arg(long, default_value_t = 1.3, help = "With --frames-out: frames to write, as a multiple of the minimum")]
+    overhead: f64,
+    #[arg(long, default_value_t = 4, help = "With --frames-out: pixels per QR module")]
+    px: u32,
+    #[arg(long, default_value = "stdin.bin", help = "File name for stdin data on the receiving side")]
+    name: String,
+    #[arg(long, hide = true)]
+    max_frames: Option<u64>,
+}
+
+#[derive(Args)]
+struct RecvArgs {
+    #[arg(short, long, default_value = "qrx-out", help = "Folder to unpack into")]
+    out: PathBuf,
+    #[arg(long, default_value = "camera", help = "camera[:N], images:<dir> or video:<file>")]
+    source: SourceSpec,
+    #[arg(long, help = "List cameras and exit")]
+    list_cameras: bool,
+    #[arg(long, value_name = "SEC", help = "Give up after this many seconds")]
+    timeout: Option<f64>,
+    #[arg(long, value_name = "SIZE", default_value = "256M", value_parser = parse_size, help = "Largest transfer to accept, unpacked: bytes, or a number with K, M or G, up to 4G")]
+    max_size: u64,
+    #[arg(long, help = "Replace files and folders of the same name in the output folder")]
+    force: bool,
+    #[arg(long, help = "Print the result as JSON")]
+    json: bool,
+}
+
+#[derive(Args)]
+struct SimArgs {
+    #[arg(help = "Folder of PNG frames from `send --frames-out`")]
+    input: PathBuf,
+    #[arg(help = "Folder to write the degraded frames to")]
+    output: PathBuf,
+    #[arg(long, default_value = "clean", help = "Starting point: clean, lossy or camera")]
+    profile: String,
+    #[arg(long, help = "Chance a frame is lost, 0..1")]
+    drop: Option<f64>,
+    #[arg(long, help = "Chance a frame is seen twice, 0..1")]
+    dup: Option<f64>,
+    #[arg(long, help = "Deliver frames in random order")]
+    shuffle: bool,
+    #[arg(long, help = "Gaussian blur sigma in pixels")]
+    blur: Option<f32>,
+    #[arg(long, help = "Noise amplitude, 0..1")]
+    noise: Option<f64>,
+    #[arg(long, help = "Resize factor")]
+    scale: Option<f32>,
+    #[arg(long, help = "Rotation in degrees")]
+    rotate: Option<f32>,
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    #[arg(long, help = "Print the result as JSON")]
+    json: bool,
+}
+
+#[derive(Args)]
+struct VerifyArgs {
+    #[arg(help = "What was sent")]
+    expected: PathBuf,
+    #[arg(help = "What arrived")]
+    actual: PathBuf,
+    #[arg(long, help = "Print the result as JSON")]
+    json: bool,
+}
+
+#[derive(Clone, Copy)]
+struct QrVersion(Option<u8>);
+
+fn parse_qr_version(s: &str) -> Result<QrVersion, String> {
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(QrVersion(None));
+    }
+    match s.parse::<u8>() {
+        Ok(v) if (3..=40).contains(&v) => Ok(QrVersion(Some(v))),
+        _ => Err(format!("QR version must be `auto` or 3..40, got {s:?}")),
+    }
+}
+
+fn parse_size(s: &str) -> Result<u64, String> {
+    let text = s.trim();
+    let split = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (digits, unit) = text.split_at(split);
+    let scale: Option<u64> = match unit.to_ascii_uppercase().as_str() {
+        "" | "B" => Some(1),
+        "K" | "KB" => Some(1 << 10),
+        "M" | "MB" => Some(1 << 20),
+        "G" | "GB" => Some(1 << 30),
+        _ => None,
+    };
+    scale
+        .and_then(|scale| digits.parse::<u64>().ok()?.checked_mul(scale))
+        .filter(|bytes| (1..=MAX_BUNDLE_BYTES).contains(bytes))
+        .ok_or_else(|| format!("size must be 1 byte to 4G, written like 500K, 64M or 1G, got {s:?}"))
+}
+
+fn run(cli: Cli) -> Result<u8> {
+    match cli.command {
+        Command::Send(args) => {
+            send::run(&SendOpts {
+                inputs: args.paths,
+                stdin_name: args.name,
+                fps: args.fps,
+                qr_version: args.qr_version.0,
+                ec: args.ec,
+                compress: !args.no_compress,
+                frames_out: args.frames_out,
+                overhead: args.overhead,
+                px: args.px,
+                max_frames: args.max_frames,
+            })?;
+            Ok(0)
+        }
+        Command::Selftest(args) => {
+            let result = selftest::run(&SelfTestOpts {
+                send: SendOpts {
+                    inputs: args.paths,
+                    stdin_name: "stdin.bin".to_string(),
+                    fps: args.fps,
+                    qr_version: args.qr_version.0,
+                    ec: args.ec,
+                    compress: !args.no_compress,
+                    frames_out: None,
+                    overhead: 1.0,
+                    px: 4,
+                    max_frames: args.max_frames,
+                },
+                source: args.source,
+                timeout: args.timeout,
+                keep: args.keep,
+                json: args.json,
+            })?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                print!("{}", result.render());
+            }
+            Ok(result.exit_code)
+        }
+        Command::Recv(args) => {
+            if args.list_cameras {
+                println!("{}", source::camera::list()?);
+                return Ok(0);
+            }
+            let result = recv::run(&RecvOpts {
+                out: args.out,
+                source: args.source,
+                timeout: args.timeout,
+                json: args.json,
+                max_bytes: args.max_size,
+                force: args.force,
+            })?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                print!("{}", result.render());
+            }
+            Ok(result.exit_code)
+        }
+        Command::Sim(args) => {
+            let mut opts = SimOpts::profile(&args.profile)?;
+            opts.seed = args.seed;
+            opts.shuffle |= args.shuffle;
+            if let Some(v) = args.drop {
+                opts.drop = v;
+            }
+            if let Some(v) = args.dup {
+                opts.dup = v;
+            }
+            if let Some(v) = args.blur {
+                opts.blur = v;
+            }
+            if let Some(v) = args.noise {
+                opts.noise = v;
+            }
+            if let Some(v) = args.scale {
+                opts.scale = v;
+            }
+            if let Some(v) = args.rotate {
+                opts.rotate = v;
+            }
+            if args.input == args.output {
+                bail!("input and output folders must differ");
+            }
+            let report = sim::run(&args.input, &args.output, &opts)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{} frames in, {} out ({} dropped, {} duplicated) -> {}",
+                    report.input,
+                    report.output,
+                    report.dropped,
+                    report.duplicated,
+                    args.output.display()
+                );
+            }
+            Ok(0)
+        }
+        Command::Verify(args) => {
+            let report = verify::verify(&args.expected, &args.actual)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", report.render());
+            }
+            Ok(if report.ok { 0 } else { 1 })
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("qrx: {error:#}");
+            ExitCode::from(1)
+        }
+    }
+}
