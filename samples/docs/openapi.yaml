@@ -1,0 +1,130 @@
+openapi: 3.0.3
+info:
+  title: Sample API
+  version: 1.0.0
+paths:
+  /users:
+    get:
+      summary: List users
+      responses:
+        '200':
+          description: OK
+    post:
+      summary: Create one of users
+      responses:
+        '201':
+          description: Created
+  /users/{id}:
+    get:
+      summary: Fetch one of users
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+        '404':
+          description: Not found
+  /orders:
+    get:
+      summary: List orders
+      responses:
+        '200':
+          description: OK
+    post:
+      summary: Create one of orders
+      responses:
+        '201':
+          description: Created
+  /orders/{id}:
+    get:
+      summary: Fetch one of orders
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+        '404':
+          description: Not found
+  /invoices:
+    get:
+      summary: List invoices
+      responses:
+        '200':
+          description: OK
+    post:
+      summary: Create one of invoices
+      responses:
+        '201':
+          description: Created
+  /invoices/{id}:
+    get:
+      summary: Fetch one of invoices
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+        '404':
+          description: Not found
+  /files:
+    get:
+      summary: List files
+      responses:
+        '200':
+          description: OK
+    post:
+      summary: Create one of files
+      responses:
+        '201':
+          description: Created
+  /files/{id}:
+    get:
+      summary: Fetch one of files
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+        '404':
+          description: Not found
+  /sessions:
+    get:
+      summary: List sessions
+      responses:
+        '200':
+          description: OK
+    post:
+      summary: Create one of sessions
+      responses:
+        '201':
+          description: Created
+  /sessions/{id}:
+    get:
+      summary: Fetch one of sessions
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+        '404':
+          description: Not found

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 220" font-family="Helvetica, Arial, sans-serif" font-size="14">
+  <title>qrx data flow</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#445"/>
+    </marker>
+  </defs>
+  <g fill="#f4f6fb" stroke="#445" stroke-width="1.5">
+    <rect x="20" y="70" width="130" height="70" rx="8"/>
+    <rect x="200" y="70" width="130" height="70" rx="8"/>
+    <rect x="430" y="70" width="130" height="70" rx="8"/>
+    <rect x="610" y="70" width="130" height="70" rx="8"/>
+  </g>
+  <g fill="#223" text-anchor="middle">
+    <text x="85" y="100">files, folders</text>
+    <text x="85" y="120">tar + zstd</text>
+    <text x="265" y="100">RaptorQ packets</text>
+    <text x="265" y="120">QR frames</text>
+    <text x="495" y="100">camera</text>
+    <text x="495" y="120">QR decode</text>
+    <text x="675" y="100">reassemble</text>
+    <text x="675" y="120">verify, unpack</text>
+    <text x="380" y="60" font-size="12" fill="#667">screen to camera, no network</text>
+  </g>
+  <g stroke="#445" stroke-width="1.5" marker-end="url(#arrow)">
+    <line x1="150" y1="105" x2="198" y2="105"/>
+    <line x1="330" y1="105" x2="428" y2="105" stroke-dasharray="6 4"/>
+    <line x1="560" y1="105" x2="608" y2="105"/>
+  </g>
+</svg>
