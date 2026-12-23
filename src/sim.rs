@@ -8,6 +8,8 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::source::{image_files, prepare_frame_folder};
+
 const SURROUND: u8 = 28;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,8 +55,11 @@ impl SimOpts {
         if !(self.scale > 0.0 && self.scale <= 8.0) {
             bail!("--scale must be in 0..=8");
         }
-        if self.blur < 0.0 {
-            bail!("--blur must not be negative");
+        if !(0.0..=100.0).contains(&self.blur) {
+            bail!("--blur must be in 0..=100");
+        }
+        if !self.rotate.is_finite() {
+            bail!("--rotate must be a number of degrees");
         }
         Ok(())
     }
@@ -125,12 +130,8 @@ pub fn degrade(frame: &GrayImage, opts: &SimOpts, rng: &mut StdRng) -> GrayImage
 }
 
 fn frame_files(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .with_context(|| format!("cannot list {}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")))
-        .collect();
-    files.sort();
+    let mut files = image_files(dir).with_context(|| format!("cannot list {}", dir.display()))?;
+    files.retain(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")));
     if files.is_empty() {
         bail!("no PNG frames in {}", dir.display());
     }
@@ -159,7 +160,7 @@ pub fn run(input: &Path, output: &Path, opts: &SimOpts) -> Result<SimReport> {
         sequence.shuffle(&mut rng);
     }
 
-    fs::create_dir_all(output).with_context(|| format!("cannot create {}", output.display()))?;
+    prepare_frame_folder(output)?;
     for (index, file) in sequence.iter().enumerate() {
         let target = output.join(format!("frame-{:06}.png", index + 1));
         if opts.alters_pixels() {

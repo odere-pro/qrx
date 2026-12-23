@@ -53,28 +53,44 @@ pub fn open(spec: &SourceSpec) -> Result<Box<dyn FrameSource>> {
     })
 }
 
+pub fn image_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let known = |ext: &str| ["png", "jpg", "jpeg", "gif"].iter().any(|k| ext.eq_ignore_ascii_case(k));
+    let hidden = |path: &Path| path.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| !hidden(path) && path.extension().and_then(|ext| ext.to_str()).is_some_and(known))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+pub fn prepare_frame_folder(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let files = image_files(dir).with_context(|| format!("cannot list {}", dir.display()))?;
+    if !files.is_empty() {
+        bail!(
+            "{} already holds {} images, which would be mixed up with the new frames; use another folder or delete it first",
+            dir.display(),
+            files.len()
+        );
+    }
+    Ok(())
+}
+
 pub struct ImageDirSource {
     dir: PathBuf,
     files: Vec<PathBuf>,
     next: usize,
+    readable: usize,
 }
 
 impl ImageDirSource {
     pub fn open(dir: &Path) -> Result<Self> {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-            .with_context(|| format!("cannot list {}", dir.display()))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif"))
-            })
-            .collect();
-        files.sort();
+        let files = image_files(dir).with_context(|| format!("cannot list {}", dir.display()))?;
         if files.is_empty() {
             bail!("no image files in {}", dir.display());
         }
-        Ok(ImageDirSource { dir: dir.to_path_buf(), files, next: 0 })
+        Ok(ImageDirSource { dir: dir.to_path_buf(), files, next: 0, readable: 0 })
     }
 
     pub fn len(&self) -> usize {
@@ -88,12 +104,20 @@ impl ImageDirSource {
 
 impl FrameSource for ImageDirSource {
     fn next_frame(&mut self) -> Result<Option<GrayImage>> {
-        let Some(path) = self.files.get(self.next) else {
-            return Ok(None);
-        };
-        self.next += 1;
-        let image = image::open(path).with_context(|| format!("cannot read {}", path.display()))?;
-        Ok(Some(image.into_luma8()))
+        while let Some(path) = self.files.get(self.next) {
+            self.next += 1;
+            match image::open(path) {
+                Ok(image) => {
+                    self.readable += 1;
+                    return Ok(Some(image.into_luma8()));
+                }
+                Err(error) => eprintln!("qrx: skipping {}: {error}", path.display()),
+            }
+        }
+        if self.readable == 0 {
+            bail!("none of the {} images in {} could be read", self.files.len(), self.dir.display());
+        }
+        Ok(None)
     }
 
     fn label(&self) -> String {
@@ -589,6 +613,31 @@ mod tests {
             shades.push(frame.get_pixel(0, 0).0[0]);
         }
         assert_eq!(shades, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn unreadable_images_are_skipped_not_fatal() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("._frame-000001.png"), "finder leftovers").unwrap();
+        std::fs::write(dir.path().join("frame-000001.png"), "cut short").unwrap();
+        let mut broken = ImageDirSource::open(dir.path()).unwrap();
+        assert_eq!(broken.len(), 1);
+        assert!(broken.next_frame().unwrap_err().to_string().contains("could be read"));
+
+        GrayImage::from_pixel(4, 4, Luma([7])).save(dir.path().join("frame-000002.png")).unwrap();
+        let mut source = ImageDirSource::open(dir.path()).unwrap();
+        assert_eq!(source.next_frame().unwrap().unwrap().get_pixel(0, 0).0[0], 7);
+        assert!(source.next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn frame_folders_are_not_mixed() {
+        let dir = tempdir().unwrap();
+        prepare_frame_folder(&dir.path().join("new/frames")).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "").unwrap();
+        prepare_frame_folder(dir.path()).unwrap();
+        std::fs::write(dir.path().join("frame-000001.PNG"), "").unwrap();
+        assert!(prepare_frame_folder(dir.path()).unwrap_err().to_string().contains("already holds 1 images"));
     }
 
     #[test]

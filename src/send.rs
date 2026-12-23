@@ -8,9 +8,8 @@ use crossterm::terminal::{
 use crossterm::{execute, queue};
 use qrcode::EcLevel;
 use rand::RngExt;
-use std::fs;
 use std::io::{self, BufWriter, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -18,6 +17,7 @@ use crate::bundle;
 use crate::fountain::PacketStream;
 use crate::protocol::{self, FRAME_OVERHEAD, Frame, OTI_LEN};
 use crate::render::{self, QUIET, QrMatrix};
+use crate::source;
 
 pub const DEFAULT_DUMP_VERSION: u8 = 20;
 const MIN_SYMBOL: usize = 16;
@@ -130,26 +130,30 @@ pub fn run(opts: &SendOpts) -> Result<String> {
     if opts.fps.is_nan() || opts.fps <= 0.0 || opts.fps > 240.0 {
         bail!("--fps must be between 0 and 240");
     }
-    let prepared = prepare(opts)?;
     match &opts.frames_out {
-        Some(dir) => dump_frames(opts, &prepared, dir),
+        Some(dir) => {
+            if !(1.0..=100.0).contains(&opts.overhead) {
+                bail!("--overhead must be between 1 and 100");
+            }
+            if !(1..=64).contains(&opts.px) {
+                bail!("--px must be between 1 and 64");
+            }
+            source::prepare_frame_folder(dir)?;
+            dump_frames(opts, &prepare(opts)?, dir)
+        }
         None => {
-            live(opts, &prepared)?;
+            live(opts, &prepare(opts)?)?;
             Ok(String::new())
         }
     }
 }
 
-fn dump_frames(opts: &SendOpts, prepared: &Prepared, dir: &PathBuf) -> Result<String> {
-    if opts.overhead.is_nan() || opts.overhead < 1.0 {
-        bail!("--overhead must be at least 1.0");
-    }
+fn dump_frames(opts: &SendOpts, prepared: &Prepared, dir: &Path) -> Result<String> {
     let version = opts.qr_version.unwrap_or(DEFAULT_DUMP_VERSION);
     let mut maker = FrameMaker::new(&prepared.payload, version, opts.ec)?;
     let needed = maker.frames_needed();
     let count = opts.max_frames.unwrap_or_else(|| maker.frames_for(opts.overhead));
 
-    fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     for i in 0..count {
         let image = render::to_image(&maker.next_qr()?, opts.px, QUIET);
         let path = dir.join(format!("frame-{:06}.png", i + 1));
