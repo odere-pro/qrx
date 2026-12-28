@@ -142,6 +142,87 @@ fn both_sides_send_at_once_and_every_file_has_a_status() {
     assert_same(&right, room.a_out.path());
 }
 
+fn logged(side: &Session) -> Vec<String> {
+    side.log().last(usize::MAX).map(|entry| entry.text.clone()).collect()
+}
+
+fn assert_in_order(lines: &[String], expected: &[&str]) {
+    let mut left = lines.iter();
+    for start in expected {
+        assert!(left.any(|line| line.starts_with(start)), "{start:?} is not in its place in {lines:#?}");
+    }
+}
+
+#[test]
+fn the_log_tells_each_step_with_progress_speed_and_time() {
+    let (_x, root) = folder("d", &[("a", 200_000), ("b", 200_000), ("c", 100)]);
+    let mut room = Room::new(true);
+    room.a.offer(offer(&root)).unwrap();
+    room.settle();
+    assert_in_order(
+        &logged(&room.a),
+        &["connected", "↑ sending the file list, ", "↑ sending 4 entries, 390.7 KB", "↑ sent d (0 B)", "↑ sent d/a (195.3 KB)", "↑ finished: sent 4"],
+    );
+    assert_in_order(
+        &logged(&room.b),
+        &["connected", "↓ receiving 4 entries, 390.7 KB", "↓ saved d/a (195.3 KB)", "↓ finished: saved 4"],
+    );
+    for side in [&room.a, &room.b] {
+        let progress: Vec<String> = logged(side).into_iter().filter(|line| line.contains('%') && line.contains(" left")).collect();
+        assert!(progress.len() > 5 && progress[0].contains("KB/390.7 KB") && progress[0].contains("/4 entries"), "{progress:#?}");
+        assert!(progress.iter().all(|line| line.contains("KB/s")), "{progress:#?}");
+    }
+
+    room.a.offer(offer(&root)).unwrap();
+    room.until("the second offer", |room| room.a.sending().unwrap().is_over && room.b.is_settled());
+    assert_eq!(logged(&room.a).last().unwrap(), "↑ finished: sent 0, already there 4");
+    assert_eq!(logged(&room.b).last().unwrap(), "↓ finished: saved 0, already here 4");
+}
+
+#[test]
+fn a_long_list_shows_its_progress_on_both_sides() {
+    let names: Vec<String> = (0..300).map(|index| format!("file-{index}")).collect();
+    let files: Vec<(&str, usize)> = names.iter().map(|name| (name.as_str(), 10)).collect();
+    let (_x, root) = folder("d", &files);
+    let mut room = Room::new(false);
+    room.a.offer(offer(&root)).unwrap();
+    assert_eq!((room.a.list_out(), room.b.list_in()), (None, None), "nothing moves before the link");
+    room.until("a part of the list", |room| {
+        [room.a.list_out(), room.b.list_in()].iter().all(|flow| flow.is_some_and(|flow| flow.bytes > 0 && flow.bytes < flow.all_bytes))
+    });
+    let (out, inward) = (room.a.list_out().unwrap(), room.b.list_in().unwrap());
+    assert_eq!((out.needed, out.all_bytes), (inward.needed, inward.all_bytes));
+    assert!(!room.a.waits_for_the_other_choice());
+    room.until("the list", |room| room.b.asking().is_some() && room.a.waits_for_the_other_choice());
+    assert_eq!((room.a.list_out(), room.b.list_in(), room.a.speed()), (None, None, None));
+    assert_in_order(&logged(&room.a), &["connected", "↑ sending the file list", "↑ the other side has the list"]);
+    assert_in_order(&logged(&room.b), &["connected", "↓ reading the file list", "↓ choose the files"]);
+}
+
+#[test]
+fn a_transfer_without_progress_says_so_once_until_it_moves_again() {
+    let (_x, root) = folder("d", &[("a", 100_000)]);
+    let mut room = Room::new(true);
+    room.a.offer(offer(&root)).unwrap();
+    room.until("the transfer", |room| room.b.receiving().is_some_and(|pane| pane.flow.held > 20));
+    let stalls = |room: &Room| logged(&room.b).iter().filter(|line| line.contains("nothing new for 10 s")).count();
+    let read_only_small_codes = |room: &mut Room| {
+        room.now += TICK;
+        for side in [&mut room.a, &mut room.b] {
+            side.tick(room.now);
+        }
+        let (from_a, from_b) = (room.a.codes().1, room.b.codes().1);
+        room.b.read(&[from_a], false, room.now).unwrap();
+        room.a.read(&[from_b], false, room.now).unwrap();
+    };
+    for _ in 0..300 {
+        read_only_small_codes(&mut room);
+    }
+    assert_eq!(stalls(&room), 1, "{:#?}", logged(&room.b));
+    room.settle();
+    assert_same(&root, room.b_out.path());
+}
+
 #[test]
 fn nothing_is_sent_before_the_person_has_chosen() {
     let (_x, root) = folder("d", &[("new", 3000), ("same", 3000), ("old", 3000), ("unwanted", 3000)]);

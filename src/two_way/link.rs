@@ -707,6 +707,22 @@ impl Link {
         })
     }
 
+    pub fn list_out(&self) -> Option<Flow> {
+        let outgoing = self.outgoing.as_ref()?;
+        self.object.as_ref().filter(|showing| showing.object.kind == Kind::List)?;
+        let Flow { held, needed, .. } = self.sending()?;
+        let all_bytes = outgoing.note.len() as u64;
+        Some(Flow { held, needed, bytes: part_of(all_bytes, held, needed), all_bytes, ..Flow::default() })
+    }
+
+    pub fn list_in(&self) -> Option<Flow> {
+        let object = self.reading.filter(|object| object.kind == Kind::List && !self.verdicts.contains_key(object))?;
+        let open = self.open.iter().rev().find(|open| open.id == object.id)?;
+        let (held, needed) = (open.assembler.have() as u32, open.assembler.needed() as u32);
+        let all_bytes = open.oti[..5].iter().fold(0, |sum, &byte| sum << 8 | byte as u64);
+        Some(Flow { held, needed, bytes: part_of(all_bytes, held, needed), all_bytes, ..Flow::default() })
+    }
+
     pub fn receiving(&self) -> Option<Flow> {
         let incoming = self.incoming.as_ref()?;
         let report = self.report();
@@ -719,6 +735,10 @@ impl Link {
             all_bytes: incoming.list.bytes(&incoming.want),
         })
     }
+}
+
+pub fn part_of(bytes: u64, held: u32, needed: u32) -> u64 {
+    (bytes * held.min(needed) as u64).checked_div(needed as u64).unwrap_or(0)
 }
 
 fn statuses(list: &List, summary: &Summary, answered: bool, current: Option<&Picks>) -> Vec<FileStatus> {

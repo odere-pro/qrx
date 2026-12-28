@@ -208,7 +208,7 @@ fn assert_same(source: &Path, received: &Path) {
 fn two_laptops_exchange_folders_and_a_second_run_sends_nothing() {
     let Some(desk) = Desk::new() else { return };
     let (docs, project) = (samples().join("docs"), samples().join("project"));
-    let options = ["--yes", "--once", "--json"];
+    let options = ["--once", "--json"];
     let mut left = desk.laptop(true, (COLS, ROWS), &[&[docs.to_str().unwrap()][..], &options].concat());
     let mut right = desk.laptop(false, (104, 32), &[&["start", project.to_str().unwrap()][..], &options].concat());
     let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
@@ -251,17 +251,24 @@ fn a_long_list_is_scrolled_before_the_link_and_a_lost_link_is_shown() {
     left.sees("-200 of 200 | Ready to send 200 entries");
     left.sees("ready  many/f199 (4 B)");
     left.press("\x1b[H\x1b[B\x1b[B");
-    left.sees("3-15 of 200 | Ready");
+    left.sees("3-10 of 200 | Ready");
     left.press("\x1b[6~\x1b[6~");
-    left.sees("29-41 of 200 | Ready");
+    left.sees("19-26 of 200 | Ready");
     left.press("f");
-    left.sees("1-13 of 200 | Ready");
+    left.sees("1-8 of 200 | Ready");
     assert!(!left.screen().contains("in progress"), "{}", left.screen());
 
-    let mut right = desk.laptop(false, (COLS, ROWS), &[]);
+    let mut right = desk.laptop(false, (COLS, ROWS), &["--ask"]);
     right.sees("● choose files");
     right.sees("| line 1 of 200");
     left.sees("● other side chooses");
+    left.sees("Press enter on the other laptop");
+    left.sees("↑ the other side has the list");
+    left.press("h");
+    left.sees("h shows the files");
+    left.sees("↑ sending the file list");
+    assert!(!left.screen().contains("many/f001"), "{}", left.screen());
+    left.press("h");
     left.sees("offered  many/f001 (4 B)");
     right.child.kill().unwrap();
     fs::remove_file(desk.room.path().join("right.pgm")).unwrap();
@@ -283,7 +290,7 @@ fn a_person_links_sends_chooses_pauses_and_quits() {
     left.sees("Start qrx on the other laptop.");
     left.sees("○ not connected  ✓ camera");
     let waiting = left.screen();
-    let mut right = desk.laptop(false, (COLS, ROWS), &[]);
+    let mut right = desk.laptop(false, (COLS, ROWS), &["--ask"]);
     for side in [&left, &right] {
         side.sees("● connected");
         side.sees("s sends files");
@@ -309,6 +316,8 @@ fn a_person_links_sends_chooses_pauses_and_quits() {
     left.sees("not wanted  my docs/secret.txt");
     right.sees("↓ ━━");
     left.sees("↑ ━━");
+    left.sees("% ");
+    left.sees("↑ sending 3 entries, 97.7 KB");
     if std::env::var_os("QRX_SHOW").is_some() {
         fs::write(std::env::temp_dir().join("qrx-screens.txt"), format!("{waiting}\n{}\n{}", left.screen(), right.screen())).unwrap();
     }
@@ -344,7 +353,7 @@ fn a_stop_ends_both_sides_and_the_next_run_continues() {
     let noise: Vec<u8> = (0u32..25_000).flat_map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()).collect();
     fs::write(work.path().join("large.bin"), &noise).unwrap();
     let mut left = desk.laptop_in(work, true, (COLS, ROWS), &["large.bin"]);
-    let mut right = desk.laptop(false, (COLS, ROWS), &["--yes"]);
+    let mut right = desk.laptop(false, (COLS, ROWS), &[]);
     right.sees("receiving  large.bin");
     right.sees("↓ ━");
     left.press("q");
@@ -357,7 +366,7 @@ fn a_stop_ends_both_sides_and_the_next_run_continues() {
 
     let (left_work, right_work) = (keep(&mut left), keep(&mut right));
     let mut left = desk.laptop_in(left_work, true, (COLS, ROWS), &["large.bin", "--once"]);
-    let mut right = desk.laptop_in(right_work, false, (COLS, ROWS), &["--yes", "--once"]);
+    let mut right = desk.laptop_in(right_work, false, (COLS, ROWS), &["--once"]);
     let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
     assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
     assert_eq!(fs::read(right.out().join("large.bin")).unwrap(), noise);

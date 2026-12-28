@@ -25,7 +25,7 @@ The user runs every step in Terminal or iTerm. You read the output. The full pro
 | Checks with a tick | Meaning | Next step |
 |---|---|---|
 | None | The camera did not open | Read the message. The user allows Camera, then restarts the terminal app |
-| Only the camera | The camera finds no clear code | Turn the laptops face to face, then read the saved picture |
+| Only the camera | The camera finds no clear code | In a dark room, lower the brightness of both screens by 3 to 4 steps. Turn the laptops face to face, then read the saved picture |
 | `camera` and `this side reads` | The other camera does not read this screen | Work on the other side: distance, brightness, angle |
 | `● connected` | Both directions work | The user presses `s` and sends a small folder |
 

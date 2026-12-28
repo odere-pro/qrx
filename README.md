@@ -8,7 +8,7 @@ receiver:  camera / images / video -> QR decode -> RaptorQ -> SHA-256 check -> u
 ```
 
 > [!note]
-> The tests use stored frames and a simulated camera. No transfer through a real camera is confirmed yet. [docs/live-test.md](docs/live-test.md#two-laptops-linked) has the first check.
+> The tests use stored frames and a simulated camera. Two laptops linked through their cameras on 2026-12-29. No file transfer through a real camera is confirmed yet. [docs/live-test.md](docs/live-test.md#two-laptops-linked) has the first check.
 
 ## Speed
 
@@ -72,9 +72,8 @@ Each screen shows two codes. The large **data code** carries the file list, the 
 
 1. Wait for `● connected` in the bar at the bottom.
 2. Press `s` on one side. Type the paths, or drag the files into the window. Tab completes a name.
-3. On the other side, choose the files. New files are ticked. A file with the same content shows "already here". A file with other content shows "replace?" and is not ticked.
-4. Watch the status of each file on both screens.
-5. Send more, in one or in both directions, or press `q`.
+3. Watch the log and the status of each file on both screens. All files that are missing on the other side are sent, without a question.
+4. Send more, in one or in both directions, or press `q`.
 
 The bar at the bottom is one line. It starts with the state:
 
@@ -82,8 +81,9 @@ The bar at the bottom is one line. It starts with the state:
 |---|---|---|
 | `○ not connected` | yellow | The two sides do not read each other yet. Nothing is sent |
 | `● connected` | green | The two sides read each other. No transfer runs |
-| `● choose files` | yellow | Accept the list, or change it |
-| `● other side chooses` | green | The other person did not accept the list yet |
+| `● sending list`, `● reading list` | green | The list of the files moves. The files come after it |
+| `● choose files` | yellow | With `--ask`: accept the list, or change it |
+| `● other side chooses` | green | The other side runs with `--ask`. Press Enter there |
 | `● in progress` | green | Files move |
 | `‖ paused` | yellow | The transfer waits on both sides |
 | `✓ finished` | green | All files of the transfer have their last status |
@@ -96,11 +96,27 @@ Before the two sides are connected, three checks follow: the camera with its num
 |---|---|
 | `↑ ━━━─────── 37% 1/4 150 KB/400 KB` | Sent: the progress, the files and the size |
 | `↓` | Received, with the same parts |
+| `↑ list ━━━━────── 40%` | The progress of the file list |
 | `active 1:15` | The time since the start of the app |
 | `1.1 KB/s`, `6:10 left` | The speed and the time left, if the window has room |
 | `✗ 2 not finished` | The count of files that did not arrive |
 
-The space under the small code says what to do now and which keys work. The space below the codes shows the files.
+The space under the small code says what to do now and which keys work. The space below the codes shows the files and, below them, the log.
+
+The log scrolls by itself. It has a line for each step, and a line with the progress every 5 seconds:
+
+```
+Log
+   0:03  camera:0 (1920x1080) works
+   0:09  connected
+   0:09  ↑ sending the file list, 19.4 KB
+   0:28  ↑ sending 540 entries, 1.03 MB
+   0:33  ↑ 0%  5.2 KB/1.03 MB  0/540 entries  1.0 KB/s  17:06 left
+```
+
+If nothing new arrives for 10 seconds, the log says it. Press `h` to hide the files. The log then gets their space.
+
+An existing file with other content is never replaced. To choose the files, or to replace such a file, start the receiving side with `qrx --ask`. New files are then ticked, and a file with other content shows "replace?" and is not ticked.
 
 To offer files at once, name them:
 
@@ -114,6 +130,7 @@ qrx report.pdf notes/
 | `o` | Change the folder for the files that arrive, when no transfer runs |
 | Space or `p` | Pause or continue both sides |
 | Up, Down, Page Up, Page Down, Home, End | Scroll through a file list that is longer than its place on the screen |
+| `h` | Hide or show the files. The log gets the space |
 | `f` | Follow the file that moves again, after you scrolled |
 | Tab | Scroll the other list, when both sides send |
 | `r` | Try the camera again after an error |
@@ -136,7 +153,7 @@ qrx report.pdf notes/
 |---|---|---|
 | `-o`, `--out DIR` | `qrx-out` | Folder for the files that arrive. |
 | `--camera N` | the only one, or a menu | Camera that looks at the other laptop. An iPhone is not offered. |
-| `--yes` | off | Save new files without asking. A different file is never replaced. |
+| `--ask` | off | Choose the files that arrive. Without it, all new files are saved, and an existing file is never replaced. |
 | `--once` | off | Quit when both sides have nothing left to send. |
 | `--json` | off | With `--once`: print the result as JSON. |
 | `--fps N` | `5` | Codes per second. |
@@ -147,6 +164,7 @@ qrx report.pdf notes/
 Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side stopped first, `130` you stopped a transfer.
 
 - **Window:** version 10 needs 104 x 32 characters, and version 15 needs 124 x 42. A smaller window shows the size that it needs. With version 10 and 37 rows or more, the file lists get the full width below the codes.
+- **Brightness:** in a dark room, full brightness is too much for a camera. Lower both screens by 3 to 4 steps with the keys of the keyboard.
 - **After a break:** run the same command again. Saved files are skipped, and the packets of an open batch are kept in the output folder until the transfer ends.
 - **Speed:** version 10 at 5 codes each second gives at most 1.2 KB/s in each direction. If both sides read well, try `--qr-version 15 --fps 10`, which gives 4.8 KB/s.
 - **Scripts:** the app needs a terminal. Without one, `qrx` prints the help text and gives exit code `1`.
@@ -460,7 +478,7 @@ It prints the transfer rate and `PASS` or `FAIL`.
 - **Terminal**: the code must have no gaps between its lines. If you see gaps, set the line spacing to 1.0. A taller code without gaps is read as well as a square one. A smaller font fits a larger QR version.
 - **Start low**: `--qr-version 15 --fps 8`. Raise one at a time while the receiver's "decoded" count keeps up with "frames".
 - **Frame rate**: a 30 fps camera reads up to about 15 fps reliably. Above that some frames are missed, which costs time but never correctness.
-- **Camera**: fill the picture with the code, keep it in focus, avoid glare. Raise screen brightness.
+- **Camera**: fill the picture with the code, keep it in focus, avoid glare. Raise the screen brightness in a bright room, and lower it in a dark room.
 - **Density vs. rate**: if dense codes fail to decode, a lower version at a higher fps often moves more data.
 
 ## How it works
@@ -526,6 +544,7 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `src/terminal/guide.rs`, `src/terminal/picker.rs` | path prompt and menus |
 | `src/terminal/control.rs` | states of a transfer, and the keys that pause and stop |
 | `src/two_way/link.rs` | two-way engine: both directions, pause, stop, repeats |
+| `src/two_way/log.rs` | log lines, speed and time left of the two-way app |
 | `src/two_way/session.rs` | two-way session: engine, files, choice, status of each file, kept packets |
 | `src/two_way/offer.rs` | two-way file list, comparison with a folder, choice and batches |
 | `src/two_way/inbox.rs` | two-way saving, file by file |

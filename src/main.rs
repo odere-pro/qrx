@@ -32,8 +32,8 @@ struct LinkArgs {
     out: PathBuf,
     #[arg(long, value_name = "N", conflicts_with = "source", help = "Camera that looks at the other laptop; `qrx recv --list-cameras` shows the numbers [default: the only one, or a menu]")]
     camera: Option<u32>,
-    #[arg(long, help = "Save new files without asking; files that differ from an existing file are not replaced")]
-    yes: bool,
+    #[arg(long, help = "Choose the files that arrive; without it, all new files are saved and an existing file is never replaced")]
+    ask: bool,
     #[arg(long, help = "Quit when both sides have nothing left to send")]
     once: bool,
     #[arg(long, requires = "once", help = "With --once: print the result as JSON")]
@@ -240,7 +240,7 @@ fn run(command: Command) -> Result<u8> {
                 paths: args.paths,
                 out: args.out,
                 source: args.source.or(args.camera.map(SourceSpec::Camera)),
-                accept_new: args.yes,
+                accept_new: !args.ask,
                 once: args.once,
                 fps: args.fps,
                 qr_version: args.qr_version.0,

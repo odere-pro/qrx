@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use crate::board::{self, Asked, Block, Camera, Layout, Line, SYSTEM_VERSION, Scene, Scroll, Speed, Step, Tone};
+use crate::board::{self, Asked, Block, Camera, Layout, Line, SYSTEM_VERSION, Scene, Scroll, Step, Tone};
 use crate::bundle::{self, printable};
 use crate::checklist::Checklist;
 use crate::control::{self, Command, State};
@@ -19,6 +19,7 @@ use crate::decode;
 use crate::eyes::{Eyes, Seen};
 use crate::guide::{self, Prompt, Typed, Wanted};
 use crate::link::{FileStatus, SILENCE, symbol_size_for};
+use crate::log::Mark;
 use crate::offer::Offer;
 use crate::picker::{self, Choice};
 use crate::progress::{terminal_size, text_width};
@@ -36,7 +37,6 @@ const LONGEST_WAIT: Duration = Duration::from_millis(20);
 const REDRAW_EVERY: Duration = Duration::from_millis(200);
 const GOODBYE: Duration = Duration::from_millis(1500);
 const SETTLE: Duration = Duration::from_secs(1);
-const PACE_AFTER: f64 = 5.0;
 const TEST_PX: u32 = 4;
 const WHEEL_SENDS_ARROWS: &[u8] = b"\x1b[?1007h";
 
@@ -125,31 +125,6 @@ struct Codes {
     system: QrMatrix,
 }
 
-#[derive(Default)]
-struct Pace {
-    from: Option<(Instant, u64)>,
-}
-
-impl Pace {
-    fn speed(&mut self, session: &Session, now: Instant) -> Option<Speed> {
-        let open = || [session.sending(), session.receiving()].into_iter().flatten().filter(|pane| !pane.is_over);
-        let moved: u64 = open().map(Pane::moved_bytes).sum();
-        let left = open().map(Pane::wanted_bytes).sum::<u64>().saturating_sub(moved);
-        if left == 0 || session.state() != State::InProgress {
-            self.from = None;
-            return None;
-        }
-        let (since, before) = *self.from.get_or_insert((now, moved));
-        if moved < before {
-            self.from = None;
-            return None;
-        }
-        let (secs, gained) = ((now - since).as_secs_f64(), moved - before);
-        let bytes_per_second = gained as f64 / secs;
-        (secs >= PACE_AFTER && gained > 0).then_some(Speed { bytes_per_second, seconds_left: left as f64 / bytes_per_second })
-    }
-}
-
 struct App<'a> {
     opts: &'a AppOpts,
     session: Session,
@@ -163,7 +138,7 @@ struct App<'a> {
     codes_changed: bool,
     size: (u16, u16),
     drawn: Vec<Block>,
-    pace: Pace,
+    hides_files: bool,
     scroll: Scroll,
     started: Instant,
     settled_at: Option<Instant>,
@@ -285,7 +260,7 @@ impl<'a> App<'a> {
             codes_changed: false,
             size: terminal_size(),
             drawn: Vec::new(),
-            pace: Pace::default(),
+            hides_files: false,
             scroll: Scroll::default(),
             started: Instant::now(),
             settled_at: None,
@@ -334,12 +309,16 @@ impl<'a> App<'a> {
         let news: Vec<Seen> = self.eyes.iter().flat_map(Eyes::news).collect();
         for seen in news {
             match seen {
-                Seen::Opened(label) => self.camera.label = Some(label),
+                Seen::Opened(label) => {
+                    self.session.tell(Mark::Good, format!("{} works", printable(&label)));
+                    self.camera.label = Some(label);
+                }
                 Seen::Picture(reading) => {
                     let is_unclear = reading.codes.is_empty() && reading.sight == decode::Sight::Unreadable;
                     self.session.read(&reading.codes, is_unclear, started.elapsed())?;
                 }
                 Seen::Failed(error) => {
+                    self.session.tell(Mark::Bad, "the camera does not work");
                     self.camera = Camera { error: Some(error), ..Camera::default() };
                     self.eyes = None;
                 }
@@ -477,6 +456,7 @@ impl<'a> App<'a> {
             KeyCode::Home => self.scroll(Step::Top),
             KeyCode::End => self.scroll(Step::End),
             KeyCode::Tab => self.scroll(Step::OtherList),
+            KeyCode::Char('h') => self.hides_files = !self.hides_files,
             KeyCode::Char('f') => self.scroll(Step::Follow),
             _ => match control::command(event) {
                 Some(Command::Pause) if self.session.is_busy() => self.session.toggle_pause(),
@@ -496,7 +476,7 @@ impl<'a> App<'a> {
         board::layout(self.size.0 as usize, self.size.1 as usize, self.version)
     }
 
-    fn scene(&self, speed: Option<Speed>, now: Instant) -> Scene<'_> {
+    fn scene(&self, now: Instant) -> Scene<'_> {
         let asked = match &self.mode {
             Mode::Board => Asked::Nothing,
             Mode::Path(prompt) => Asked::Path(prompt),
@@ -504,12 +484,12 @@ impl<'a> App<'a> {
         };
         let tip = self.building.is_some().then_some("Reading the files to send.");
         let (session, camera, scroll) = (&self.session, &self.camera, self.scroll);
-        Scene { session, camera, asked, tip, speed, elapsed: now - self.started, scroll }
+        Scene { session, camera, asked, tip, speed: session.speed(), elapsed: now - self.started, scroll, hides_files: self.hides_files }
     }
 
     fn scroll(&mut self, step: Step) {
         if let Some(layout) = self.layout() {
-            self.scroll = board::scroll(&self.scene(None, Instant::now()), &layout, step);
+            self.scroll = board::scroll(&self.scene(Instant::now()), &layout, step);
         }
     }
 
@@ -518,8 +498,7 @@ impl<'a> App<'a> {
             self.drawn.clear();
             return ask_for_room(&mut self.screen, self.version, self.size);
         };
-        let speed = self.pace.speed(&self.session, now);
-        let blocks = board::blocks(&self.scene(speed, now), &layout);
+        let blocks = board::blocks(&self.scene(now), &layout);
         let is_new = self.drawn.is_empty();
         queue!(self.screen, BeginSynchronizedUpdate)?;
         if is_new {

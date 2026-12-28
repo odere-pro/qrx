@@ -11,10 +11,10 @@ description: Continue the development of qrx with the current state, the decisio
 
 | Part | State |
 |---|---|
-| Two-way app: `qrx` and `qrx <paths>`, modules `session`, `app`, `board`, `checklist`, `eyes` | Works in tests with two linked binaries and real QR pictures, without a camera |
+| Two-way app: `qrx` and `qrx <paths>`, modules `session`, `log`, `app`, `board`, `checklist`, `eyes` | Works in tests with two linked binaries and real QR pictures, without a camera |
 | Two-way engine: modules `link`, `offer`, `inbox` | Works in memory and in the app |
 | One-way `send` and `recv` | Works in tests with stored frames, a simulated camera and a pseudo-terminal |
-| A real camera or a real screen | Not confirmed |
+| A real camera and a real screen | On 2026-12-29 two laptops linked, and the file list arrived. No file transfer is confirmed |
 
 This table can be old. Check `git log` and the code before you repeat it.
 
@@ -29,10 +29,10 @@ This table can be old. Check `git log` and the code before you repeat it.
 
 - The data code is on the left, and the system code is to the right of it.
 - `board::smallest_window` gives the size: 104 x 32 for version 10, and 124 x 42 for version 15.
-- New files are ticked. The same files show "already here". Different files show "replace?" and are not ticked.
+- All new files are accepted without a question. With `--ask`, a person chooses: new files are ticked. The same files show "already here". Different files show "replace?" and are not ticked.
 - A pause and a stop act on both sides.
 - "in progress" is shown only while the two sides are linked. Before that, the bar says "not connected".
-- The bar at the bottom is one line: the state, the link checks until the two sides are connected, the progress and the time. The hints and the keys are under the system code. The files are below the codes, and every list scrolls. Show no fact twice.
+- The bar at the bottom is one line: the state, the link checks until the two sides are connected, the progress and the time. The hints and the keys are under the system code. The files are below the codes, and every list scrolls. The log is below the files, and `h` gives it their space. Show no fact twice.
 - To see both screens without a camera, run `QRX_SHOW=1 cargo test --test app`. Then read `qrx-screens.txt` in the temporary folder.
 
 ## Finish a change
