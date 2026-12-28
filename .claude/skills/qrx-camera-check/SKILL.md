@@ -20,9 +20,9 @@ The user runs every step in Terminal or iTerm. You read the output. The full pro
    qrx -o ~/qrx-link-1 --save-picture ~/qrx-link-1.png
    ```
 
-3. Ask which of the three lines have a tick on each screen, and for the text below them. Ask also for the line above the keys: it counts the pictures and the codes that the camera read.
+3. Ask which of the three checks have a tick in the bar at the bottom of each screen. Ask also for the text under the small code.
 
-| Lines with a tick | Meaning | Next step |
+| Checks with a tick | Meaning | Next step |
 |---|---|---|
 | None | The camera did not open | Read the message. The user allows Camera, then restarts the terminal app |
 | Only the camera | The camera finds no clear code | Turn the laptops face to face, then read the saved picture |

@@ -11,10 +11,11 @@ use std::time::Duration;
 
 pub const SYSTEM_VERSION: u8 = 5;
 const GAP: usize = 2;
-const FOOTER: usize = 1;
-const STATS: usize = 1;
-const SIDE_COLS: usize = 40;
-const STATUS_ROWS: usize = 7;
+const BAR_ROWS: usize = 2;
+const HINT_COLS: usize = 40;
+const HINT_ROWS: usize = 7;
+const HINT_ROWS_OF_A_QUESTION: usize = 4;
+const PROGRESS_COLS: usize = 20;
 const DETAIL_ROWS: usize = 3;
 const BELOW_ROWS: usize = 5;
 const TWO_COLUMNS: usize = 80;
@@ -35,10 +36,9 @@ pub struct Area {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub system: (usize, usize),
-    pub status: Area,
+    pub hints: Area,
     pub detail: Option<Area>,
-    pub stats: Option<Area>,
-    pub footer: Area,
+    pub bar: Area,
 }
 
 pub fn layout(cols: usize, rows: usize, version: u8) -> Option<Layout> {
@@ -47,32 +47,27 @@ pub fn layout(cols: usize, rows: usize, version: u8) -> Option<Layout> {
         (render::terminal_cols(SYSTEM_VERSION, QUIET), render::terminal_rows(SYSTEM_VERSION, QUIET));
     let code_cols = data_cols + GAP + system_cols;
     let code_rows = data_rows.max(system_rows);
-    if cols < code_cols || rows < code_rows + FOOTER {
+    if cols < code_cols || rows < code_rows + BAR_ROWS {
         return None;
     }
-    let stats_rows = STATS.min(rows - code_rows - FOOTER);
-    let below = Area { x: 0, y: code_rows, cols, rows: rows - code_rows - FOOTER - stats_rows };
-    let side_x = code_cols + GAP;
-    let beside = if cols >= side_x + SIDE_COLS {
-        Area { x: side_x, y: 0, cols: cols - side_x, rows: code_rows }
-    } else {
-        let x = data_cols + GAP;
-        Area { x, y: system_rows, cols: cols - x, rows: code_rows - system_rows }
+    let below = Area { x: 0, y: code_rows, cols, rows: rows - code_rows - BAR_ROWS };
+    let (under_x, side_x) = (data_cols + GAP, code_cols + GAP);
+    let under = Area { x: under_x, y: system_rows, cols: cols - under_x, rows: code_rows - system_rows };
+    let beside = Area { x: side_x, y: 0, cols: cols.saturating_sub(side_x), rows: code_rows };
+    let has_room = |area: &Area| area.rows >= HINT_ROWS && area.cols >= HINT_COLS;
+    let (hints, detail) = match [under, beside].into_iter().find(has_room) {
+        Some(hints) => (hints, below),
+        None => {
+            let left = below.rows.checked_sub(HINT_ROWS)?;
+            (Area { rows: HINT_ROWS, ..below }, Area { y: below.y + HINT_ROWS, rows: left, ..below })
+        }
     };
-    let (status, detail) = if beside.rows >= STATUS_ROWS {
-        let detail = (below.rows >= BELOW_ROWS).then_some(below);
-        (beside, detail)
-    } else {
-        let left = below.rows.checked_sub(STATUS_ROWS)?;
-        let detail = Area { y: below.y + STATUS_ROWS, rows: left, ..below };
-        (Area { rows: STATUS_ROWS, ..below }, (left >= BELOW_ROWS).then_some(detail))
-    };
-    if detail.is_none() && status.rows < STATUS_ROWS + DETAIL_ROWS {
+    let detail = Some(detail).filter(|area| area.rows >= BELOW_ROWS);
+    if detail.is_none() && hints.rows < HINT_ROWS + DETAIL_ROWS {
         return None;
     }
-    let footer = Area { x: 0, y: rows - FOOTER, cols, rows: FOOTER };
-    let stats = (stats_rows > 0).then_some(Area { x: 0, y: rows - FOOTER - STATS, cols, rows: STATS });
-    Some(Layout { system: (data_cols + GAP, 0), status, detail, stats, footer })
+    let bar = Area { x: 0, y: rows - BAR_ROWS, cols, rows: BAR_ROWS };
+    Some(Layout { system: (data_cols + GAP, 0), hints, detail, bar })
 }
 
 pub fn smallest_window(version: u8) -> (usize, usize) {
@@ -91,6 +86,8 @@ pub enum Tone {
     Bad,
     Faint,
     Bar,
+    BarGood,
+    BarBad,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -112,7 +109,6 @@ pub struct Block {
 #[derive(Debug, Clone, Default)]
 pub struct Camera {
     pub label: Option<String>,
-    pub pictures: u64,
     pub error: Option<String>,
 }
 
@@ -187,7 +183,7 @@ fn point_of_interest(pane: &Pane) -> usize {
 
 pub fn scroll(scene: &Scene, layout: &Layout, step: Step) -> Scroll {
     let mut scroll = scene.scroll;
-    let (_, area) = status_and_detail(scene, layout);
+    let (_, area) = hints_and_detail(scene, layout);
     let (_, lists) = file_lists(scene, area);
     let Some(active) = lists.iter().position(|list| list.slot == scroll.list).or((!lists.is_empty()).then_some(0)) else {
         return scroll;
@@ -212,25 +208,39 @@ pub fn scroll(scene: &Scene, layout: &Layout, step: Step) -> Scroll {
     scroll
 }
 
-fn status_and_detail(scene: &Scene, layout: &Layout) -> (Block, Area) {
-    let area = layout.status;
+fn hints_and_detail(scene: &Scene, layout: &Layout) -> (Block, Area) {
+    let area = layout.hints;
     if let Some(detail) = layout.detail {
-        return (Block { area, lines: status_lines(scene, area.cols.saturating_sub(MARGIN), area.rows) }, detail);
+        let lines = hint_lines(scene, detail, area.cols.saturating_sub(MARGIN), area.rows);
+        return (Block { area, lines }, detail);
     }
-    let rows = if matches!(scene.asked, Asked::Nothing) { STATUS_ROWS } else { 1 };
-    let lines = status_lines(scene, area.cols, rows);
+    let rows = if matches!(scene.asked, Asked::Nothing) { HINT_ROWS } else { HINT_ROWS_OF_A_QUESTION };
+    let lines = hint_lines(scene, Area { rows: area.rows - rows, ..area }, area.cols, rows);
     let used = lines.len();
     let detail = Area { y: area.y + used, rows: area.rows - used, ..area };
     (Block { area: Area { rows: used, ..area }, lines }, detail)
 }
 
-pub fn blocks(scene: &Scene, layout: &Layout) -> Vec<Block> {
-    let (status, area) = status_and_detail(scene, layout);
-    let mut blocks = vec![Block { area: layout.footer, lines: vec![line(format!(" {}", keys(scene, area)), Tone::Faint)] }];
-    if let Some(area) = layout.stats {
-        blocks.push(Block { area, lines: vec![line(stats(scene, area.cols), Tone::Bar)] });
+fn hint_lines(scene: &Scene, detail: Area, cols: usize, rows: usize) -> Vec<Line> {
+    let mut lines: Vec<Line> =
+        advice(scene).iter().flat_map(|text| wrap(text, cols)).map(|text| line(text, Tone::Title)).collect();
+    let mut keys: Vec<String> = keys(scene, detail).into_iter().map(str::to_string).collect();
+    let gap = usize::from(!lines.is_empty());
+    if lines.len() + gap + keys.len() <= rows {
+        lines.extend((0..gap).map(|_| Line::default()));
+    } else {
+        keys = wrap(&keys.join(" | "), cols);
+        lines.truncate(rows.saturating_sub(keys.len()));
     }
-    blocks.push(status);
+    lines.extend(keys.into_iter().map(|text| line(text, Tone::Plain)));
+    lines
+}
+
+pub fn blocks(scene: &Scene, layout: &Layout) -> Vec<Block> {
+    let (hints, area) = hints_and_detail(scene, layout);
+    let (state, tone) = link_status(scene, layout.bar.cols);
+    let bar = vec![line(state, tone), line(stats(scene, layout.bar.cols), Tone::Bar)];
+    let mut blocks = vec![Block { area: layout.bar, lines: bar }, hints];
     blocks.extend(detail(scene, area));
     for block in &mut blocks {
         block.lines.truncate(block.area.rows);
@@ -249,49 +259,115 @@ fn clock(elapsed: Duration) -> String {
     }
 }
 
+fn transfer_text(is_sending: bool, pane: &Pane, detail: Detail) -> String {
+    let files = format!("{} of {}", pane.count(FileStatus::Done), pane.wanted_files());
+    let bytes = format!(", {} of {}", human_bytes(pane.moved_bytes()), human_bytes(pane.wanted_bytes()));
+    let bytes = if detail == Detail::Files { String::new() } else { bytes };
+    if pane.is_over {
+        return format!("{} {files}{bytes}", if is_sending { "sent" } else { "saved" });
+    }
+    let percent = pane.percent();
+    let filled = PROGRESS_COLS * percent as usize / 100;
+    let picture = format!("[{}{}] ", "#".repeat(filled), "-".repeat(PROGRESS_COLS - filled));
+    let picture = if detail == Detail::Picture { picture } else { String::new() };
+    format!("{} {picture}{percent}%, {files}{bytes}", if is_sending { "sending" } else { "receiving" })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Picture,
+    Bytes,
+    Files,
+}
+
 fn stats(scene: &Scene, cols: usize) -> String {
     let session = scene.session;
-    let mut parts = vec![clock(scene.elapsed)];
-    let mut failed = 0;
-    for (name, pane) in [("sent", session.sending()), ("saved", session.receiving())] {
-        let Some(pane) = pane else { continue };
-        let (done, all) = (pane.count(FileStatus::Done), pane.wanted_files());
-        let (moved, bytes) = (human_bytes(pane.moved_bytes()), human_bytes(pane.wanted_bytes()));
-        parts.push(format!("{name} {done} of {all}, {moved} of {bytes}"));
-        let totals = pane.totals();
-        failed += totals.changed + totals.failed + totals.unfinished;
-    }
-    if failed > 0 {
-        parts.push(format!("{failed} not finished"));
-    }
-    if let Some(speed) = scene.speed {
-        parts.push(format!("{}/s", human_bytes(speed.bytes_per_second as u64)));
-        parts.push(time_left(speed.seconds_left));
-    }
-    let counts = session.counts();
-    parts.push(format!("camera: {} pictures, {} codes read", scene.camera.pictures, counts.data + counts.system));
-    let mut text = String::new();
-    for part in parts {
-        let next = if text.is_empty() { format!(" {part}") } else { format!("{text} | {part}") };
+    let panes: Vec<(bool, &Pane)> = [(true, session.sending()), (false, session.receiving())]
+        .into_iter()
+        .filter_map(|(is_sending, pane)| Some((is_sending, pane.filter(|pane| !pane.waits_for_choice())?)))
+        .collect();
+    let failed: usize =
+        panes.iter().map(|(_, pane)| pane.totals()).map(|totals| totals.changed + totals.failed + totals.unfinished).sum();
+    let with = |detail: Detail| {
+        let mut parts = vec![format!("active time {}", clock(scene.elapsed))];
+        parts.extend(panes.iter().map(|&(is_sending, pane)| transfer_text(is_sending, pane, detail)));
+        parts.extend((failed > 0).then(|| format!("{failed} not finished")));
+        format!(" {}", parts.join(" | "))
+    };
+    let texts = [Detail::Picture, Detail::Bytes, Detail::Files].map(with);
+    let mut text = texts.iter().find(|text| text_width(text) <= cols).unwrap_or(&texts[2]).clone();
+    let speed = scene.speed.map(|speed| [format!("{}/s", human_bytes(speed.bytes_per_second as u64)), time_left(speed.seconds_left)]);
+    for part in speed.into_iter().flatten() {
+        let next = format!("{text} | {part}");
         if text_width(&next) <= cols {
             text = next;
         }
     }
+    fill(text, cols)
+}
+
+fn fill(text: String, cols: usize) -> String {
     let rest = cols.saturating_sub(text_width(&text));
     text + &" ".repeat(rest)
 }
 
-fn keys(scene: &Scene, area: Area) -> String {
+fn state_text(scene: &Scene) -> (String, Tone) {
+    let (state, tone) = headline(scene);
+    let more = if scene.session.peer_is_gone() && state != WAITS_AGAIN { " | the other side left" } else { "" };
+    (format!("{state}{more}"), tone)
+}
+
+fn checks(scene: &Scene) -> [(bool, String); 3] {
+    let sight = scene.session.sight();
+    let camera = match (&scene.camera.error, &scene.camera.label) {
+        (Some(_), _) => (false, "camera: no picture".to_string()),
+        (None, Some(label)) => (true, printable(label)),
+        (None, None) => (false, "camera: opening".to_string()),
+    };
+    [
+        camera,
+        (sight.reads_system, "this camera reads the other screen".to_string()),
+        (sight.is_seen, "the other camera reads this screen".to_string()),
+    ]
+}
+
+fn marked((works, text): &(bool, String)) -> String {
+    format!("{} {text}", if *works { "✓" } else { "·" })
+}
+
+fn link_status(scene: &Scene, cols: usize) -> (String, Tone) {
+    let (state, tone) = state_text(scene);
+    let bar = match tone {
+        Tone::Bad => Tone::BarBad,
+        _ if scene.session.is_linked() => Tone::BarGood,
+        _ => Tone::Bar,
+    };
+    let full = checks(scene);
+    let mut plain = full.clone();
+    if plain[0].0 {
+        plain[0].1 = "camera".into();
+    }
+    let mut short = plain.clone();
+    short[1].1 = "reads the other screen".into();
+    short[2].1 = "is read there".into();
+    let texts = [full, plain, short].map(|checks| format!(" {state} | {}", checks.each_ref().map(marked).join(" | ")));
+    let text = texts.iter().find(|text| text_width(text) <= cols).unwrap_or(&texts[2]).clone();
+    (fill(text, cols), bar)
+}
+
+fn keys(scene: &Scene, detail: Area) -> Vec<&'static str> {
     let session = scene.session;
-    let mut keys: Vec<&str> = Vec::new();
     match scene.asked {
-        Asked::Path(_) => return "enter accepts | tab completes a name | esc goes back".into(),
-        Asked::Files(_) => return "up and down move | space ticks | a ticks all new files | enter accepts | q stops".into(),
+        Asked::Path(_) => return vec!["enter accepts", "tab completes a name", "esc goes back"],
+        Asked::Files(_) => {
+            return vec!["up and down move", "space ticks", "a ticks all new files", "enter accepts", "q stops"];
+        }
         Asked::Nothing => {}
     }
     if session.is_leaving() {
-        return "telling the other side | q quits now".into();
+        return vec!["q quits now"];
     }
+    let mut keys = Vec::new();
     if scene.camera.error.is_some() {
         keys.push("r tries the camera again");
     }
@@ -305,7 +381,7 @@ fn keys(scene: &Scene, area: Area) -> String {
         keys.push("o changes the folder");
         keys.push("q quits");
     }
-    let (_, lists) = file_lists(scene, area);
+    let (_, lists) = file_lists(scene, detail);
     if lists.iter().any(|list| list.last_first() > 0) {
         keys.push("up and down scroll");
         if lists.len() > 1 {
@@ -315,7 +391,7 @@ fn keys(scene: &Scene, area: Area) -> String {
             keys.push("f follows");
         }
     }
-    keys.join(" | ")
+    keys
 }
 
 fn headline(scene: &Scene) -> (&'static str, Tone) {
@@ -341,72 +417,18 @@ fn headline(scene: &Scene) -> (&'static str, Tone) {
     }
 }
 
-fn status_lines(scene: &Scene, cols: usize, rows: usize) -> Vec<Line> {
-    let session = scene.session;
-    let sight = session.sight();
-    let camera = match (&scene.camera.error, &scene.camera.label) {
-        (Some(_), _) => (false, "camera: no picture".to_string()),
-        (None, Some(label)) => (true, printable(label)),
-        (None, None) => (false, "camera: opening".to_string()),
-    };
-    let (state, tone) = headline(scene);
-    let more = if session.peer_is_gone() && state != WAITS_AGAIN { " | the other side left" } else { "" };
-    let mut lines = vec![line(format!("{state}{more}"), tone)];
-    let checks = [
-        camera,
-        (sight.reads_system, "this camera reads the other screen".to_string()),
-        (sight.is_seen, "the other camera reads this screen".to_string()),
-    ];
-    lines.extend(checks.map(|(works, text)| {
-        if works { line(format!("✓ {text}"), Tone::Good) } else { line(format!("· {text}"), Tone::Faint) }
-    }));
-    let panes = [("sending", session.sending()), ("receiving", session.receiving())];
-    let with_bytes = rows > STATUS_ROWS + 2;
-    for (name, pane) in panes.into_iter().filter_map(|(name, pane)| Some((name, pane?))) {
-        if pane.waits_for_choice() {
-            let size = human_bytes(pane.wanted_bytes());
-            let word = if session.was_linked() { "offered" } else { "ready" };
-            lines.push(line(format!("{word:<10}{}, {size}", entries(pane)), Tone::Busy));
-            continue;
-        }
-        lines.push(progress_line(name, pane, cols));
-        if with_bytes {
-            let left = scene.speed.filter(|_| !pane.is_over).map(|speed| format!(", {}", time_left(speed.seconds_left)));
-            let moved = format!("{} of {}", human_bytes(pane.moved_bytes()), human_bytes(pane.wanted_bytes()));
-            lines.push(line(format!("{:10}{moved}{}", "", left.unwrap_or_default()), Tone::Faint));
-        }
-    }
-    if let Some((text, tone)) = advice(scene) {
-        let room = rows.saturating_sub(lines.len());
-        lines.extend(wrap(&text, cols).into_iter().take(room).map(|text| line(text, tone)));
-    }
-    lines.truncate(rows);
-    lines
-}
-
-fn progress_line(name: &str, pane: &Pane, cols: usize) -> Line {
-    let (done, all) = (pane.count(FileStatus::Done), pane.wanted_files());
-    let percent = pane.percent();
-    let text = format!(" {percent:>3}%  {done} of {all}");
-    let bar = cols.saturating_sub(10 + 2 + text.len()).min(30);
-    let filled = bar * percent as usize / 100;
-    let tone = match (pane.is_over, pane.totals().is_complete()) {
-        (false, _) => Tone::Busy,
-        (true, true) => Tone::Good,
-        (true, false) => Tone::Bad,
-    };
-    line(format!("{name:<10}[{}{}]{text}", "#".repeat(filled), "-".repeat(bar - filled)), tone)
-}
-
-fn advice(scene: &Scene) -> Option<(String, Tone)> {
+fn advice(scene: &Scene) -> Option<String> {
     if let Some(tip) = scene.tip {
-        return Some((tip.to_string(), Tone::Plain));
+        return Some(tip.to_string());
     }
-    if scene.camera.error.is_some() || scene.session.is_leaving() {
+    if scene.session.is_leaving() {
+        return Some("Telling the other side that this side stops.".into());
+    }
+    if scene.camera.error.is_some() {
         return None;
     }
     if scene.camera.label.is_none() {
-        return Some(("If macOS asks for the camera, allow it.".into(), Tone::Plain));
+        return Some("If macOS asks for the camera, allow it.".into());
     }
     let text = match scene.session.look() {
         Look::Linked => return None,
@@ -417,12 +439,9 @@ fn advice(scene: &Scene) -> Option<(String, Tone)> {
         Look::OtherVersion => "The other side runs another qrx version or qrx send. Start the same qrx there.",
         Look::Mirror => "The camera sees this screen. Turn it to the other laptop.",
         Look::Foreign => "The code in view is not from qrx. Start qrx on the other laptop.",
-        Look::Nothing => "Point this camera at the other screen.",
+        Look::Nothing => "Point this camera at the other screen. Both codes must be in view, and qrx must run there.",
     };
-    let pictures = scene.camera.pictures;
-    let is_blind = scene.session.look() == Look::Nothing;
-    let count = if is_blind { format!(" No code in {pictures} pictures.") } else { String::new() };
-    Some((format!("{text}{count}"), Tone::Plain))
+    Some(text.to_string())
 }
 
 fn wrap(text: &str, cols: usize) -> Vec<String> {
@@ -456,7 +475,6 @@ fn detail(scene: &Scene, area: Area) -> Vec<Block> {
     if lists.is_empty() {
         if head.lines.is_empty() {
             let folder = printable(&scene.session.out().display().to_string());
-            head.lines.push(line("Press s to send files.", Tone::Plain));
             head.lines.push(line(format!("Files from the other side go into {folder}."), Tone::Plain));
         }
         return vec![head];
@@ -471,13 +489,21 @@ fn file_lists<'a>(scene: &Scene<'a>, area: Area) -> (Block, Vec<FileList<'a>>) {
     let session = scene.session;
     let mut head = messages(scene, area.cols, area.rows);
     let folder = printable(&session.out().display().to_string());
-    let (verb, word): (&str, Word) = match session.sending() {
-        Some(pane) if pane.waits_for_choice() && !session.was_linked() => ("Ready to send", ready_word),
-        _ => ("Sending", sending_word),
-    };
-    let outgoing = session.sending().map(|pane| (0, format!("{verb} {}", entries(pane)), pane, word));
+    let outgoing = session.sending().map(|pane| {
+        let word: Word = if session.was_linked() { sending_word } else { ready_word };
+        let title = match (pane.waits_for_choice(), session.was_linked()) {
+            (true, false) => format!("Ready to send {}, {}", entries(pane), human_bytes(pane.wanted_bytes())),
+            (true, true) => format!("Offered {}, {}", entries(pane), human_bytes(pane.wanted_bytes())),
+            (false, _) if pane.is_over => format!("Sent, {}", entries(pane)),
+            (false, _) => format!("Sending {}", entries(pane)),
+        };
+        (0, title, pane, word)
+    });
     let incoming =
-        session.receiving().map(|pane| (1, format!("Receiving {} into {folder}", entries(pane)), pane, receiving_word as Word));
+        session.receiving().map(|pane| {
+        let verb = if pane.is_over { "Received," } else { "Receiving" };
+        (1, format!("{verb} {} into {folder}", entries(pane)), pane, receiving_word as Word)
+    });
     let panes: Vec<_> = [outgoing, incoming].into_iter().flatten().collect();
     if panes.is_empty() {
         return (Block { area, lines: head }, Vec::new());
@@ -631,7 +657,7 @@ mod tests {
     }
 
     fn working_camera() -> Camera {
-        Camera { label: Some("camera:0 (1920x1080)".into()), pictures: 42, error: None }
+        Camera { label: Some("camera:0 (1920x1080)".into()), error: None }
     }
 
     fn scene<'a>(session: &'a Session, camera: &'a Camera, asked: Asked<'a>) -> Scene<'a> {
@@ -669,7 +695,7 @@ mod tests {
                     cols: render::terminal_cols(SYSTEM_VERSION, QUIET),
                     rows: render::terminal_rows(SYSTEM_VERSION, QUIET),
                 };
-                let areas: Vec<Area> = [data, system, layout.status, layout.footer].into_iter().chain(layout.detail).chain(layout.stats).collect();
+                let areas: Vec<Area> = [data, system, layout.hints, layout.bar].into_iter().chain(layout.detail).collect();
                 for (index, a) in areas.iter().enumerate() {
                     assert!(a.x + a.cols <= cols && a.y + a.rows <= rows, "{version} {cols}x{rows} {a:?}");
                     for b in &areas[index + 1..] {
@@ -681,23 +707,24 @@ mod tests {
             assert_eq!(layout(least_cols, least_rows - 1, version), None);
             assert_eq!(layout(least_cols - 1, least_rows + 50, version), None);
         }
-        assert_eq!(smallest_window(10), (104, 32));
-        assert_eq!(smallest_window(15), (124, 42));
+        assert_eq!(smallest_window(10), (104, 33));
+        assert_eq!(smallest_window(15), (124, 43));
     }
 
     #[test]
     fn the_first_screen_says_what_works_and_what_to_do() {
         let (session, camera) = (session(), working_camera());
-        for (cols, rows) in [(104, 32), (160, 48)] {
+        for (cols, rows) in [(104, 33), (160, 48)] {
             let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout(cols, rows, 10).unwrap()), cols, rows);
             for expected in [
                 "waiting for the other laptop",
-                "✓ camera:0 (1920x1080)",
-                "· this camera reads the other screen",
-                "· the other camera reads this screen",
+                "| ✓ camera",
+                "reads the other screen | · ",
                 "Point this camera at the other screen.",
-                "Press s to send files.",
-                "s sends files | o changes the folder | q quits",
+                "s sends files",
+                "o changes the folder",
+                "q quits",
+                "active time 1:15",
             ] {
                 assert!(shown.contains(expected), "{expected:?} at {cols}x{rows} in\n{shown}");
             }
@@ -717,9 +744,9 @@ mod tests {
     #[test]
     fn the_prompt_and_the_checklist_fit_the_smallest_window() {
         let (session, camera) = (session(), working_camera());
-        let layout = layout(104, 32, 10).unwrap();
+        let layout = layout(104, 33, 10).unwrap();
         let prompt = Prompt::new(Wanted::Files);
-        let shown = text(&blocks(&scene(&session, &camera, Asked::Path(&prompt)), &layout), 104, 32);
+        let shown = text(&blocks(&scene(&session, &camera, Asked::Path(&prompt)), &layout), 104, 33);
         assert!(shown.contains("Which files or folders?") && shown.contains("> _"), "{shown}");
 
         let entries: Vec<Listed> = (0..30).map(|index| listed(&format!("file-{index:02}.txt"), 1024)).collect();
@@ -727,13 +754,13 @@ mod tests {
         standings[1] = Standing::Same;
         standings[2] = Standing::Different;
         let mut list = Checklist::new(&List { number: 1, entries }, &standings);
-        let shown = text(&blocks(&scene(&session, &camera, Asked::Files(&list)), &layout), 104, 32);
+        let shown = text(&blocks(&scene(&session, &camera, Asked::Files(&list)), &layout), 104, 33);
         assert!(shown.contains("Save 28 of 30 (28.0 KB) into in?"), "{shown}");
         assert!(shown.contains("> [x] new          file-00.txt (1.0 KB)"), "{shown}");
         assert!(shown.contains("   -  already here file-01.txt"), "{shown}");
         assert!(shown.contains("  [ ] replace?     file-02.txt"), "{shown}");
         list.at = 29;
-        let shown = text(&blocks(&scene(&session, &camera, Asked::Files(&list)), &layout), 104, 32);
+        let shown = text(&blocks(&scene(&session, &camera, Asked::Files(&list)), &layout), 104, 33);
         assert!(shown.contains("> [x] new          file-29.txt"), "the cursor is always in view: {shown}");
     }
 
@@ -783,7 +810,7 @@ mod tests {
     #[test]
     fn every_file_of_a_long_list_can_be_reached() {
         let (session, camera) = (offering(540), working_camera());
-        for (cols, rows) in [(104, 32), (128, 55), (200, 60)] {
+        for (cols, rows) in [(104, 33), (128, 55), (200, 60)] {
             let layout = layout(cols, rows, 10).unwrap();
             let mut scene = scene(&session, &camera, Asked::Nothing);
             let mut seen = std::collections::BTreeSet::new();
@@ -803,24 +830,51 @@ mod tests {
                 assert!(shown.contains(expected), "{step:?} {cols}x{rows}\n{shown}");
             }
             let shown = text(&blocks(&scene, &layout), cols, rows);
-            assert!(shown.contains("up and down scroll | f follows"), "{shown}");
+            let words: Vec<&str> = shown.split_whitespace().collect();
+            assert!(words.join(" ").contains("up and down scroll") && shown.contains("f follows"), "{shown}");
             assert_eq!(scroll(&scene, &layout, Step::Follow), Scroll::default());
         }
     }
 
     #[test]
     fn the_first_line_fits_the_smallest_window() {
-        let room = layout(104, 32, 10).unwrap().status.cols;
+        let room = layout(104, 33, 10).unwrap().bar.cols - " | · camera: no picture | · reads the other screen | · is read there".chars().count() - 1;
         for text in [WAITS_FOR_LINK, WAITS_AGAIN, LINK_LOST, WAITS_FOR_CHOICE, "finished | the other side left"] {
             assert!(text.len() <= room, "{text:?} needs more than {room}");
         }
     }
 
     #[test]
+    fn each_fact_is_on_the_screen_once() {
+        let camera = working_camera();
+        for session in [session(), offering(3), offering(300)] {
+            for (cols, rows) in [(104, 33), (128, 40), (150, 46), (220, 70)] {
+                let layout = layout(cols, rows, 10).unwrap();
+                let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout), cols, rows);
+                let bar: Vec<&str> = shown.lines().skip(rows - 2).collect();
+                assert!(bar[0].starts_with(" waiting for the other laptop | ✓ camera"), "{shown}");
+                assert_eq!(bar[1], " active time 1:15", "{shown}");
+                let words = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+                for fact in ["waiting for", "camera |", "reads the other screen", "active time", "q ", "entries"] {
+                    assert!(words.matches(fact).count() <= 1, "{fact:?} {cols}x{rows}\n{shown}");
+                }
+                assert!(shown.contains("Point this camera at the other screen."), "{shown}");
+            }
+        }
+        let session = session();
+        let wide = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout(150, 46, 10).unwrap()), 150, 46);
+        assert!(wide.contains("✓ camera:0 (1920x1080) | · this camera reads the other screen | · the other camera"), "{wide}");
+        let broken = Camera { error: Some("no permission".into()), ..Camera::default() };
+        let (state, tone) = link_status(&scene(&session, &broken, Asked::Nothing), 104);
+        assert!(state.starts_with(" error | · camera: no picture |") && tone == Tone::BarBad, "{state}");
+        assert_eq!(text_width(&state), 104);
+    }
+
+    #[test]
     fn files_are_only_ready_until_the_other_laptop_is_there() {
         let (session, camera) = (offering(3), working_camera());
         let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout(128, 55, 10).unwrap()), 128, 55);
-        for expected in ["waiting for the other laptop", "ready     3 entries, 8 B", "Ready to send 3 entries", "ready  d/f001 (4 B)"] {
+        for expected in ["waiting for the other laptop", "Ready to send 3 entries, 8 B", "ready  d/f001 (4 B)"] {
             assert!(shown.contains(expected), "{expected:?} in\n{shown}");
         }
         for wrong in ["in progress", "offered", "0%", "up and down scroll"] {
@@ -829,15 +883,12 @@ mod tests {
     }
 
     #[test]
-    fn the_stats_name_the_time_the_files_the_speed_and_the_camera() {
+    fn the_stats_name_the_time_and_the_speed() {
         let (session, camera) = (offering(3), working_camera());
         let mut scene = scene(&session, &camera, Asked::Nothing);
         scene.speed = Some(Speed { bytes_per_second: 1126.4, seconds_left: 61.0 });
-        assert_eq!(
-            stats(&scene, 120).trim(),
-            "1:15 | sent 0 of 3, 0 B of 8 B | 1.1 KB/s | about 1 min 1 s left | camera: 42 pictures, 0 codes read"
-        );
-        assert_eq!(stats(&scene, 40).trim(), "1:15 | sent 0 of 3, 0 B of 8 B");
+        assert_eq!(stats(&scene, 120).trim(), "active time 1:15 | 1.1 KB/s | about 1 min 1 s left");
+        assert_eq!(stats(&scene, 30).trim(), "active time 1:15 | 1.1 KB/s");
         assert_eq!(clock(Duration::from_secs(3 * 3600 + 62)), "3:01:02");
         assert_eq!(text_width(&stats(&scene, 120)), 120);
     }
@@ -845,9 +896,13 @@ mod tests {
     #[test]
     fn progress_counts_the_part_of_the_open_batch() {
         use FileStatus::*;
-        let pane = pane(vec![Done, Moving, Waiting, Waiting, Same, Refused]);
+        let mut pane = pane(vec![Done, Moving, Waiting, Waiting, Same, Refused]);
         assert_eq!((pane.moved_bytes(), pane.wanted_bytes(), pane.percent(), pane.wanted_files()), (150, 400, 37, 4));
-        assert_eq!(progress_line("sending", &pane, 60).text, "sending   [###########-------------------]  37%  1 of 4");
+        assert_eq!(transfer_text(true, &pane, Detail::Picture), "sending [#######-------------] 37%, 1 of 4, 150 B of 400 B");
+        assert_eq!(transfer_text(false, &pane, Detail::Bytes), "receiving 37%, 1 of 4, 150 B of 400 B");
+        assert_eq!(transfer_text(false, &pane, Detail::Files), "receiving 37%, 1 of 4");
+        pane.is_over = true;
+        assert_eq!(transfer_text(true, &pane, Detail::Picture), "sent 1 of 4, 150 B of 400 B");
     }
 
     #[test]

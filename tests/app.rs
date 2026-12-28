@@ -210,7 +210,7 @@ fn two_laptops_exchange_folders_and_a_second_run_sends_nothing() {
     let (docs, project) = (samples().join("docs"), samples().join("project"));
     let options = ["--yes", "--once", "--json"];
     let mut left = desk.laptop(true, (COLS, ROWS), &[&[docs.to_str().unwrap()][..], &options].concat());
-    let mut right = desk.laptop(false, (104, 32), &[&["start", project.to_str().unwrap()][..], &options].concat());
+    let mut right = desk.laptop(false, (104, 33), &[&["start", project.to_str().unwrap()][..], &options].concat());
     let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
     assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
     assert_same(&docs, &right.out().join("docs"));
@@ -244,8 +244,8 @@ fn a_long_list_is_scrolled_before_the_link_and_a_lost_link_is_shown() {
     }
     let mut left = desk.laptop_in(work, true, (COLS, ROWS), &["many"]);
     left.sees("waiting for the other laptop");
-    left.sees("ready     200 entries, 796 B");
-    left.sees("sent 0 of 200, 0 B of 796 B");
+    left.sees("Ready to send 200 entries, 796 B");
+    left.sees("active time 0:0");
     left.sees("ready  many/f001 (4 B)");
     left.press("\x1b[F");
     left.sees("-200 of 200 | Ready to send 200 entries");
@@ -282,11 +282,13 @@ fn a_person_links_sends_chooses_pauses_and_quits() {
     let mut left = desk.laptop_in(work, true, (COLS, ROWS), &[]);
     left.sees("Point this camera at the other screen.");
     left.sees("waiting for the other laptop");
+    let waiting = left.screen();
     let mut right = desk.laptop(false, (COLS, ROWS), &[]);
     for side in [&left, &right] {
         side.sees("✓ this camera reads the other screen");
         side.sees("✓ the other camera reads this screen");
-        side.sees("s sends files | o changes the folder | q quits");
+        side.sees("s sends files");
+        side.sees("q quits");
     }
 
     left.press("s");
@@ -309,13 +311,14 @@ fn a_person_links_sends_chooses_pauses_and_quits() {
     right.sees("[####");
     left.sees("[####");
     if std::env::var_os("QRX_SHOW").is_some() {
-        fs::write(std::env::temp_dir().join("qrx-screens.txt"), format!("{}\n{}", left.screen(), right.screen())).unwrap();
+        fs::write(std::env::temp_dir().join("qrx-screens.txt"), format!("{waiting}\n{}\n{}", left.screen(), right.screen())).unwrap();
     }
 
     right.press(" ");
     for side in [&left, &right] {
         side.sees("paused");
-        side.sees("space continues | q stops both sides");
+        side.sees("space continues");
+        side.sees("q stops both sides");
     }
     left.press(" ");
     right.sees("in progress");
@@ -366,7 +369,7 @@ fn a_stop_ends_both_sides_and_the_next_run_continues() {
 fn a_window_that_is_too_small_says_what_it_needs() {
     let Some(desk) = Desk::new() else { return };
     let mut laptop = desk.laptop(true, (80, 24), &[]);
-    laptop.sees("This window is 80 x 24. The two codes need 104 x 32.");
+    laptop.sees("This window is 80 x 24. The two codes need 104 x 33.");
     laptop.press("q");
     let (code, text) = laptop.end();
     assert!(code == 130 && text.contains("stopped"), "{code} {text}");
@@ -390,7 +393,7 @@ fn a_camera_that_fails_is_shown_and_can_be_tried_again() {
     image::GrayImage::new(40, 40).save(folder.join("one.png")).unwrap();
     laptop.press("r");
     laptop.sees("gives no more pictures");
-    laptop.sees("r tries the camera again | s sends files");
+    laptop.sees("r tries the camera again");
     laptop.press("q");
     let (code, text) = laptop.end();
     assert!(code == 1 && text.starts_with("error\n"), "{code} {text}");

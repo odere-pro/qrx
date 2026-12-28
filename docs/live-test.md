@@ -73,7 +73,7 @@ On a new clone, run `make samples` once. Git does not store the empty folder in 
 This is the test of the two-way app. It also shows if each camera can read the other screen.
 
 1. Install the same commit on both laptops with `make install`.
-2. In Terminal or iTerm, make the window at least 104 x 32 characters. If you see gaps between the lines of a code, set the line spacing to 1.0.
+2. In Terminal or iTerm, make the window at least 104 x 33 characters. If you see gaps between the lines of a code, set the line spacing to 1.0.
 3. Put the laptops face to face. Both codes of a screen must be in the picture of the other camera.
 4. On both laptops, run:
 
@@ -82,7 +82,7 @@ This is the test of the two-way app. It also shows if each camera can read the o
    ```
 
 5. If macOS asks for the **Camera** permission, allow it. Then restart the terminal app and run the command again.
-6. Wait for three ticks on each screen. If a line has no tick, do what the text below it says.
+6. Wait for three ticks in the bar at the bottom of each screen. If a tick is missing, do what the text under the small code says.
 7. On one laptop, press `s` and give a small folder, for example `samples/docs`. On the other laptop, press Enter.
 8. Wait for `finished` on both screens. Then send a folder in the other direction.
 9. Cover one camera for 5 seconds during a transfer. The transfer must continue by itself.
@@ -101,7 +101,7 @@ This is the test of the two-way app. It also shows if each camera can read the o
 | Version 15 at 10 fps, first direction | | |
 | Version 15 at 10 fps, other direction | | |
 
-If the first line has a tick and the others do not, stop and run `qrx --save-picture ~/qrx-link.png`. Then read the picture as in the [first camera check](#first-camera-check).
+If only the camera has a tick, stop and run `qrx --save-picture ~/qrx-link.png`. Then read the picture as in the [first camera check](#first-camera-check).
 
 ## First camera check
 
@@ -451,7 +451,7 @@ These messages come from the two-way app:
 
 | What you see | Likely cause | What to do |
 |---|---|---|
-| `Point this camera at the other screen. No code in N pictures.` | The camera works, but it finds no code | Turn the laptops face to face. Check that the right camera is in use, or pass `--camera N`. |
+| `Point this camera at the other screen.` | The camera works, but it finds no code | Turn the laptops face to face. Check that the right camera is in use, or pass `--camera N`. |
 | `Turn this screen to the other camera.` | This side reads the other one, but not the reverse | Turn this laptop, or raise the brightness of its screen. |
 | `The small code is read, the large code is not.` | The data code is too dense or too small | Move the laptops closer, or use a lower `--qr-version`. |
 | `The other side runs another qrx version or qrx send.` | The builds are different, or the other side runs a one-way command | Run `qrx` from the same commit on both sides. |
