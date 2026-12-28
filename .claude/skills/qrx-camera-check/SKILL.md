@@ -20,14 +20,14 @@ The user runs every step in Terminal or iTerm. You read the output. The full pro
    qrx -o ~/qrx-link-1 --save-picture ~/qrx-link-1.png
    ```
 
-3. Ask which of the three checks have a tick in the bar at the bottom of each screen. Ask also for the text under the small code.
+3. Ask for the bar at the bottom of each screen. It shows `● connected`, or the three checks `camera`, `this side reads` and `other side reads`. Ask also for the text under the small code.
 
 | Checks with a tick | Meaning | Next step |
 |---|---|---|
 | None | The camera did not open | Read the message. The user allows Camera, then restarts the terminal app |
 | Only the camera | The camera finds no clear code | Turn the laptops face to face, then read the saved picture |
-| The camera and "this camera reads the other screen" | The other camera does not read this screen | Work on the other side: distance, brightness, angle |
-| All three | Both directions work | The user presses `s` and sends a small folder |
+| `camera` and `this side reads` | The other camera does not read this screen | Work on the other side: distance, brightness, angle |
+| `● connected` | Both directions work | The user presses `s` and sends a small folder |
 
 4. After a success, send in the other direction. Then use `--qr-version 15 --fps 10`.
 

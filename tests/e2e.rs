@@ -1159,7 +1159,7 @@ fn the_app_offers_the_cameras_without_the_iphone_and_opens_the_chosen_one() {
     camera.films(&[image::GrayImage::from_pixel(64, 48, image::Luma([200]))], true);
     let mut command = qrx();
     command.env("PATH", &camera.path).arg("-o").arg(camera.work.path().join("in"));
-    let keys = [("Which camera looks at the other laptop?", ""), ("q quits", "2"), ("✓ camera:2 (64x48)", ""), ("Point this camera", "q")];
+    let keys = [("Which camera looks at the other laptop?", ""), ("q quits", "2"), ("✓ camera:2", ""), ("Start qrx on the other laptop", "q")];
     let Some((code, drawn)) = typed(&shell_line(&command), 150, 46, &keys) else { return };
     assert_eq!(code, 0, "{drawn}");
     assert!(drawn.contains("2  Desk Camera (camera:2)") && !drawn.contains("iPhone"), "{drawn}");

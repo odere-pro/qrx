@@ -572,9 +572,7 @@ fn draw_block(out: &mut impl Write, block: &Block) -> Result<()> {
             Tone::Good => queue!(out, SetForegroundColor(Color::Green))?,
             Tone::Busy => queue!(out, SetForegroundColor(Color::Cyan))?,
             Tone::Bad => queue!(out, SetForegroundColor(Color::Red))?,
-            Tone::Bar => queue!(out, SetAttribute(Attribute::Reverse))?,
-            Tone::BarGood => queue!(out, SetForegroundColor(Color::Green), SetAttribute(Attribute::Reverse))?,
-            Tone::BarBad => queue!(out, SetForegroundColor(Color::Red), SetAttribute(Attribute::Reverse))?,
+            Tone::Warn => queue!(out, SetForegroundColor(Color::Yellow))?,
         }
         out.write_all(line.text.as_bytes())?;
         queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
