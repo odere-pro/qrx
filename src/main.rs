@@ -5,6 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use qrx::app::{self, AppOpts};
 use qrx::protocol::MAX_BUNDLE_BYTES;
 use qrx::recv::{self, RecvOpts};
 use qrx::selftest::{self, SelfTestOpts};
@@ -15,16 +16,46 @@ use qrx::source::{self, SourceSpec};
 use qrx::{guide, render, verify};
 
 #[derive(Parser)]
-#[command(name = "qrx", version, about = "Screen-to-screen file transfer over animated QR codes", after_help = "Run qrx with no command to be guided step by step.")]
+#[command(name = "qrx", version, about = "Screen-to-screen file transfer over animated QR codes", after_help = "Run qrx on both laptops and let each camera see the other screen. qrx <paths> also offers these files. For a path that is also the name of a command, write ./send.", args_conflicts_with_subcommands = true)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+    #[command(flatten)]
+    link: LinkArgs,
+}
+
+#[derive(Args)]
+struct LinkArgs {
+    #[arg(help = "Files and folders to offer to the other laptop; more can be added later with the s key")]
+    paths: Vec<PathBuf>,
+    #[arg(short, long, default_value = "qrx-out", help = "Folder for the files that arrive")]
+    out: PathBuf,
+    #[arg(long, value_name = "N", conflicts_with = "source", help = "Camera that looks at the other laptop; `qrx recv --list-cameras` shows the numbers [default: the only one, or a menu]")]
+    camera: Option<u32>,
+    #[arg(long, help = "Save new files without asking; files that differ from an existing file are not replaced")]
+    yes: bool,
+    #[arg(long, help = "Quit when both sides have nothing left to send")]
+    once: bool,
+    #[arg(long, requires = "once", help = "With --once: print the result as JSON")]
+    json: bool,
+    #[arg(long, default_value_t = app::DEFAULT_FPS, help = "Codes per second")]
+    fps: f64,
+    #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version of the data code, 3..40, or `auto`: the largest that fits the window, up to 10")]
+    qr_version: QrVersion,
+    #[arg(long, value_name = "SIZE", default_value = "256M", value_parser = parse_size, help = "Largest set of files to send or accept: bytes, or a number with K, M or G, up to 4G")]
+    max_size: u64,
+    #[arg(long, value_name = "FILE", help = "Keep one camera picture as this .png file, to see why no code is read; it shows everything in view")]
+    save_picture: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    source: Option<SourceSpec>,
+    #[arg(long, hide = true)]
+    test_screen: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Choose step by step what to send or receive; the same as qrx with no command")]
-    Start,
+    #[command(about = "Link two laptops and move files in both directions; the same as qrx with no command")]
+    Start(LinkArgs),
     #[command(about = "Show files and folders as QR frames in this terminal")]
     Send(SendArgs),
     #[command(about = "Read QR frames from a camera, images or a video and write the files")]
@@ -193,7 +224,8 @@ fn report(json: bool, value: &impl serde::Serialize, text: impl FnOnce() -> Stri
 
 fn wants_json(command: &Command) -> bool {
     match command {
-        Command::Start | Command::Send(_) => false,
+        Command::Send(_) => false,
+        Command::Start(args) => args.json,
         Command::Recv(args) => args.json,
         Command::Sim(args) => args.json,
         Command::Verify(args) => args.json,
@@ -203,7 +235,22 @@ fn wants_json(command: &Command) -> bool {
 
 fn run(command: Command) -> Result<u8> {
     match command {
-        Command::Start => guide::run(),
+        Command::Start(args) => {
+            let result = app::run(&AppOpts {
+                paths: args.paths,
+                out: args.out,
+                source: args.source.or(args.camera.map(SourceSpec::Camera)),
+                accept_new: args.yes,
+                once: args.once,
+                fps: args.fps,
+                qr_version: args.qr_version.0,
+                max_bytes: args.max_size,
+                picture: args.save_picture,
+                test_screen: args.test_screen,
+            })?;
+            report(args.json, &result, || result.render())?;
+            Ok(result.exit_code)
+        }
         Command::Send(args) => {
             let done = send::run(&SendOpts {
                 inputs: args.paths,
@@ -313,10 +360,12 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(error.use_stderr()));
         }
     };
-    let Some(command) = cli.command.or_else(|| guide::possible().then_some(Command::Start)) else {
+    let is_bare = cli.command.is_none() && cli.link.paths.is_empty();
+    if is_bare && !guide::possible() {
         let _ = write!(std::io::stderr(), "{}", Cli::command().render_help());
         return ExitCode::from(1);
-    };
+    }
+    let command = cli.command.unwrap_or(Command::Start(cli.link));
     let json = wants_json(&command);
     match run(command) {
         Ok(code) => ExitCode::from(code),

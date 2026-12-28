@@ -1,12 +1,14 @@
 use anyhow::{Context, Result, bail};
 use image::GrayImage;
+use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::bundle::printable;
 
@@ -16,6 +18,7 @@ pub enum SourceSpec {
     Iphone,
     Images(PathBuf),
     Video(PathBuf),
+    Watch(PathBuf),
 }
 
 impl FromStr for SourceSpec {
@@ -37,6 +40,9 @@ impl FromStr for SourceSpec {
         if let Some(file) = s.strip_prefix("video:") {
             return Ok(SourceSpec::Video(PathBuf::from(file)));
         }
+        if let Some(file) = s.strip_prefix("watch:") {
+            return Ok(SourceSpec::Watch(PathBuf::from(file)));
+        }
         Err(format!("source must be camera[:N], iphone, images:<dir> or video:<file>, got {s:?}"))
     }
 }
@@ -48,6 +54,7 @@ impl std::fmt::Display for SourceSpec {
             SourceSpec::Iphone => write!(f, "iphone"),
             SourceSpec::Images(dir) => write!(f, "images:{}", dir.display()),
             SourceSpec::Video(file) => write!(f, "video:{}", file.display()),
+            SourceSpec::Watch(file) => write!(f, "watch:{}", file.display()),
         }
     }
 }
@@ -63,6 +70,7 @@ pub trait FrameSource: Send {
 }
 
 const PICTURE_EVERY: Duration = Duration::from_secs(2);
+const WATCH_EVERY: Duration = Duration::from_millis(2);
 
 pub struct KeepingPicture {
     inner: Box<dyn FrameSource>,
@@ -151,6 +159,7 @@ pub fn open(spec: &SourceSpec, deadline: Option<Instant>, say: &dyn Fn(&str)) ->
     Ok(match spec {
         SourceSpec::Images(dir) => Box::new(ImageDirSource::open(dir)?),
         SourceSpec::Video(file) => Box::new(FfmpegSource::video(file)?),
+        SourceSpec::Watch(file) => Box::new(WatchedFile::new(file)),
         SourceSpec::Camera(index) => Box::new(FfmpegSource::camera(*index, deadline)?),
         SourceSpec::Iphone => Box::new(open_iphone(deadline, say)?),
     })
@@ -229,6 +238,54 @@ impl FrameSource for ImageDirSource {
 
     fn is_live(&self) -> bool {
         false
+    }
+}
+
+pub struct WatchedFile {
+    file: PathBuf,
+    last: Option<(u64, SystemTime)>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl WatchedFile {
+    pub fn new(file: &Path) -> Self {
+        WatchedFile { file: file.to_path_buf(), last: None, stopped: Arc::default() }
+    }
+
+    fn read_if_new(&mut self) -> Result<Option<GrayImage>> {
+        let Ok(file) = File::open(&self.file) else { return Ok(None) };
+        let meta = file.metadata()?;
+        let now = (meta.ino(), meta.modified()?);
+        if self.last == Some(now) {
+            return Ok(None);
+        }
+        self.last = Some(now);
+        read_pgm(&mut BufReader::new(file))
+    }
+}
+
+impl FrameSource for WatchedFile {
+    fn next_frame(&mut self) -> Result<Option<GrayImage>> {
+        while !self.stopped.load(Ordering::SeqCst) {
+            if let Some(picture) = self.read_if_new()? {
+                return Ok(Some(picture));
+            }
+            std::thread::sleep(WATCH_EVERY);
+        }
+        Ok(None)
+    }
+
+    fn label(&self) -> String {
+        format!("watch:{}", self.file.display())
+    }
+
+    fn is_live(&self) -> bool {
+        true
+    }
+
+    fn stopper(&self) -> Option<Box<dyn Fn() + Send>> {
+        let stopped = self.stopped.clone();
+        Some(Box::new(move || stopped.store(true, Ordering::SeqCst)))
     }
 }
 

@@ -1,16 +1,16 @@
 ---
-description: "The map and the rules of the three test files."
+description: "The map and the rules of the test files."
 tags: [agents, tests]
 timestamp: 2026-12-28T19:23:28Z
 ---
 
 # tests
 
-**Bottom line:** `synthetic.rs` and `link.rs` test transfers in memory, and `e2e.rs` tests the real binary.
+**Bottom line:** `synthetic.rs`, `link.rs` and `session.rs` test transfers in memory. `app.rs` and `e2e.rs` test the real binary.
 
 ## Why
 
-Unit tests in each module check hard logic. These three files check what a user sees: the files, the messages and the exit codes.
+Unit tests in each module check hard logic. These files check what a user sees: the files, the messages and the exit codes.
 
 ## How
 
@@ -18,8 +18,11 @@ Unit tests in each module check hard logic. These three files check what a user 
 |---|---|
 | `synthetic.rs` | Pack, frame sequence, faulty channel, read back and compare, all in memory |
 | `link.rs` | Two two-way engines and a faulty channel, all in memory |
-| `e2e.rs` | The binary with the clean, lossy and camera channels, video, a pseudo-terminal, interrupts and refusals |
+| `session.rs` | Two two-way sessions with real folders: the choice, the status of each file, a restart, kept packets and errors |
+| `app.rs` | Two linked binaries in two pseudo-terminals. Each one reads a picture of the other screen |
+| `e2e.rs` | The one-way commands of the binary with the clean, lossy and camera channels, video, a pseudo-terminal, interrupts and refusals |
 
 - **Unit tests:** they sit in a `tests` module at the end of each source file, not here.
 - **Missing tools:** some tests need `ffmpeg` or `script`. Without the tool, a test prints `SKIPPED` and passes. Report each skipped test.
+- **Screen of the app:** `app.rs` rebuilds the screen from the terminal recording. Set `QRX_SHOW=1` to write both screens to `qrx-screens.txt` in the temporary folder.
 - **No hardware:** no test opens a real camera or a real screen.

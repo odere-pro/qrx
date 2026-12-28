@@ -25,6 +25,10 @@ pub struct Listed {
 }
 
 impl Listed {
+    pub fn is_folder(&self) -> bool {
+        matches!(self.entry, Entry::Dir { .. })
+    }
+
     pub fn size(&self) -> u64 {
         match self.entry {
             Entry::File { size, .. } => size,

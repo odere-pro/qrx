@@ -83,7 +83,7 @@ impl Frame {
 
 pub const LINK_VERSION: u8 = 2;
 const SYSTEM_MAGIC: u8 = 0xE0;
-const DATA_CODE: u8 = MAGIC | LINK_VERSION;
+pub const DATA_CODE: u8 = MAGIC | LINK_VERSION;
 const SYSTEM_CODE: u8 = SYSTEM_MAGIC | LINK_VERSION;
 const DATA_HEADER_LEN: usize = 1 + 4 + 1 + 4 + OTI_LEN;
 pub const DATA_OVERHEAD: usize = DATA_HEADER_LEN + PACKET_ID_LEN + CRC_LEN;

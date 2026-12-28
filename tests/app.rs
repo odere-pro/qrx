@@ -1,0 +1,367 @@
+use serde_json::Value;
+use std::cell::RefCell;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+const COLS: usize = 150;
+const ROWS: usize = 46;
+const PATIENCE: Duration = Duration::from_secs(60);
+
+fn samples() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+    fs::create_dir_all(dir.join("project/assets/empty")).unwrap();
+    dir
+}
+
+const FRAME_END: &[u8] = b"\x1b[?2026l";
+const SCREEN_END: &[u8] = b"\x1b[?1049l";
+
+struct Screen {
+    cells: Vec<Vec<char>>,
+    read: usize,
+    is_over: bool,
+}
+
+fn find_last(bytes: &[u8], wanted: &[u8]) -> Option<usize> {
+    bytes.windows(wanted.len()).rposition(|part| part == wanted)
+}
+
+impl Screen {
+    fn new((cols, rows): (usize, usize)) -> Screen {
+        Screen { cells: vec![vec![' '; cols]; rows], read: 0, is_over: false }
+    }
+
+    fn follow(&mut self, recording: &Path) {
+        let mut fresh = Vec::new();
+        let opened = fs::File::open(recording).and_then(|mut file| {
+            file.seek(SeekFrom::Start(self.read as u64))?;
+            file.read_to_end(&mut fresh)
+        });
+        if opened.is_err() || self.is_over {
+            return;
+        }
+        let end = fresh.windows(SCREEN_END.len()).position(|part| part == SCREEN_END);
+        self.is_over = end.is_some();
+        let Some(whole) = end.or_else(|| find_last(&fresh, FRAME_END).map(|at| at + FRAME_END.len())) else { return };
+        self.read += whole;
+        self.draw(&String::from_utf8_lossy(&fresh[..whole]));
+    }
+
+    fn draw(&mut self, drawn: &str) {
+        let cells = &mut self.cells;
+        let (mut x, mut y) = (0, 0);
+        let mut chars = drawn.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\x1b' if chars.next() == Some('[') => {
+                    let mut given = String::new();
+                    let end = chars.by_ref().find(|c| {
+                        given.push(*c);
+                        c.is_ascii_alphabetic()
+                    });
+                    let numbers: Vec<usize> = given.trim_end_matches(char::is_alphabetic).split(';').filter_map(|n| n.parse().ok()).collect();
+                    match end {
+                        Some('H') => (y, x) = (numbers.first().map_or(0, |n| n - 1), numbers.get(1).map_or(0, |n| n - 1)),
+                        Some('J') => cells.iter_mut().for_each(|row| row.fill(' ')),
+                        _ => {}
+                    }
+                }
+                '\n' => y += 1,
+                '\r' => x = 0,
+                _ => {
+                    if let Some(cell) = cells.get_mut(y).and_then(|row| row.get_mut(x)) {
+                        *cell = c;
+                    }
+                    x += 1;
+                }
+            }
+        }
+    }
+
+    fn text(&self) -> String {
+        self.cells.iter().map(|row| row.iter().collect::<String>().trim_end().to_string() + "\n").collect()
+    }
+}
+
+struct Laptop {
+    work: TempDir,
+    child: Child,
+    keyboard: Option<ChildStdin>,
+    screen: RefCell<Screen>,
+}
+
+impl Laptop {
+    fn start(work: TempDir, screen: &Path, source: &str, size: (usize, usize), arguments: &[String]) -> Laptop {
+        let quoted: Vec<String> = arguments.iter().map(|text| format!("'{text}'")).collect();
+        let command = format!(
+            "stty rows {} cols {}; cd '{}'; '{}' {} --fps 60 --source '{source}' --test-screen '{}'; code=$?; stty -a | tr ' ' '\\n' | grep icanon; exit $code",
+            size.1,
+            size.0,
+            work.path().display(),
+            env!("CARGO_BIN_EXE_qrx"),
+            quoted.join(" "),
+            screen.display(),
+        );
+        let mut script = Command::new("script");
+        script.args(["-q", "-t", "0"]).arg(work.path().join("typescript")).args(["sh", "-c", &command]);
+        let mut child = script.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let keyboard = child.stdin.take();
+        Laptop { work, child, keyboard, screen: RefCell::new(Screen::new(size)) }
+    }
+
+    fn drawn(&self) -> String {
+        String::from_utf8_lossy(&fs::read(self.work.path().join("typescript")).unwrap_or_default()).into_owned()
+    }
+
+    fn screen(&self) -> String {
+        let mut screen = self.screen.borrow_mut();
+        screen.follow(&self.work.path().join("typescript"));
+        screen.text()
+    }
+
+    fn sees(&self, text: &str) {
+        let started = Instant::now();
+        while !self.screen().contains(text) {
+            assert!(started.elapsed() < PATIENCE, "never saw {text:?} in\n{}", self.screen());
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn press(&mut self, keys: &str) {
+        let keyboard = self.keyboard.as_mut().unwrap();
+        keyboard.write_all(keys.as_bytes()).unwrap();
+        keyboard.flush().unwrap();
+    }
+
+    fn end(&mut self) -> (i32, String) {
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > PATIENCE {
+                let screen = self.screen();
+                let _ = self.child.kill();
+                panic!("did not end:\n{screen}");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let drawn = self.drawn().replace('\r', "");
+        let after = drawn.rsplit("\x1b[?1049l").next().unwrap().to_string();
+        let modes = after.trim_end().rsplit('\n').next().unwrap();
+        assert!(modes.ends_with("icanon") && !modes.ends_with("-icanon"), "the terminal was not given back: {after}");
+        (status.code().unwrap(), after)
+    }
+
+    fn out(&self) -> PathBuf {
+        self.work.path().join("qrx-out")
+    }
+}
+
+impl Drop for Laptop {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Desk {
+    room: TempDir,
+}
+
+impl Desk {
+    fn new() -> Option<Desk> {
+        if !cfg!(target_os = "macos") {
+            eprintln!("SKIPPED: keys are typed through the macOS `script` command only");
+            return None;
+        }
+        Some(Desk { room: TempDir::new().unwrap() })
+    }
+
+    fn laptop(&self, is_left: bool, size: (usize, usize), arguments: &[&str]) -> Laptop {
+        self.laptop_in(TempDir::new().unwrap(), is_left, size, arguments)
+    }
+
+    fn laptop_in(&self, work: TempDir, is_left: bool, size: (usize, usize), arguments: &[&str]) -> Laptop {
+        let (left, right) = (self.room.path().join("left.pgm"), self.room.path().join("right.pgm"));
+        let (own, other) = if is_left { (left, right) } else { (right, left) };
+        let arguments: Vec<String> = arguments.iter().map(|text| text.to_string()).collect();
+        Laptop::start(work, &own, &format!("watch:{}", other.display()), size, &arguments)
+    }
+}
+
+fn report(text: &str) -> Value {
+    let (start, end) = (text.find('{').unwrap_or_else(|| panic!("no JSON in {text}")), text.rfind('}').unwrap());
+    serde_json::from_str(&text[start..=end]).unwrap_or_else(|error| panic!("{error}: {text}"))
+}
+
+fn assert_same(source: &Path, received: &Path) {
+    let output = Command::new(env!("CARGO_BIN_EXE_qrx")).arg("verify").args([source, received]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+}
+
+#[test]
+fn two_laptops_exchange_folders_and_a_second_run_sends_nothing() {
+    let Some(desk) = Desk::new() else { return };
+    let (docs, project) = (samples().join("docs"), samples().join("project"));
+    let options = ["--yes", "--once", "--json"];
+    let mut left = desk.laptop(true, (COLS, ROWS), &[&[docs.to_str().unwrap()][..], &options].concat());
+    let mut right = desk.laptop(false, (104, 32), &[&["start", project.to_str().unwrap()][..], &options].concat());
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
+    assert_same(&docs, &right.out().join("docs"));
+    assert_same(&project, &left.out().join("project"));
+    let (left_report, right_report) = (report(&left_text), report(&right_text));
+    assert_eq!(left_report["state"], "finished");
+    assert_eq!(left_report["sent"]["done"], right_report["received"]["done"]);
+    assert_eq!((&left_report["sent"]["same"], &left_report["sent"]["failed"]), (&0.into(), &Value::Array(vec![])));
+
+    let (left_work, right_work) = (keep(&mut left), keep(&mut right));
+    let mut left = desk.laptop_in(left_work, true, (COLS, ROWS), &[&[docs.to_str().unwrap()][..], &options].concat());
+    let mut right = desk.laptop_in(right_work, false, (COLS, ROWS), &options);
+    let ((left_code, left_text), (right_code, _)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (0, 0), "{left_text}");
+    let sent = &report(&left_text)["sent"];
+    assert_eq!(sent["done"], 0, "{sent}");
+    assert_eq!(sent["same"], left_report["sent"]["done"], "{sent}");
+}
+
+fn keep(laptop: &mut Laptop) -> TempDir {
+    std::mem::replace(&mut laptop.work, TempDir::new().unwrap())
+}
+
+#[test]
+fn a_person_links_sends_chooses_pauses_and_quits() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    fs::create_dir(work.path().join("my docs")).unwrap();
+    let noise: Vec<u8> = (0u32..25_000).flat_map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()).collect();
+    fs::write(work.path().join("my docs/large.bin"), &noise).unwrap();
+    fs::write(work.path().join("my docs/note.txt"), "hello").unwrap();
+    fs::write(work.path().join("my docs/secret.txt"), "not for you").unwrap();
+    let mut left = desk.laptop_in(work, true, (COLS, ROWS), &[]);
+    left.sees("Point this camera at the other screen.");
+    left.sees("not started");
+    let mut right = desk.laptop(false, (COLS, ROWS), &[]);
+    for side in [&left, &right] {
+        side.sees("✓ this camera reads the other screen");
+        side.sees("✓ the other camera reads this screen");
+        side.sees("s sends files | o changes the folder | q quits");
+    }
+
+    left.press("s");
+    left.sees("Which files or folders?");
+    left.press("nothing\r");
+    left.sees("cannot read nothing");
+    left.press("\x15my\t");
+    left.sees("> my\\ docs/_");
+    left.press("\r");
+    left.sees("offered  my docs/note.txt (5 B)");
+
+    right.sees("Save 4 of 4 (97.7 KB) into qrx-out?");
+    right.sees("[x] new          my docs/secret.txt");
+    right.press("\x1b[B\x1b[B\x1b[B ");
+    right.sees("[ ] new          my docs/secret.txt");
+    right.press("\r");
+    right.sees("receiving  my docs/large.bin");
+    left.sees("sending  my docs/large.bin");
+    left.sees("not wanted  my docs/secret.txt");
+    right.sees("[####");
+    left.sees("[####");
+    if std::env::var_os("QRX_SHOW").is_some() {
+        fs::write(std::env::temp_dir().join("qrx-screens.txt"), format!("{}\n{}", left.screen(), right.screen())).unwrap();
+    }
+
+    right.press(" ");
+    for side in [&left, &right] {
+        side.sees("paused");
+        side.sees("space continues | q stops both sides");
+    }
+    left.press(" ");
+    right.sees("in progress");
+    left.sees("sent  my docs/large.bin");
+    right.sees("saved  my docs/large.bin");
+    right.sees("not chosen  my docs/secret.txt");
+    right.sees("finished");
+    right.press("q");
+    let (code, text) = right.end();
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("finished\nreceived 3, not chosen 1\nfolder: qrx-out"), "{text}");
+    left.sees("the other side left");
+    left.press("q");
+    let (code, text) = left.end();
+    assert!(code == 0 && text.contains("sent 3, not wanted 1"), "{code} {text}");
+    assert_eq!(fs::read(right.out().join("my docs/large.bin")).unwrap(), noise);
+    assert!(!right.out().join("my docs/secret.txt").exists());
+}
+
+#[test]
+fn a_stop_ends_both_sides_and_the_next_run_continues() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    let noise: Vec<u8> = (0u32..25_000).flat_map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()).collect();
+    fs::write(work.path().join("large.bin"), &noise).unwrap();
+    let mut left = desk.laptop_in(work, true, (COLS, ROWS), &["large.bin"]);
+    let mut right = desk.laptop(false, (COLS, ROWS), &["--yes"]);
+    right.sees("receiving  large.bin");
+    right.sees("[###");
+    left.press("q");
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (130, 2), "{left_text}{right_text}");
+    assert!(left_text.contains("stopped\nsent 0, not finished 1\n  not finished: large.bin"), "{left_text}");
+    assert!(!right.out().join("large.bin").exists());
+    let kept: Vec<_> = fs::read_dir(right.out()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+
+    let (left_work, right_work) = (keep(&mut left), keep(&mut right));
+    let mut left = desk.laptop_in(left_work, true, (COLS, ROWS), &["large.bin", "--once"]);
+    let mut right = desk.laptop_in(right_work, false, (COLS, ROWS), &["--yes", "--once"]);
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
+    assert_eq!(fs::read(right.out().join("large.bin")).unwrap(), noise);
+    assert_eq!(fs::read_dir(right.out()).unwrap().count(), 1, "the kept packets are removed");
+}
+
+#[test]
+fn a_window_that_is_too_small_says_what_it_needs() {
+    let Some(desk) = Desk::new() else { return };
+    let mut laptop = desk.laptop(true, (80, 24), &[]);
+    laptop.sees("This window is 80 x 24. The two codes need 104 x 32.");
+    laptop.press("q");
+    let (code, text) = laptop.end();
+    assert!(code == 130 && text.contains("stopped"), "{code} {text}");
+}
+
+#[test]
+fn a_camera_that_fails_is_shown_and_can_be_tried_again() {
+    let Some(desk) = Desk::new() else { return };
+    let folder = desk.room.path().join("camera");
+    let own = desk.room.path().join("own.pgm");
+    let source = format!("images:{}", folder.display());
+    let start = |arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(|text| text.to_string()).collect();
+        Laptop::start(TempDir::new().unwrap(), &own, &source, (COLS, ROWS), &arguments)
+    };
+    let mut laptop = start(&[]);
+    laptop.sees("camera: no picture");
+    laptop.sees("cannot list");
+    laptop.sees("error");
+    fs::create_dir(&folder).unwrap();
+    image::GrayImage::new(40, 40).save(folder.join("one.png")).unwrap();
+    laptop.press("r");
+    laptop.sees("gives no more pictures");
+    laptop.sees("r tries the camera again | s sends files");
+    laptop.press("q");
+    let (code, text) = laptop.end();
+    assert!(code == 1 && text.starts_with("error\n"), "{code} {text}");
+
+    fs::remove_dir_all(&folder).unwrap();
+    let (code, text) = start(&["--once", "--json"]).end();
+    let result = report(&text);
+    assert_eq!((code, &result["ok"], &result["state"]), (1, &false.into(), &"error".into()));
+    assert!(result["error"].as_str().unwrap().contains("cannot list"), "{result}");
+}

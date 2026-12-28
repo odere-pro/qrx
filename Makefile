@@ -58,10 +58,10 @@ test:
 	$(CARGO) test --lib --bins
 
 synthetic:
-	$(CARGO) test --test synthetic --test link
+	$(CARGO) test --test synthetic --test link --test session
 
 e2e:
-	$(CARGO) test --test e2e
+	$(CARGO) test --test e2e --test app
 
 check: test synthetic e2e
 

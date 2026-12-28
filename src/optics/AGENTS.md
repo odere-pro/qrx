@@ -18,9 +18,11 @@ All pictures come through one trait, `FrameSource`. The receiver thus runs the s
 |---|---|
 | `render.rs` | Draws a QR matrix as terminal half-blocks or as an image, and picks a version that fits |
 | `decode.rs` | Finds and reads QR codes with zxing-cpp, and says what the camera sees |
+| `eyes.rs` | `Eyes`: a thread that opens a source, reads the codes and reports them to the app |
 | `source.rs` | The picture sources, the `ffmpeg` child process, the interrupt handler and `KeepingPicture` for `--save-picture` |
 | `mod.rs` | The module list of the folder |
 
 - **Colours:** the code is fixed black on white with a quiet zone of `QUIET` modules. The terminal theme has no effect.
 - **ffmpeg:** one child process gives camera, screen and video pictures. It ignores Ctrl-C while it waits for a permission, so the interrupt handler stops it.
 - **First picture:** a live source has `FIRST_FRAME_TIMEOUT` to give its first picture.
+- **Closing:** `Eyes` stops only its own source once that is open. While it still opens, `Eyes` stops every `ffmpeg` process of the program.

@@ -6,9 +6,9 @@ timestamp: 2026-12-23T10:20:03Z
 
 # Live test guide
 
-How to run a real transfer and check the result. If you have two laptops, start with the [first camera check](#first-camera-check).
+How to run a real transfer and check the result. If you have two laptops, start with [two laptops, linked](#two-laptops-linked).
 
-There are five ways, from least to most equipment:
+The one-way commands have five ways to test, from least to most equipment:
 
 | Option | Needs | Uses a camera |
 |---|---|---|
@@ -40,7 +40,7 @@ ffmpeg -version
 make check
 ```
 
-`ffmpeg` is needed on the receiving side only. `make check` runs every test and takes about a minute.
+`ffmpeg` is needed on the receiving side only. `make check` runs every test and takes about 3 minutes.
 
 Terminal settings on the sending side:
 
@@ -68,9 +68,44 @@ The commands below use `V=15`, a safe start for a camera, which needs 81 x 42. A
 
 On a new clone, run `make samples` once. Git does not store the empty folder in `samples/project`, and `verify` needs it.
 
+## Two laptops, linked
+
+This is the test of the two-way app. It also shows if each camera can read the other screen.
+
+1. Install the same commit on both laptops with `make install`.
+2. In Terminal or iTerm, set the line spacing to 1.0. Make the window at least 104 x 32 characters.
+3. Put the laptops face to face. Both codes of a screen must be in the picture of the other camera.
+4. On both laptops, run:
+
+   ```bash
+   qrx -o ~/qrx-link-1
+   ```
+
+5. If macOS asks for the **Camera** permission, allow it. Then restart the terminal app and run the command again.
+6. Wait for three ticks on each screen. If a line has no tick, do what the text below it says.
+7. On one laptop, press `s` and give a small folder, for example `samples/docs`. On the other laptop, press Enter.
+8. Wait for `finished` on both screens. Then send a folder in the other direction.
+9. Cover one camera for 5 seconds during a transfer. The transfer must continue by itself.
+10. Press Space on each side. Both screens must show `paused`, then `in progress`.
+11. Press `q` during a transfer. Run step 4 again on both sides and send the same folder. The saved files must show `already here`.
+12. Compare the result:
+
+    ```bash
+    qrx verify samples/docs ~/qrx-link-1/docs
+    ```
+
+| Run | Three ticks on both sides | Result of `verify` |
+|---|---|---|
+| Version 10, first direction | | |
+| Version 10, other direction | | |
+| Version 15 at 10 fps, first direction | | |
+| Version 15 at 10 fps, other direction | | |
+
+If the first line has a tick and the others do not, stop and run `qrx --save-picture ~/qrx-link.png`. Then read the picture as in the [first camera check](#first-camera-check).
+
 ## First camera check
 
-This check shows if the camera of each laptop can read the screen of the other one. Two-way transfers need both directions, so do this check first. Earlier runs on a second machine decoded nothing.
+This check shows if the camera of each laptop can read the screen of the other one. It uses the one-way commands, so it helps to find the side that fails. Earlier runs on a second machine decoded nothing.
 
 1. Build the same branch on both machines with `make build`.
 2. Put the laptops face to face. The code must fill most of the camera picture.
@@ -411,6 +446,21 @@ target/release/qrx recv -o out/live --force --json --timeout 300 > result.json
 `result.json` holds `kb_per_s`, `seconds`, `frames_seen`, `frames_decoded`, `packets_unique`, `packets_needed` and the SHA-256.
 
 ## Troubleshooting
+
+These messages come from the two-way app:
+
+| What you see | Likely cause | What to do |
+|---|---|---|
+| `Point this camera at the other screen. No code in N pictures.` | The camera works, but it finds no code | Turn the laptops face to face. Check that the right camera is in use, or pass `--camera N`. |
+| `Turn this screen to the other camera.` | This side reads the other one, but not the reverse | Turn this laptop, or raise the brightness of its screen. |
+| `The small code is read, the large code is not.` | The data code is too dense or too small | Move the laptops closer, or use a lower `--qr-version`. |
+| `The codes are stretched.` | The line spacing of the terminal is not 1.0 | Set the line height to 100% in iTerm, or the line spacing to 1.0 in Terminal. |
+| `The other side runs another qrx version or qrx send.` | The builds are different, or the other side runs a one-way command | Run `qrx` from the same commit on both sides. |
+| `camera: no picture` | macOS holds the camera back, or another app uses it | Read the message below it. Correct the cause and press `r`. |
+| `N different files are here already and were kept` | `--yes` never replaces a file | Run without `--yes` and tick the files, or use another folder. |
+| A side stays `in progress` and nothing moves | The other side left without a goodbye, or a camera is covered | Start the other side again. The transfer continues. |
+
+These messages come from the one-way commands:
 
 | What you see | Likely cause | What to do |
 |---|---|---|

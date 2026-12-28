@@ -1154,51 +1154,16 @@ fn the_receiver_pauses_continues_and_stops() {
 }
 
 #[test]
-fn the_guide_sends_and_says_what_comes_next() {
-    let work = TempDir::new().unwrap();
-    fs::create_dir(work.path().join("my docs")).unwrap();
-    fs::write(work.path().join("my docs/note.txt"), "hello").unwrap();
-    let command = format!("cd '{}' && '{}'", work.path().display(), env!("CARGO_BIN_EXE_qrx"));
-    let keys = [
-        ("q quits", "\n"),
-        ("esc goes back", "nothing\n"),
-        ("cannot read nothing", "\x15my\t"),
-        ("> my\\ docs/", "\t"),
-        ("note.txt", "\n"),
-        ("repair frames follow", "q"),
-        ("what next?", "2"),
-        ("What do you want to do?", "3"),
-    ];
-    let Some((code, drawn)) = typed(&command, 100, 45, &keys) else { return };
-    assert_eq!(code, 0, "{drawn}");
-    assert!(drawn.contains("same as: qrx send my\\ docs/note.txt"), "{drawn}");
-    assert!(drawn.contains("finished: 1 file shown in full"), "{drawn}");
-    assert!(drawn.contains("finished | what next?") && drawn.contains("Start another transfer"), "{drawn}");
-}
-
-#[test]
-fn the_guide_receives_and_offers_to_replace_files() {
-    let Some(camera) = FakeCamera::new(&["FaceTime HD Camera", "iPhone Camera", "iPhone (Test) Camera"]) else { return };
-    let sample = samples().join("docs/notes.txt");
-    camera.films(&pictures_of(&payload_of(&sample), 0..5), false);
-    let out = camera.work.path().join("in box");
-    fs::create_dir(&out).unwrap();
-    fs::write(out.join("notes.txt"), "old").unwrap();
-    let folder = format!("{}\n", out.display().to_string().replace(' ', "\\ "));
+fn the_app_offers_the_cameras_without_the_iphone_and_opens_the_chosen_one() {
+    let Some(camera) = FakeCamera::new(&["FaceTime HD Camera", "iPhone Camera", "Desk Camera"]) else { return };
+    camera.films(&[image::GrayImage::from_pixel(64, 48, image::Luma([200]))], true);
     let mut command = qrx();
-    command.env("PATH", &camera.path).arg("start");
-    let keys = [
-        ("q quits", "2"),
-        ("Press enter for qrx-out", &folder),
-        ("choose a camera", "3"),
-        ("error | what next?", "1"),
-        ("choose a camera", "3"),
-        ("finished | what next?", "1"),
-    ];
-    let Some((code, drawn)) = typed_to(&command, &keys) else { return };
+    command.env("PATH", &camera.path).arg("-o").arg(camera.work.path().join("in"));
+    let keys = [("Which camera looks at the other laptop?", ""), ("q quits", "2"), ("✓ camera:2 (64x48)", ""), ("Point this camera", "q")];
+    let Some((code, drawn)) = typed(&shell_line(&command), 150, 46, &keys) else { return };
     assert_eq!(code, 0, "{drawn}");
-    assert!(drawn.contains("Receive again and replace the existing files") && drawn.contains("received notes.txt"), "{drawn}");
-    assert_eq!(fs::read(out.join("notes.txt")).unwrap(), fs::read(&sample).unwrap());
+    assert!(drawn.contains("2  Desk Camera (camera:2)") && !drawn.contains("iPhone"), "{drawn}");
+    assert!(drawn.contains("nothing was sent or received"), "{drawn}");
 }
 
 #[test]

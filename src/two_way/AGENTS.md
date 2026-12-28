@@ -6,7 +6,7 @@ timestamp: 2026-12-28T19:54:51Z
 
 # two_way
 
-**Bottom line:** The engine for transfers in both directions between two screens and two cameras. No command uses it yet.
+**Bottom line:** The engine for transfers in both directions between two screens and two cameras. The app in `src/terminal/app.rs` uses it.
 
 ## Why
 
@@ -19,10 +19,15 @@ Each side shows one code for data and one for system messages. The sender then k
 | `link.rs` | `Link`, the state of both directions: offers, answers, batches, repeats, pause and stop. It opens no camera and writes no file |
 | `offer.rs` | The file list of the sender, its comparison with a folder, the choice of the receiver and the batches |
 | `inbox.rs` | `Inbox`: checks one batch against the list and the choice, then saves it file by file |
+| `session.rs` | `Session`: one side of a transfer. It joins `Link`, `Offer` and `Inbox`, remembers the choice, keeps packets, and gives a `Pane` with the status of each file |
 | `mod.rs` | The module list of the folder |
 
 - **Reasons:** the skill file `.claude/skills/qrx-develop/references/decisions.md` has the design of the engine.
 - **Clock:** the caller gives the time to `Link`. A test thus needs no wait.
 - **Silence:** after `SILENCE` without a system message, the sender shows only idle codes.
 - **Saving:** a batch with a file that was not chosen is refused before a file is written.
-- **Tests:** unit tests in each module, and `tests/link.rs` with two engines and a faulty channel.
+- **Status:** `Link` gives the status of each file. `Session` adds `Changed` and `Unfinished`, and keeps the last list on the screen after the end.
+- **Choice:** if the sender restarts with the same list, `Session` gives the same answer again and does not ask.
+- **Kept packets:** `Session` stores the packets of the open batch with `resume::PacketFile`. `Link::restore` gives them back after a restart. A transfer without a failed file removes all kept files that start with `DATA_CODE`.
+- **No room for files:** if the folder cannot be written, `Session` refuses the whole list and shows an error.
+- **Tests:** unit tests in each module, `tests/link.rs` with two engines, and `tests/session.rs` with two sessions.

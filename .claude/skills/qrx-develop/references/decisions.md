@@ -19,6 +19,7 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 | System messages only, no typed chat | 2026-12-28 |
 | The receiver skips files that it has, and chooses from the others | 2026-12-28 |
 | No iPhone camera in the two-way version | 2026-12-28 |
+| The two-way app is built before a real camera transfer works. Its first screen is the camera check | 2026-12-28 |
 
 ## Design
 
@@ -43,6 +44,16 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 - After 3 seconds without a system message, the sender shows only idle codes. It then loses no packets while a camera is covered.
 - A damaged file is asked for again, up to 3 times. After that, both sides show it as failed.
 - An existing file counts as "same" only if its content and executable bit are equal and its permissions are not wider.
+
+## Two-way app
+
+| Decision | Reason |
+|---|---|
+| Version 10 at 5 codes each second by default | Two codes share one picture, so each one is smaller. Raise one value at a time |
+| The status of each file comes from the engine, not from the screen | Both sides then use the same facts, and a test needs no terminal |
+| The receiver finds the current batch with `List::batches` | The sender uses the same function, so no new field in a code is necessary |
+| Kept packets are removed only after a transfer without a failed file | An unfinished transfer can then continue after any number of stops |
+| The app shows the size that it needs and waits | An exit would make the person start again after each change of the window |
 
 ## Known and accepted
 

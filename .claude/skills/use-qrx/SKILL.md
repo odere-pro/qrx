@@ -5,7 +5,9 @@ description: Help a person send or receive files with the qrx app, which moves f
 
 # Use qrx
 
-One machine shows QR codes in its terminal. The other machine reads them with a camera and writes the files.
+Two laptops face each other. Each one runs `qrx`, shows two codes and reads the two codes of the other one. They link first, then they send only the files that the other side needs.
+
+Give the two-way app first. Give `send` and `recv` only if one machine has no camera, or for images and videos.
 
 ## Who runs what
 
@@ -21,9 +23,9 @@ Give the user one command in each code block. Never answer a macOS permission pr
 ## Before a transfer
 
 1. Check for the binary: `target/release/qrx --version`. If it is missing, run `make build`.
-2. Ask which machine sends, unless it is clear.
+2. Both machines need the same build and a camera. Ask which machine sends only for the one-way commands.
 3. If the files are private, say that nothing is encrypted. Any camera that sees the screen can read them.
-4. For more than about 5 MB, say how long it takes. Version 15 at 10 fps shows 4.8 KB each second at most, so 5 MB needs about 18 minutes.
+4. For more than about 5 MB, say how long it takes. The app shows 1.2 KB each second at most by default, so 5 MB needs about 73 minutes. With `--qr-version 15 --fps 10` it is 4.8 KB, so 5 MB needs about 18 minutes.
 5. If this is the first real camera transfer on these machines, use the `qrx-camera-check` skill.
 
 ## Commands to give
@@ -32,8 +34,12 @@ Use `qrx` if it is installed, or else `target/release/qrx`.
 
 | The user wants to | Command |
 |---|---|
-| Be guided step by step | `qrx` |
-| Send files or folders | `qrx send <paths>` |
+| Link two laptops, then send in both directions | `qrx` on both |
+| Link and offer files at once | `qrx <paths>` on one, `qrx` on the other |
+| Save into another folder | `qrx -o <folder>` |
+| Save new files without a question, then quit | `qrx --yes --once` |
+| Use a faster setting, if both sides read well | `qrx --qr-version 15 --fps 10` |
+| Send files or folders in one direction | `qrx send <paths>` |
 | Send with settings that a camera reads easily | `qrx send <paths> --qr-version 10 --fps 5` |
 | Send the output of a command | `tar c notes \| qrx send - --name notes.tar` |
 | Receive with a camera | `qrx recv -o <folder>` |
@@ -42,19 +48,31 @@ Use `qrx` if it is installed, or else `target/release/qrx`.
 | Compare the result with the original | `qrx verify <original> <received>` |
 
 - Quote each path that has a space.
-- The window of the sender must be large enough. Version 10 needs 61 x 32, and version 15 needs 81 x 42. `stty size` prints rows, then columns.
-- Space pauses and `q` stops. A pause on one side does not reach the other side.
-- The receiver stops by itself. The sender does not know when to stop, so the user stops it with `q`.
+- In the app: `s` sends files, Space pauses both sides, `q` stops both sides or quits, and `r` tries the camera again.
+- The window of the app must be at least 104 x 32 for version 10, or 124 x 42 for version 15.
+- If the shell opens a folder named `qrx` and does not start the app, run `rehash` or open a new terminal window.
+- The window of `qrx send` must be large enough. Version 10 needs 61 x 32, and version 15 needs 81 x 42. `stty size` prints rows, then columns.
+- In `send` and `recv`, a pause on one side does not reach the other side. The receiver stops by itself. The sender does not know when to stop, so the user stops it with `q`.
 
-For any other option, read the `send` and `recv` tables in `README.md`. Do not guess an option.
+For any other option, read the option tables in `README.md`. Do not guess an option.
 
 ## If a transfer stops
 
-- Run the same `recv` command again. It continues from the packets that it has.
+- In the app: run the same command again on both sides. Saved files show "already here", and the packets of the open batch are kept.
+- With `recv`: run the same command again. It continues from the packets that it has.
 - To send only the missing part, add the printed code to the same `send` command: `--resend <code>`.
 - If the files changed, send everything again without the code.
 
 ## Read the result
+
+The app shows a status for each file. `README.md`, section "Link two laptops", explains each word.
+
+| Exit code of `qrx` | Meaning | Next step |
+|---|---|---|
+| `0` | Finished | Offer `qrx verify` if the original is here |
+| `1` | An error, or a file failed | Read the message and the names below it |
+| `2` | The other side stopped first | Run it again on both sides to continue |
+| `130` | The user stopped it | Run it again on both sides to continue |
 
 | Exit code of `recv` | Meaning | Next step |
 |---|---|---|
@@ -70,4 +88,5 @@ If `decoded` stays at 0 or is much lower than `frames`, use the `qrx-camera-chec
 
 - Do not say that a real camera transfer works on a machine until the user shows a result.
 - Do not add `--force` by yourself. It replaces files.
+- Do not use the hidden options `--source` and `--test-screen` of `qrx` for a person. They are for tests.
 - Do not read or repeat the content of the files that the user sends.
