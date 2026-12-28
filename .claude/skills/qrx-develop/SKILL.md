@@ -5,7 +5,7 @@ description: Continue the development of qrx with the current state, the decisio
 
 # Develop qrx
 
-`CLAUDE.md` has the rules and the commands. This skill has the state and the next steps. Read `references/decisions.md` before you change a design.
+`AGENTS.md` has the rules and the commands, and `src/AGENTS.md` has the map of the modules. This skill has the state and the next steps. Read `references/decisions.md` before you change a design.
 
 ## State
 

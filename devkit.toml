@@ -1,0 +1,30 @@
+[project]
+apps = []
+
+[lints]
+skip = ["samples", "target", "worktrees"]
+link_checks = ["links", "fences", "commands"]
+
+[commit]
+forbid_trailers = ["Co-Authored-By", "Generated-By"]
+
+[structure]
+roots = ["src"]
+fixed = ["docs", "examples", "tests"]
+tests = "off"
+code = [".rs"]
+file_table = true
+feature_map = true
+
+[context]
+max_root_lines = 120
+max_folder_lines = 80
+max_pack_lines = 600
+
+[frontmatter]
+kinds = ["agents", "todo", "runbook", "record", "reference"]
+scopes = ["root", "src", "docs", "examples", "tests", "skills"]
+exempt = ["README.md", "samples/**", "**/commands/*.md", "**/SKILL.md"]
+
+[verify]
+full = "make check"

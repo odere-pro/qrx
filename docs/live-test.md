@@ -1,3 +1,9 @@
+---
+description: "The steps to run a real transfer and to check the result."
+tags: [runbook, docs]
+timestamp: 2026-12-23T10:20:03Z
+---
+
 # Live test guide
 
 How to run a real transfer and check the result. If you have two laptops, start with the [first camera check](#first-camera-check).

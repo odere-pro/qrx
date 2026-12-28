@@ -1,3 +1,9 @@
+---
+description: "The decisions of the owner, the design reasons and what real hardware showed."
+tags: [reference, skills]
+timestamp: 2026-12-28T19:54:51Z
+---
+
 # Decisions and findings
 
 Why qrx works as it does. Change a row only if the owner agrees or a test proves it wrong.

@@ -15,6 +15,8 @@ SRC     ?=
 SCREEN  ?=
 # Install folder: the binary goes to $(PREFIX)/bin.
 PREFIX  ?= $(HOME)/.local
+# Source folder of the house-rules plugin, for `make lint-context`.
+DEVKIT  ?= $(HOME)/Git/agentic-dev-kit/plugins/house-rules/src
 OUT     := out
 
 ifeq ($(S),all)
@@ -25,7 +27,7 @@ SAMPLE := samples/$(S)
 NAME   := $(notdir $(patsubst %/,%,$(S)))
 endif
 
-.PHONY: help build install test synthetic e2e check samples demo selftest live-send live-recv cameras clean
+.PHONY: help build install test synthetic e2e check lint-context samples demo selftest live-send live-recv cameras clean
 
 help:
 	@echo "make build              build the release binary ($(QRX))"
@@ -34,6 +36,7 @@ help:
 	@echo "make synthetic          in-memory tests: frame sequences, and two linked engines"
 	@echo "make e2e                end-to-end tests: every sample through clean, lossy and camera channels"
 	@echo "make check              test + synthetic + e2e"
+	@echo "make lint-context       check the AGENTS.md and TODO.md files (DEVKIT=<dir> to change)"
 	@echo "make samples            regenerate samples/"
 	@echo "make demo S=project     camera-free round trip of one sample, then verify (PROFILE=$(PROFILE))"
 	@echo "make selftest S=docs [V=10 FPS=8]        one terminal: show a sample here, read it back from the screen, compare"
@@ -61,6 +64,9 @@ e2e:
 	$(CARGO) test --test e2e
 
 check: test synthetic e2e
+
+lint-context:
+	PYTHONPATH="$(DEVKIT)" PYTHONDONTWRITEBYTECODE=1 python3 -m devkit_context check
 
 samples:
 	$(CARGO) run --example gen-samples
