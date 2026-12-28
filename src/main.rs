@@ -105,6 +105,8 @@ struct RecvArgs {
     resume: bool,
     #[arg(long, overrides_with = "resume", help = "Keep no packets of an unfinished transfer; without this, the next run continues from them")]
     no_resume: bool,
+    #[arg(long, value_name = "FILE", help = "Keep one camera picture as this .png file, to see why no code is read; it shows everything in view")]
+    save_picture: Option<PathBuf>,
     #[arg(long, help = "Print the result as JSON")]
     json: bool,
 }
@@ -255,6 +257,7 @@ fn run(command: Command) -> Result<u8> {
                 max_bytes: args.max_size,
                 force: args.force,
                 resume: args.resume || !args.no_resume,
+                picture: args.save_picture,
             })?;
             report(args.json, &result, || result.render())?;
             Ok(result.exit_code)

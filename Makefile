@@ -55,7 +55,7 @@ test:
 	$(CARGO) test --lib --bins
 
 synthetic:
-	$(CARGO) test --test synthetic
+	$(CARGO) test --test synthetic --test link
 
 e2e:
 	$(CARGO) test --test e2e

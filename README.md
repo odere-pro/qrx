@@ -154,6 +154,7 @@ v15-L 488 B/frame x 8 fps = 3.8 KB/s | 46.3 KB in 98 frames (~12 s) | frame 40
 | `--max-size <size>` | 256M | Largest transfer to accept, unpacked: bytes, or a number with K, M or G, up to 4G. |
 | `--force` | off | Replace files and folders of the same name in the output folder. |
 | `--no-resume` | off | Keep no packets of an unfinished transfer. The next run then starts from zero. See [Resume](#resume). |
+| `--save-picture <file.png>` | off | Keep one camera picture, renewed every 2 s, to see why no code is read. It shows everything in view, so check it before you share it. |
 | `--json` | off | Print the result as JSON, errors included. |
 
 Exit codes: `0` received and verified, `1` error (a wrong option included), `2` source ended before the transfer was complete, `3` timeout, `130` stopped with `q` or Ctrl-C. Files are written only when the transfer is complete and its hash matches. A run that fails can leave one hidden file with packets, see [Resume](#resume). With `--no-resume`, it leaves nothing behind.

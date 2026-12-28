@@ -1035,6 +1035,20 @@ fn the_iphone_is_found_by_name() {
 }
 
 #[test]
+fn a_camera_picture_is_kept_even_if_no_code_is_read() {
+    let Some(camera) = FakeCamera::new(&IPHONES) else { return };
+    camera.films(&[image::GrayImage::from_pixel(64, 48, image::Luma([77]))], false);
+    let (out, kept) = (camera.work.path().join("out"), camera.work.path().join("kept.png"));
+    let run = || camera.recv(&out, "camera:2", &["--json", "--save-picture"]).arg(&kept).output().unwrap();
+    assert_ne!(run().status.code(), Some(0));
+    let picture = image::open(&kept).unwrap().into_luma8();
+    assert_eq!((picture.dimensions(), picture.get_pixel(0, 0).0[0]), ((64, 48), 77));
+    let again = run();
+    assert_eq!(again.status.code(), Some(1));
+    assert!(json(&again)["error"].as_str().unwrap().contains("already exists"));
+}
+
+#[test]
 fn a_missing_iphone_is_explained() {
     let Some(camera) = FakeCamera::new(&["FaceTime HD Camera", "iPhone Desk View Camera"]) else { return };
     let output = camera.recv(&camera.work.path().join("out"), "iphone", &["--json"]).output().unwrap();

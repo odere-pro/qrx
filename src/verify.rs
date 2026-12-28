@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use crate::bundle::{children, mode_of, printable};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Entry {
     File { size: u64, sha256: String, mode: u32 },
     Dir { mode: u32 },
@@ -65,7 +66,7 @@ fn widened(expected: u32, actual: u32) -> Option<String> {
     (actual & !expected & 0o777 != 0).then(|| format!("permissions widened {expected:03o} -> {actual:03o}"))
 }
 
-fn entry_for(path: &Path) -> Result<Entry> {
+pub(crate) fn entry_for(path: &Path) -> Result<Entry> {
     let meta = fs::symlink_metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
     let file_type = meta.file_type();
     if file_type.is_symlink() {
@@ -118,7 +119,7 @@ pub fn manifest(path: &Path) -> Result<Manifest> {
     Ok(out)
 }
 
-fn describe_difference(expected: &Entry, actual: &Entry) -> Option<String> {
+pub(crate) fn describe_difference(expected: &Entry, actual: &Entry) -> Option<String> {
     match (expected, actual) {
         (
             Entry::File { size: es, sha256: eh, mode: em },

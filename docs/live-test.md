@@ -365,6 +365,7 @@ target/release/qrx recv -o out/live --force --json --timeout 300 > result.json
 | `no iPhone camera found` | The Mac does not see the iPhone | Unlock the iPhone and keep it near the Mac. Turn on Continuity Camera in the settings of the iPhone. |
 | `going on without keeping packets` | The packet file is a link, is open to other users, or is in use | Read the reason in the message. Delete that file or use another output folder. |
 | `decoded` rises, `packets` stuck | receiver is seeing an old or different transfer | Restart the receiver. It also follows a restarted sender by itself after 15 new frames. |
+| `decoded` stays at 0 | the picture is too bright, out of focus, or the code is too small in it | Add `--save-picture <file.png>` to `recv`. Open the file and look at the code. |
 | `decoded` much lower than `frames` | frames change faster than the camera can read | Lower `FPS`, or lower `V`. |
 | Stripes or gaps through the code | terminal line spacing above 1.0 | Set it to 1.0 in the terminal's settings. |
 | Self-test: `no code yet in N pictures` and N keeps rising | the terminal is not on the captured display, or is covered | Move the terminal to the main display and keep it uncovered, or pass `SCREEN=camera:N` for the display it is on. Enlarge the font if the code is tiny. |

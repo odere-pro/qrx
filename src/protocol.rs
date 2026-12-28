@@ -5,6 +5,7 @@ use std::fmt;
 use std::io::Write;
 
 use crate::bundle::printable;
+use crate::control::State;
 
 pub const MAGIC: u8 = 0xD0;
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -78,6 +79,249 @@ impl Frame {
             packet: body[HEADER_LEN..].to_vec(),
         })
     }
+}
+
+pub const LINK_VERSION: u8 = 2;
+const SYSTEM_MAGIC: u8 = 0xE0;
+const DATA_CODE: u8 = MAGIC | LINK_VERSION;
+const SYSTEM_CODE: u8 = SYSTEM_MAGIC | LINK_VERSION;
+const DATA_HEADER_LEN: usize = 1 + 4 + 1 + 4 + OTI_LEN;
+pub const DATA_OVERHEAD: usize = DATA_HEADER_LEN + PACKET_ID_LEN + CRC_LEN;
+pub const SYSTEM_LEN: usize = 43;
+pub const MAX_ROUND: u8 = 7;
+const LAST: u8 = 0x08;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Probe,
+    List,
+    Answer,
+    Batch { round: u8, last: bool },
+}
+
+impl Kind {
+    fn to_byte(self) -> u8 {
+        match self {
+            Kind::Probe => 0x00,
+            Kind::List => 0x10,
+            Kind::Answer => 0x20,
+            Kind::Batch { round, last } => 0x30 | (round & MAX_ROUND) | if last { LAST } else { 0 },
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Kind> {
+        match byte {
+            0x00 => Some(Kind::Probe),
+            0x10 => Some(Kind::List),
+            0x20 => Some(Kind::Answer),
+            0x30..=0x3F => Some(Kind::Batch { round: byte & MAX_ROUND, last: byte & LAST != 0 }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Object {
+    pub id: u32,
+    pub kind: Kind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataFrame {
+    pub from: u32,
+    pub object: Object,
+    pub oti: [u8; OTI_LEN],
+    pub packet: Vec<u8>,
+}
+
+impl DataFrame {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(DATA_HEADER_LEN + self.packet.len() + CRC_LEN);
+        out.push(DATA_CODE);
+        out.extend_from_slice(&self.from.to_be_bytes());
+        out.push(self.object.kind.to_byte());
+        out.extend_from_slice(&self.object.id.to_be_bytes());
+        out.extend_from_slice(&self.oti);
+        out.extend_from_slice(&self.packet);
+        with_checksum(out)
+    }
+
+    fn read(body: &[u8]) -> Option<DataFrame> {
+        if body.len() <= DATA_HEADER_LEN + PACKET_ID_LEN {
+            return None;
+        }
+        Some(DataFrame {
+            from: number(body, 1),
+            object: Object { kind: Kind::from_byte(body[5])?, id: number(body, 6) },
+            oti: body[10..DATA_HEADER_LEN].try_into().ok()?,
+            packet: body[DATA_HEADER_LEN..].to_vec(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Verdict {
+    Receiving = 0,
+    Complete = 1,
+    Damaged = 2,
+    Saved = 3,
+    Refused = 4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Report {
+    pub object: Object,
+    pub held: u32,
+    pub needed: u32,
+    pub gap: u32,
+    pub next_repair: u32,
+    pub verdict: Verdict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct System {
+    pub from: u32,
+    pub to: u32,
+    pub state: State,
+    pub paused: bool,
+    pub leaving: bool,
+    pub saw_leaving: bool,
+    pub pause_turn: u16,
+    pub data_codes_read: u32,
+    pub report: Option<Report>,
+}
+
+const STATES: [State; 6] =
+    [State::NotStarted, State::InProgress, State::Paused, State::Stopped, State::Finished, State::Error];
+const VERDICTS: [Verdict; 5] =
+    [Verdict::Receiving, Verdict::Complete, Verdict::Damaged, Verdict::Saved, Verdict::Refused];
+const NO_REPORT: u8 = 0xFF;
+
+impl System {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SYSTEM_LEN);
+        out.push(SYSTEM_CODE);
+        out.extend_from_slice(&self.from.to_be_bytes());
+        out.extend_from_slice(&self.to.to_be_bytes());
+        out.push(STATES.iter().position(|&state| state == self.state).unwrap_or(0) as u8);
+        out.push(self.paused as u8 | (self.leaving as u8) << 1 | (self.saw_leaving as u8) << 2);
+        out.extend_from_slice(&self.pause_turn.to_be_bytes());
+        out.extend_from_slice(&self.data_codes_read.to_be_bytes());
+        match &self.report {
+            Some(report) => {
+                out.push(report.verdict as u8);
+                out.push(report.object.kind.to_byte());
+                for part in [report.object.id, report.held, report.needed, report.gap, report.next_repair] {
+                    out.extend_from_slice(&part.to_be_bytes());
+                }
+            }
+            None => {
+                out.push(NO_REPORT);
+                out.resize(SYSTEM_LEN - CRC_LEN, 0);
+            }
+        }
+        with_checksum(out)
+    }
+
+    fn read(body: &[u8]) -> Option<System> {
+        if body.len() != SYSTEM_LEN - CRC_LEN || body[10] > 0b111 {
+            return None;
+        }
+        let report = match body[17] {
+            NO_REPORT => None,
+            verdict => Some(Report {
+                verdict: *VERDICTS.get(verdict as usize)?,
+                object: Object { kind: Kind::from_byte(body[18])?, id: number(body, 19) },
+                held: number(body, 23),
+                needed: number(body, 27),
+                gap: number(body, 31),
+                next_repair: number(body, 35),
+            }),
+        };
+        Some(System {
+            from: number(body, 1),
+            to: number(body, 5),
+            state: *STATES.get(body[9] as usize)?,
+            paused: body[10] & 1 != 0,
+            leaving: body[10] & 2 != 0,
+            saw_leaving: body[10] & 4 != 0,
+            pause_turn: u16::from_be_bytes([body[11], body[12]]),
+            data_codes_read: number(body, 13),
+            report,
+        })
+    }
+}
+
+fn number(bytes: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn with_checksum(mut out: Vec<u8>) -> Vec<u8> {
+    let crc = crc32fast::hash(&out);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Code {
+    Data(DataFrame),
+    System(System),
+    Own,
+    OtherVersion(u8),
+    Damaged,
+    Foreign,
+}
+
+pub fn classify(bytes: &[u8], own: u32) -> Code {
+    let Some(&first) = bytes.first() else { return Code::Foreign };
+    let ours = first == DATA_CODE || first == SYSTEM_CODE;
+    if !ours && !matches!(first & 0xF0, MAGIC | SYSTEM_MAGIC) {
+        return Code::Foreign;
+    }
+    let intact = bytes.split_last_chunk::<CRC_LEN>().filter(|(body, crc)| crc32fast::hash(body).to_be_bytes() == **crc);
+    let Some((body, _)) = intact else { return if ours { Code::Damaged } else { Code::Foreign } };
+    let code = match first {
+        DATA_CODE => DataFrame::read(body).map(Code::Data),
+        SYSTEM_CODE => System::read(body).map(Code::System),
+        _ => return Code::OtherVersion(first & 0x0F),
+    };
+    match code {
+        Some(Code::Data(DataFrame { from, .. }) | Code::System(System { from, .. })) if from == own => Code::Own,
+        Some(code) => code,
+        None => Code::Damaged,
+    }
+}
+
+const NOTE_MAGIC: &[u8; 4] = b"QRX2";
+const NOTE_START: usize = 4 + 4 + 32;
+pub const MAX_NOTE_BYTES: u64 = 32 * 1024 * 1024;
+
+pub fn seal_note(note: &impl Serialize) -> Result<Vec<u8>> {
+    let text = serde_json::to_vec(note)?;
+    if text.len() as u64 > MAX_NOTE_BYTES {
+        bail!("the list of files is too long; send fewer files at once");
+    }
+    let mut out = NOTE_MAGIC.to_vec();
+    out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    out.extend_from_slice(&Sha256::digest(&text));
+    out.extend_from_slice(&zstd::bulk::compress(&text, LEVEL).context("zstd compression failed")?);
+    Ok(out)
+}
+
+pub fn open_note<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T> {
+    if payload.len() < NOTE_START || &payload[..4] != NOTE_MAGIC {
+        bail!("not a qrx message");
+    }
+    let size = number(payload, 4) as u64;
+    if size > MAX_NOTE_BYTES {
+        bail!("message of {size} bytes is over the limit of {MAX_NOTE_BYTES}");
+    }
+    let text = zstd::bulk::decompress(&payload[NOTE_START..], size as usize).context("zstd decompression failed")?;
+    if text.len() as u64 != size || Sha256::digest(&text)[..] != payload[8..NOTE_START] {
+        bail!("message does not match its SHA-256");
+    }
+    serde_json::from_slice(&text).context("message is not valid")
 }
 
 const PAYLOAD_MAGIC: &[u8; 4] = b"QRX1";
@@ -275,6 +519,103 @@ mod tests {
             oti: [1, 2, 3, 4, 5, 0, 3, 64, 1, 0, 1, 8],
             packet: (0..=255u8).cycle().take(4 + 832).collect(),
         }
+    }
+
+    const OWN: u32 = 7;
+    const PEER: u32 = 0xA1B2C3D4;
+
+    fn data() -> DataFrame {
+        let object = Object { id: 99, kind: Kind::Batch { round: 2, last: true } };
+        DataFrame { from: PEER, object, oti: [9; OTI_LEN], packet: vec![5; 4 + 240] }
+    }
+
+    fn system() -> System {
+        System {
+            from: PEER,
+            to: OWN,
+            state: State::Paused,
+            paused: true,
+            leaving: false,
+            saw_leaving: true,
+            pause_turn: 513,
+            data_codes_read: 70_000,
+            report: Some(Report {
+                object: data().object,
+                held: 10,
+                needed: 400,
+                gap: 390,
+                next_repair: 12,
+                verdict: Verdict::Damaged,
+            }),
+        }
+    }
+
+    #[test]
+    fn each_code_is_recognised_by_its_content() {
+        assert_eq!(classify(&data().encode(), OWN), Code::Data(data()));
+        assert_eq!(classify(&system().encode(), OWN), Code::System(system()));
+        let quiet = System { report: None, ..system() };
+        assert_eq!(classify(&quiet.encode(), OWN), Code::System(quiet));
+        assert_eq!(classify(&data().encode(), PEER), Code::Own);
+        assert_eq!(classify(&system().encode(), PEER), Code::Own);
+        assert_eq!(classify(&sample_frame().encode(), OWN), Code::OtherVersion(1));
+        assert_eq!(classify(&with_checksum(vec![0xE3, 1, 2]), OWN), Code::OtherVersion(3));
+        for foreign in ["https://example.com/ticket", "", "\u{3042}\u{3044}\u{3046}"] {
+            assert_eq!(classify(foreign.as_bytes(), OWN), Code::Foreign, "{foreign:?}");
+        }
+    }
+
+    #[test]
+    fn every_kind_survives_the_trip() {
+        let batches = (0..=MAX_ROUND).flat_map(|round| [true, false].map(|last| Kind::Batch { round, last }));
+        for kind in [Kind::Probe, Kind::List, Kind::Answer].into_iter().chain(batches) {
+            assert_eq!(Kind::from_byte(kind.to_byte()), Some(kind));
+        }
+        assert_eq!(Kind::from_byte(0x40), None);
+    }
+
+    #[test]
+    fn a_damaged_code_never_counts_as_data_or_as_a_system_message() {
+        for good in [data().encode(), system().encode()] {
+            for bit in 0..good.len() * 8 {
+                let mut bad = good.clone();
+                bad[bit / 8] ^= 1 << (bit % 8);
+                assert!(matches!(classify(&bad, OWN), Code::Damaged | Code::Foreign), "bit {bit}");
+            }
+            for len in 0..good.len() {
+                assert!(matches!(classify(&good[..len], OWN), Code::Damaged | Code::Foreign), "length {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_system_message_with_impossible_values_is_refused() {
+        for (at, value) in [(9, 6), (10, 8), (17, 5), (18, 0x40)] {
+            let mut body = system().encode();
+            body.truncate(SYSTEM_LEN - CRC_LEN);
+            body[at] = value;
+            assert_eq!(classify(&with_checksum(body), OWN), Code::Damaged, "byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_system_message_fits_a_small_code_with_medium_correction() {
+        assert_eq!(system().encode().len(), SYSTEM_LEN);
+        assert!(crate::render::capacity(5, qrcode::EcLevel::M).unwrap() >= SYSTEM_LEN);
+    }
+
+    #[test]
+    fn a_note_is_checked_before_it_is_read() {
+        let sealed = seal_note(&vec!["one", "two"]).unwrap();
+        assert_eq!(open_note::<Vec<String>>(&sealed).unwrap(), ["one", "two"]);
+        for at in [0, 5, 20, sealed.len() - 1] {
+            let mut bad = sealed.clone();
+            bad[at] ^= 1;
+            assert!(open_note::<Vec<String>>(&bad).is_err(), "byte {at}");
+        }
+        let mut huge = sealed;
+        huge[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(open_note::<Vec<String>>(&huge).unwrap_err().to_string().contains("over the limit"));
     }
 
     #[test]

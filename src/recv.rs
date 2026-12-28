@@ -15,7 +15,7 @@ use crate::progress::{self, FileProgress, Progress, Snapshot};
 use crate::protocol::{self, DEFAULT_MAX_BYTES, Damaged, FRAME_OVERHEAD, Frame, FrameError, Meta, OTI_LEN};
 use crate::resend::ResendCode;
 use crate::resume::{self, PacketFile};
-use crate::source::{self, FrameSource, SourceSpec};
+use crate::source::{self, FrameSource, KeepingPicture, SourceSpec};
 
 const SWITCH_AFTER: u32 = 15;
 const MAX_SESSIONS: usize = 4;
@@ -34,6 +34,7 @@ pub struct RecvOpts {
     pub max_bytes: u64,
     pub force: bool,
     pub resume: bool,
+    pub picture: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -692,6 +693,7 @@ pub fn run(opts: &RecvOpts) -> Result<RecvResult> {
     source::handle_interrupts();
     source::say_when_interrupted(Some(STOPPED_EARLY.to_string()));
     bundle::check_writable(&opts.out)?;
+    opts.picture.as_deref().map_or(Ok(()), source::check_picture_path)?;
     let timeout = |detail: String| format!("timeout after {} s{detail}", opts.timeout.unwrap_or(0.0));
     let interactive = !opts.json && std::io::stderr().is_terminal();
     let without_source = |error: String, exit_code: u8| {
@@ -746,6 +748,10 @@ fn open_and_receive(
         }
         Err(error) => return Err(error),
     };
+    if let Some(path) = &opts.picture {
+        frames = Box::new(KeepingPicture::new(frames, path));
+        say(&format!("keeping one camera picture in {}", path.display()));
+    }
     if let Some(progress) = &*progress {
         progress.say(&format!("receiving from {}", frames.label()));
         progress.opened();
@@ -1449,6 +1455,7 @@ mod tests {
             max_bytes: DEFAULT_MAX_BYTES,
             force: false,
             resume,
+            picture: None,
         };
         let mut receiver = Receiver::new().keeping_packets_in(resume.then(|| out.to_path_buf()));
         receive(&opts, &mut Live(reel.into_iter()), None, &Controls::default(), &mut receiver, &mut None, &|why| why).unwrap()

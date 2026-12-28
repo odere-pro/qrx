@@ -54,6 +54,7 @@ Exit codes of `recv` and `selftest`: `0` success, `1` error or differences, `2` 
 | `src/protocol.rs`, `src/fountain.rs`   | Frame format, packet stream and reassembly      |
 | `src/send.rs`, `src/render.rs`         | Sender and QR drawing                           |
 | `src/recv.rs`, `src/source.rs`         | Receiver and its camera, image and video inputs |
+| `src/link.rs`, `src/offer.rs`, `src/inbox.rs` | Two-way engine: both directions, file lists, safe saving. No command uses it yet |
 | `src/guide.rs`, `src/picker.rs`        | Guided mode, path prompts and menus             |
 | `src/control.rs`, `src/progress.rs`    | States, keys and the live view                  |
 | `src/sim.rs`, `src/verify.rs`          | Simulated channel and comparison                |

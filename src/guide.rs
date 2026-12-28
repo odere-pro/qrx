@@ -255,6 +255,7 @@ impl Job {
                     max_bytes: DEFAULT_MAX_BYTES,
                     force,
                     resume: true,
+                    picture: None,
                 })?;
                 stderr().write_all(result.render().as_bytes())?;
                 Ok(Outcome { state: result.state, code: result.exit_code, in_the_way: result.in_the_way })

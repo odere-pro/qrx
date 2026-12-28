@@ -177,6 +177,23 @@ Payload size in bytes, before and after the file list:
 
 The increase for `project` is one more frame at version 20. Its list names 16 small files.
 
+## Two-way link, started on 2026-12-28
+
+Each terminal will show two codes at once: data and system messages. No command uses this yet.
+
+| Part | State |
+|---|---|
+| Frames of version 2 and `protocol::classify`, which sorts codes by content | Built and tested |
+| File lists with SHA-256, choice, batches (`src/offer.rs`) | Built and tested |
+| Safe saving, file by file (`src/inbox.rs`) | Built and tested |
+| Engine for both directions (`src/link.rs`) | Built and tested in memory, `tests/link.rs` |
+| Terminal app with both codes, checklist and panes | Not started. It waits for one real camera transfer in each direction |
+| Removal of `send`, `recv`, `selftest` and the iPhone camera | Not started |
+
+- The sender waits for `saved` before it shows the next batch. One system message can then describe one object only.
+- The engine keeps the packets of an open batch in memory. It does not write them to the disk yet, so they are lost if the receiver closes.
+- An existing file has the same status only if its content and its executable bit are equal and its permissions are not wider.
+
 ## Open questions
 
 | Question                                                                      | How to answer it                                           |
