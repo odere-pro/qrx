@@ -145,7 +145,7 @@ With `--resume`, the receiver stores each new packet in a hidden file, `.qrx-res
 
 #### Resend
 
-While the sender runs, lost and damaged frames need no action. The receiver drops a damaged frame, and the repair frames of the sender replace it.
+While the sender runs, lost and damaged frames need no action. The receiver drops a damaged frame, and the repair frames of the sender replace it. The status line and the result count the damaged frames.
 
 If the transfer stops before it is complete, the receiver lists the files that are not complete. With `--resume`, it also prints a resend code:
 
@@ -168,7 +168,9 @@ The sender then shows only new repair frames, 27 in this example and not all 57.
 - The code holds the transfer id, the packet size, the number of missing packets and the next unused repair packet.
 - The sender takes the QR version from the code. The window must be large enough for that version.
 - The sender refuses the code if a file, the order of the paths or an option changed. In that case, send everything again.
-- With `--json`, the result has the code in `resend` and the state of each file in `files`: `received`, `partial` or `missing`.
+- A damaged frame counts as missing. Its content is not reliable, so the receiver cannot say which file it belonged to. That file shows as `partial` or `missing`.
+- If every frame is good but the hash of the whole transfer is wrong, the receiver cannot find the bad part. It then needs the whole transfer again.
+- With `--json`, the result has the code in `resend` and the state of each file in `files`: `received`, `partial` or `missing`. The number of damaged frames is in `codes_damaged`.
 
 If a complete transfer fails its hash check and the source is a camera, the receiver collects it again. After 3 damaged transfers it stops with an error.
 

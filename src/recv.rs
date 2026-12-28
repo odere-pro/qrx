@@ -10,7 +10,7 @@ use crate::bundle::{self, AlreadyExists};
 use crate::decode::{QrDecoder, Sight, ZxingDecoder};
 use crate::fountain::{Assembler, Push};
 use crate::progress::{self, FileProgress, Progress, Snapshot};
-use crate::protocol::{self, DEFAULT_MAX_BYTES, Damaged, FRAME_OVERHEAD, Frame, Meta, OTI_LEN};
+use crate::protocol::{self, DEFAULT_MAX_BYTES, Damaged, FRAME_OVERHEAD, Frame, FrameError, Meta, OTI_LEN};
 use crate::resend::ResendCode;
 use crate::resume::{self, PacketFile};
 use crate::source::{self, FrameSource, SourceSpec};
@@ -37,6 +37,7 @@ pub struct RecvStats {
     pub frames_seen: u64,
     pub frames_decoded: u64,
     pub codes_rejected: u64,
+    pub codes_damaged: u64,
     pub packets_unique: u64,
     pub packets_needed: u64,
     pub packets_resumed: u64,
@@ -252,7 +253,9 @@ impl Receiver {
     }
 
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> (bool, Option<Vec<u8>>) {
-        let accepted = Frame::parse(bytes).ok().and_then(|frame| {
+        let parsed = Frame::parse(bytes);
+        self.stats.codes_damaged += u64::from(parsed == Err(FrameError::BadChecksum));
+        let accepted = parsed.ok().and_then(|frame| {
             let index = self.find_or_start(&frame)?;
             self.frames += 1;
             self.sessions[index].last_seen = self.frames;
@@ -461,8 +464,9 @@ impl RecvResult {
 
     pub fn render(&self) -> String {
         let s = &self.stats;
+        let damaged = if s.codes_damaged > 0 { format!(", {} damaged and dropped", s.codes_damaged) } else { String::new() };
         let frames = format!(
-            "{} of {} frames decoded, {} of {} packets",
+            "{} of {} frames decoded{damaged}, {} of {} packets",
             s.frames_decoded, s.frames_seen, s.packets_unique, s.packets_needed
         );
         match &self.error {
@@ -830,7 +834,7 @@ mod tests {
         damaged[40] ^= 0xFF;
         assert_eq!(receiver.feed_bytes(&damaged), (false, None));
         assert!(receiver.feed_bytes(&good).0);
-        assert_eq!(receiver.stats.codes_rejected, 3);
+        assert_eq!((receiver.stats.codes_rejected, receiver.stats.codes_damaged), (3, 1));
         assert_eq!(receiver.stats.packets_unique, 1);
     }
 

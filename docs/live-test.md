@@ -284,6 +284,8 @@ frames 62 | decoded 55 | packets 14/21 | 2 s
 4 of 6 files received; gaps fill in when the transfer completes
 ```
 
+`damaged N` after `decoded` counts the frames that failed their checksum. The receiver drops them, and repair frames replace them.
+
 A list of the files follows, with `waiting`, a percentage or `received` for each one.
 
 | Part | Meaning |

@@ -293,11 +293,12 @@ impl Board {
     fn lines(&self, now: f64, cols: usize, rows: usize) -> Vec<String> {
         let stats = &self.snapshot.stats;
         let resumed = if stats.packets_resumed > 0 { format!(" ({} kept from before)", stats.packets_resumed) } else { String::new() };
+        let damaged = if stats.codes_damaged > 0 { format!(" | damaged {}", stats.codes_damaged) } else { String::new() };
         let refused = stats.refused.as_ref().map(|why| format!(" | refused: {}", printable(why))).unwrap_or_default();
         let mut lines = vec![
             self.headline(now, cols),
             format!(
-                "frames {} | decoded {} | packets {}/{}{resumed} | {now:.0} s{refused}",
+                "frames {} | decoded {}{damaged} | packets {}/{}{resumed} | {now:.0} s{refused}",
                 stats.frames_seen, stats.frames_decoded, stats.packets_unique, stats.packets_needed
             ),
         ];
@@ -433,6 +434,17 @@ mod tests {
         let shown = text(&board, 20.0);
         assert!(shown.starts_with("[############------------------]  40% | 2.0 KB/s | about 30 s left\n"), "{shown}");
         assert!(shown.contains("frames 41 | decoded 0 | packets 40/100 | 20 s"), "{shown}");
+    }
+
+    #[test]
+    fn damaged_frames_are_counted_once_there_are_any() {
+        let mut board = Board::default();
+        let mut some = snapshot(4, 9, 0);
+        board.observe(0.0, some.clone(), Sight::Frame);
+        assert!(!text(&board, 0.0).contains("damaged"));
+        some.stats.codes_damaged = 2;
+        board.observe(1.0, some, Sight::Frame);
+        assert!(text(&board, 1.0).contains("decoded 0 | damaged 2 | packets 4/9"));
     }
 
     #[test]

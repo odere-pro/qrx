@@ -8,7 +8,7 @@ For: the developer continuing on another machine, and any coding agent working w
 | Area                     | State                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------- |
 | Build                    | Release and debug builds pass; `cargo clippy --all-targets` reports nothing                  |
-| Tests                    | 288 pass: 182 unit, 12 synthetic, 94 end-to-end                                              |
+| Tests                    | 290 pass: 183 unit, 12 synthetic, 95 end-to-end                                              |
 | Checked without hardware | Whole pipeline through stored frames, a simulated camera, a video file and a pseudo-terminal |
 | Not checked              | Reading a real screen, reading a real camera, real transfer speed                            |
 | Version control          | Git, branch `main`, public on GitHub; each commit builds and passes its own tests |
@@ -151,6 +151,7 @@ On 2026-12-28 the user ran `target/release/qrx recv -o ~/qrx-received --source c
 | `--resume` | `src/resume.rs` stores the raw frames. The next run sends them through the normal frame parser |
 | Second try | A camera transfer that fails its hash check is collected again, up to 3 times in total |
 | Sender progress | The sender counts the packets that it showed for each file. It cannot know what the receiver read |
+| Damaged frames | A frame that fails its CRC-32 is dropped and counted in `codes_damaged` |
 | Resend code | `src/resend.rs`. The receiver says how many packets are missing. `send --resend` shows only new repair packets. The frame layout did not change |
 
 Tests with stored pictures and a stand-in for `ffmpeg` cover these features. No real camera has tested them.
@@ -295,9 +296,9 @@ Known and left as they are:
 
 | Command                                                 | Covers                                                                                                                                      | Size                 |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| `make test`                                             | Unit tests in every module                                                                                                                  | 182 tests, about 2 s |
+| `make test`                                             | Unit tests in every module                                                                                                                  | 183 tests, about 2 s |
 | `make synthetic`                                        | In memory: pack, frame sequence, faulty channel, read back, compare                                                                         | 12 tests, 6 to 20 s  |
-| `make e2e`                                              | The real binary: 17 scenarios through clean, lossy and camera channels, plus video, pseudo-terminal, interrupt, refusal and self-test cases | 94 tests, 20 to 60 s |
+| `make e2e`                                              | The real binary: 17 scenarios through clean, lossy and camera channels, plus video, pseudo-terminal, interrupt, refusal and self-test cases | 95 tests, 20 to 60 s |
 | `make check`                                            | All three                                                                                                                                   | About 1 minute       |
 | `make demo S=<sample> PROFILE=<clean, lossy or camera>` | One sample through send, simulated channel, receive, verify                                                                                 | Seconds              |
 

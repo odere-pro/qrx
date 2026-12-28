@@ -1302,3 +1302,40 @@ fn the_sender_says_which_files_it_has_shown() {
     assert!(full.contains("files shown | repair frames follow (1."), "{full}");
     assert!(full.rsplit("\x1b[?1049l").next().unwrap().contains("files shown in full"), "{full}");
 }
+
+#[test]
+fn corrupted_frames_are_dropped_and_a_resend_repairs_them() {
+    let sample = samples().join("archives");
+    let work = TempDir::new().unwrap();
+    let folder = |name: &str| work.path().join(name);
+    let (seen, out) = (folder("seen"), folder("out"));
+    let payload = payload_of(&sample);
+    let mut maker = qrx::send::FrameMaker::new(&payload, 20, qrcode::EcLevel::L).unwrap();
+    fs::create_dir(&seen).unwrap();
+    let needed = maker.frames_needed();
+    for number in 0..needed {
+        let mut bytes = maker.next_frame_bytes();
+        if number % 6 == 5 {
+            bytes[100] ^= 0xFF;
+        }
+        let code = qrx::render::encode_qr(&bytes, 20, qrcode::EcLevel::L).unwrap();
+        qrx::render::to_image(&code, 3, qrx::render::QUIET).save(seen.join(format!("frame-{number:06}.png"))).unwrap();
+    }
+    let damaged = needed / 6;
+
+    let stopped = recv_images(&seen, &out, &["--resume"]);
+    assert_eq!(stopped.status.code(), Some(2));
+    let report = json(&stopped);
+    assert_eq!(report["codes_damaged"], damaged, "{report}");
+    assert_eq!(report["packets_unique"], needed - damaged, "{report}");
+    assert!(report["files"].as_array().unwrap().iter().any(|file| file["state"] == "partial"), "{report}");
+    assert!(names_in(&out).iter().all(|name| name.starts_with(".qrx-resume-")), "nothing damaged may be written");
+
+    let code = report["resend"].as_str().unwrap();
+    assert!(dump(&sample, &folder("again"), &["--resend", code, "--overhead", "1.0"]).status.success());
+    assert!((names_in(&folder("again")).len() as u64) < needed / 2);
+    let done = json(&recv_images(&folder("again"), &out, &["--resume"]));
+    let (meta, _) = qrx::protocol::unwrap(&payload, qrx::protocol::MAX_BUNDLE_BYTES).unwrap();
+    assert_eq!(done["sha256"], meta.sha256, "{done}");
+    run(qrx().arg("verify").arg(&sample).arg(out.join("archives")));
+}
