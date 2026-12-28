@@ -20,8 +20,8 @@ A folder for each feature keeps its facts and open items next to its code. A rea
 | `optics` | Draws QR codes, reads them and opens each picture source | `payload`, `sender`, `terminal` |
 | `sender` | Shows a transfer as QR frames or writes the frames to images | `payload`, `optics`, `receiver`, `terminal` |
 | `receiver` | Collects packets, checks the hash and writes the files | `payload`, `optics`, `terminal` |
-| `terminal` | Guided mode, menus, keys and the progress view | `payload`, `optics`, `sender`, `receiver` |
-| `two_way` | The engine for transfers in both directions. No command uses it yet | `payload`, `sender`, `terminal`, `checks` |
+| `terminal` | The two-way app, its screen, menus, keys and the progress view | `payload`, `optics`, `sender`, `two_way` |
+| `two_way` | The engine and the session for transfers in both directions | `payload`, `sender`, `receiver`, `terminal`, `checks` |
 | `checks` | Simulated camera, comparison and self-test | `payload`, `optics`, `sender`, `receiver` |
 
 - **Imports column:** it lists code imports. Unit tests may import more.

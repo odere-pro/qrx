@@ -63,6 +63,19 @@ pub struct Flow {
     pub all_bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    Offered,
+    Waiting,
+    Moving,
+    Done,
+    Same,
+    Refused,
+    Changed,
+    Failed,
+    Unfinished,
+}
+
 struct Peer {
     session: u32,
     heard: Duration,
@@ -95,6 +108,7 @@ struct Incoming {
     want: Picks,
     round: u8,
     answered: bool,
+    batches: VecDeque<Picks>,
     saving: Option<Object>,
 }
 
@@ -125,6 +139,25 @@ pub struct Link {
     leaving: Option<State>,
     peer_left: bool,
     did_something: bool,
+    keeps_packets: bool,
+    fresh: Vec<DataFrame>,
+}
+
+impl Summary {
+    fn status(&self, index: u32) -> Option<FileStatus> {
+        [
+            (&self.same, FileStatus::Same),
+            (&self.refused, FileStatus::Refused),
+            (&self.failed, FileStatus::Failed),
+            (&self.saved, FileStatus::Done),
+        ]
+        .into_iter()
+        .find_map(|(picks, status)| picks.contains(&index).then_some(status))
+    }
+
+    pub fn statuses(&self, entries: usize) -> Vec<FileStatus> {
+        (0..entries as u32).map(|index| self.status(index).unwrap_or(FileStatus::Failed)).collect()
+    }
 }
 
 impl Link {
@@ -150,7 +183,45 @@ impl Link {
             leaving: None,
             peer_left: false,
             did_something: false,
+            keeps_packets: false,
+            fresh: Vec::new(),
         }
+    }
+
+    pub fn keep_packets(&mut self) {
+        self.keeps_packets = true;
+    }
+
+    pub fn take_fresh_packets(&mut self) -> Vec<DataFrame> {
+        std::mem::take(&mut self.fresh)
+    }
+
+    pub fn restore(&mut self, frames: Vec<DataFrame>) -> Result<()> {
+        for frame in frames {
+            let object = frame.object;
+            if self.unique_packets(&frame) > 0
+                && let Some(payload) = self.assemble(&frame) {
+                return self.take(object, payload);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn peer_is_busy(&self) -> bool {
+        let state = self.peer.as_ref().filter(|_| self.is_heard()).map(|peer| peer.system.state);
+        matches!(state, Some(State::InProgress | State::Paused))
+    }
+
+    pub fn outgoing_files(&self) -> Option<Vec<FileStatus>> {
+        let outgoing = self.outgoing.as_ref()?;
+        Some(statuses(&outgoing.list, &outgoing.summary, outgoing.round > 0, Some(&outgoing.current)))
+    }
+
+    pub fn incoming_files(&self) -> Option<Vec<FileStatus>> {
+        let incoming = self.incoming.as_ref()?;
+        let reads_batch = self.reading.is_some_and(|object| matches!(object.kind, Kind::Batch { .. }));
+        let current = incoming.batches.front().filter(|_| reads_batch);
+        Some(statuses(&incoming.list, &incoming.summary, incoming.answered, current))
     }
 
     pub fn next_event(&mut self) -> Option<Event> {
@@ -207,6 +278,10 @@ impl Link {
     pub fn leave(&mut self) {
         let state = if self.is_busy() { State::Stopped } else { State::Finished };
         self.leaving.get_or_insert(state);
+    }
+
+    pub fn is_leaving(&self) -> bool {
+        self.leaving.is_some()
     }
 
     pub fn may_leave(&self) -> bool {
@@ -272,6 +347,7 @@ impl Link {
         if finished {
             incoming.summary.failed = left.clone();
         }
+        incoming.batches = if finished { VecDeque::new() } else { incoming.list.batches(&left).into() };
         let answer = Answer {
             list: incoming.id,
             round: incoming.round,
@@ -293,6 +369,7 @@ impl Link {
             return Ok(());
         };
         incoming.saving = None;
+        incoming.batches.pop_front();
         let verdict = match saved {
             Some(saved) => {
                 incoming.summary.saved.extend(saved.intersection(&incoming.want));
@@ -447,10 +524,19 @@ impl Link {
         {
             return Ok(());
         }
+        let held = self.unique_packets(&frame);
         if let Some(payload) = self.assemble(&frame) {
-            self.take(object, payload)?;
+            return self.take(object, payload);
+        }
+        if self.keeps_packets && matches!(object.kind, Kind::Batch { .. }) && self.unique_packets(&frame) > held {
+            self.fresh.push(frame);
         }
         Ok(())
+    }
+
+    fn unique_packets(&self, frame: &DataFrame) -> u64 {
+        let open = self.open.iter().find(|open| open.id == frame.object.id && open.oti == frame.oti);
+        open.map_or(0, |open| open.assembler.unique())
     }
 
     fn assemble(&mut self, frame: &DataFrame) -> Option<Vec<u8>> {
@@ -494,6 +580,7 @@ impl Link {
                             want: Picks::new(),
                             round: 0,
                             answered: false,
+                            batches: VecDeque::new(),
                             saving: None,
                         });
                         self.events.push_back(Event::Offered(list));
@@ -632,6 +719,17 @@ impl Link {
             all_bytes: incoming.list.bytes(&incoming.want),
         })
     }
+}
+
+fn statuses(list: &List, summary: &Summary, answered: bool, current: Option<&Picks>) -> Vec<FileStatus> {
+    (0..list.entries.len() as u32)
+        .map(|index| match summary.status(index) {
+            _ if !answered => FileStatus::Offered,
+            Some(status) => status,
+            None if current.is_some_and(|current| current.contains(&index)) => FileStatus::Moving,
+            None => FileStatus::Waiting,
+        })
+        .collect()
 }
 
 impl Showing {

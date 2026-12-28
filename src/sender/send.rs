@@ -257,10 +257,10 @@ fn read_keys_from_the_screen() -> Result<()> {
     Ok(())
 }
 
-struct TerminalGuard;
+pub(crate) struct TerminalGuard;
 
 impl TerminalGuard {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         source::handle_interrupts();
         read_keys_from_the_screen()?;
         terminal::enable_raw_mode().context("cannot switch the terminal to raw mode")?;

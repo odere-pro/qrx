@@ -1,6 +1,6 @@
 # qrx
 
-Screen-to-screen file transfer over animated QR codes. One machine shows QR frames in its terminal, another reads them with a camera. No network, no cable.
+Screen-to-screen file transfer over animated QR codes. Two laptops face each other, and each camera reads the codes on the other screen. No network, no cable.
 
 ```
 sender:    files, folders -> tar -> zstd -> RaptorQ packets -> QR frames in the terminal
@@ -8,7 +8,7 @@ receiver:  camera / images / video -> QR decode -> RaptorQ -> SHA-256 check -> u
 ```
 
 > [!note]
-> The tests use stored frames and a simulated camera. No transfer through a real camera is confirmed yet. [docs/live-test.md](docs/live-test.md#first-camera-check) has the first check.
+> The tests use stored frames and a simulated camera. No transfer through a real camera is confirmed yet. [docs/live-test.md](docs/live-test.md#two-laptops-linked) has the first check.
 
 ## Speed
 
@@ -60,23 +60,70 @@ This copies the binary to `~/.local/bin`. Use `make install PREFIX=<dir>` for an
 
 ## Use
 
-### Guided mode
+### Link two laptops
 
-Run `qrx` with no command, or `qrx start`:
+Put the laptops face to face, so that each camera sees the other screen. Run the same command on both:
 
 ```bash
 qrx
 ```
 
-1. Choose to send or to receive.
-2. Type the paths to send, or the folder to save into. Tab completes a name. You can also drag files into the window.
-3. To receive, choose a camera if the machine has several.
-4. Watch the transfer. The keys are in [States and keys](#states-and-keys).
-5. Choose what comes next: continue, try again, start another transfer or quit.
+Each screen shows two codes. The large **data code** carries the file list, the choice and the files. The small **system code** carries the state, the progress, the missing packets, a pause and a stop. No file is sent before both sides read each other.
 
-The guided mode prints the same transfer as one command, so you can use that command later. It needs a terminal. A script gets the help text and exit code `1`.
+1. Wait for three ticks: the camera works, this camera reads the other screen, and the other camera reads this screen.
+2. Press `s` on one side. Type the paths, or drag the files into the window. Tab completes a name.
+3. On the other side, choose the files. New files are ticked. A file with the same content shows "already here". A file with other content shows "replace?" and is not ticked.
+4. Watch the status of each file on both screens.
+5. Send more, in one or in both directions, or press `q`.
 
-### Direct commands
+To offer files at once, name them:
+
+```bash
+qrx report.pdf notes/
+```
+
+| Key | Effect |
+|---|---|
+| `s` | Send files |
+| `o` | Change the folder for the files that arrive, when no transfer runs |
+| Space or `p` | Pause or continue both sides |
+| `r` | Try the camera again after an error |
+| `q`, Esc or Ctrl-C | Stop both sides during a transfer, or else quit. A second `q` quits without an answer from the other side |
+
+| Status on the sending side | Status on the receiving side | Meaning |
+|---|---|---|
+| `offered` | `offered` | The other side has not chosen yet |
+| `waiting` | `waiting` | The file comes later |
+| `sending` | `receiving` | The file is in the current batch |
+| `sent` | `saved` | The SHA-256 matches and the file is on the disk |
+| `already there` | `already here` | The same file exists, so it is not sent |
+| `not wanted` | `not chosen` | The receiving person did not tick it |
+| `changed` | `failed` | The file changed after the list was made. Send it again |
+| `failed` | `failed` | The file was damaged or could not be saved, also after 3 more attempts |
+| `unfinished` | `unfinished` | The transfer stopped first |
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-o`, `--out DIR` | `qrx-out` | Folder for the files that arrive. |
+| `--camera N` | the only one, or a menu | Camera that looks at the other laptop. An iPhone is not offered. |
+| `--yes` | off | Save new files without asking. A different file is never replaced. |
+| `--once` | off | Quit when both sides have nothing left to send. |
+| `--json` | off | With `--once`: print the result as JSON. |
+| `--fps N` | `5` | Codes per second. |
+| `--qr-version V` | `auto` | Version of the data code. `auto` takes the largest that fits the window, up to 10. |
+| `--max-size SIZE` | `256M` | Largest set of files to send or accept. |
+| `--save-picture FILE` | off | Keep one camera picture, to see why no code is read. |
+
+Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side stopped first, `130` you stopped a transfer.
+
+- **Window:** version 10 needs 104 x 32 characters, and version 15 needs 124 x 42. A smaller window shows the size that it needs. With version 10 and 37 rows or more, the file lists get the full width below the codes.
+- **After a break:** run the same command again. Saved files are skipped, and the packets of an open batch are kept in the output folder until the transfer ends.
+- **Speed:** version 10 at 5 codes each second gives at most 1.2 KB/s in each direction. If both sides read well, try `--qr-version 15 --fps 10`, which gives 4.8 KB/s.
+- **Scripts:** the app needs a terminal. Without one, `qrx` prints the help text and gives exit code `1`.
+
+### One-way commands
+
+Use these if only one machine has a camera. The receiver cannot answer, so the sender does not know what arrived.
 
 On the sending machine:
 
@@ -110,7 +157,7 @@ Each path given to `send` arrives under its own base name: `send samples/project
 
 ### States and keys
 
-The first line of the live view starts with the state of the transfer:
+This section describes `send` and `recv`. The first line of the live view starts with the state of the transfer:
 
 | State | Sender | Receiver |
 |---|---|---|
@@ -269,16 +316,9 @@ The receiver does not trust the sender:
 
 Exit codes: `0` pass, `1` differences or an error, `2` stopped or incomplete, `3` timeout. Reading the screen is set up for macOS only.
 
-## Two-way transfers, in development
+## How the two-way app works
 
-A later version will link two terminals that face each other. Each terminal will show two codes at once and read the two codes of the other one:
-
-- The **data code** carries the file list, the choice of files and the file contents.
-- The **system code** carries the state, the progress, the missing packets, a pause and a stop.
-
-The engine for this is built and tested in memory. No command uses it yet, so `send` and `recv` still work in one direction.
-
-| What changes | How |
+| Part | How |
 |---|---|
 | The app tells the two codes apart | Each code has its type in the first byte. The position on the screen has no effect. |
 | Only the necessary files are sent | The sender shows a list with a SHA-256 for each file. The receiver skips the files that it has, and chooses from the others. |
@@ -286,7 +326,7 @@ The engine for this is built and tested in memory. No command uses it yet, so `s
 | Both sides have the same state | A pause or a stop on one side reaches the other side. |
 | "Finished" is certain | The sender is told when the files are checked and saved. |
 
-Both machines will then need a camera. `send`, `recv`, `selftest` and the iPhone camera will be removed. The [`qrx-develop` skill](.claude/skills/qrx-develop/SKILL.md) has the state of the work and the next steps.
+`send`, `recv`, `selftest` and the iPhone camera will be removed after a real two-way transfer works in both directions. The [`qrx-develop` skill](.claude/skills/qrx-develop/SKILL.md) has the state of the work and the next steps.
 
 ## Use with an AI agent
 
@@ -343,19 +383,19 @@ make synthetic
 
 Synthetic end-to-end tests, all in memory: pack data, produce the frame sequence, pass it through a faulty channel, read it back, unpack, compare. They cover every sample file on its own, every QR version with every error-correction level through real QR images, payloads from empty to 8 MB, 40 random folder trees with awkward names, and channels that lose up to 80% of frames, repeat, reorder and damage them.
 
-The same command runs `tests/link.rs`. There, two complete engines exchange folders in both directions. The channel loses up to 80% of the codes and damages up to 50%. The tests also cover a pause, a stop, a restart, a blind camera, a third screen and hostile lists.
+The same command runs `tests/link.rs`. There, two complete engines exchange folders in both directions. The channel loses up to 80% of the codes and damages up to 50%. The tests also cover a pause, a stop, a restart, a blind camera, a third screen and hostile lists. `tests/session.rs` adds the choice of files, the status of each file and the kept packets.
 
 ```bash
 make e2e
 ```
 
-End-to-end tests drive the real binary: `send --frames-out` → `sim` → `recv` → `verify`. Every sample scenario runs under the `clean`, `lossy` and `camera` profiles: single image, PDF, archive and document; several files at once; folders; a project with dot folders and dot files; a dot folder on its own; edge files (empty, one byte, incompressible, all zeros); and the whole `samples/` tree. Further tests cover stdin, a lossy H.264 video round trip, failure cases, interrupts, and the live sender: it is run in a pseudo-terminal and its escape-sequence output is rebuilt into frames and decoded.
+End-to-end tests drive the real binary: `send --frames-out` → `sim` → `recv` → `verify`. Every sample scenario runs under the `clean`, `lossy` and `camera` profiles: single image, PDF, archive and document; several files at once; folders; a project with dot folders and dot files; a dot folder on its own; edge files (empty, one byte, incompressible, all zeros); and the whole `samples/` tree. Further tests cover stdin, a lossy H.264 video round trip, failure cases, interrupts, and the live sender: it is run in a pseudo-terminal and its escape-sequence output is rebuilt into frames and decoded. `tests/app.rs` runs two binaries in two pseudo-terminals. Each one reads a picture of the other screen, and they link, send, pause, stop and continue.
 
 ```bash
 make check
 ```
 
-Runs all three, in about 1 minute.
+Runs all three, in about 3 minutes.
 
 ## Samples
 
@@ -410,7 +450,7 @@ It prints the transfer rate and `PASS` or `FAIL`.
 | 21… | symbol |
 | last 4 | CRC-32 of the rest |
 
-The two-way engine uses version 2, which has two types of frame. No command shows them yet.
+The two-way app uses version 2, which has two types of frame.
 
 | Bytes | Data frame |
 |---|---|
@@ -451,14 +491,18 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `src/payload/bundle.rs` | pack paths to tar, safe unpack |
 | `src/payload/fountain.rs` | RaptorQ packet stream and assembler |
 | `src/optics/render.rs` | QR matrix to terminal half-blocks or image |
-| `src/terminal/guide.rs`, `src/terminal/picker.rs` | guided mode, path prompts and menus |
+| `src/terminal/app.rs` | two-way app: camera thread, keys and the live loop |
+| `src/terminal/board.rs`, `src/terminal/checklist.rs` | two-way screen: places, texts and the choice of files |
+| `src/terminal/guide.rs`, `src/terminal/picker.rs` | path prompt and menus |
 | `src/terminal/control.rs` | states of a transfer, and the keys that pause and stop |
-| `src/two_way/link.rs` | two-way engine: both directions, pause, stop, repeats; not in use yet |
+| `src/two_way/link.rs` | two-way engine: both directions, pause, stop, repeats |
+| `src/two_way/session.rs` | two-way session: engine, files, choice, status of each file, kept packets |
 | `src/two_way/offer.rs` | two-way file list, comparison with a folder, choice and batches |
 | `src/two_way/inbox.rs` | two-way saving, file by file |
 | `src/sender/send.rs` | live sender and frame dump |
 | `src/optics/source.rs` | frame sources: camera, image folder, video |
 | `src/optics/decode.rs` | QR decoding |
+| `src/optics/eyes.rs` | camera thread of the two-way app |
 | `src/receiver/recv.rs` | receive state machine and loop |
 | `src/terminal/progress.rs` | progress bar and file status in the terminal, for sender and receiver |
 | `src/receiver/resend.rs` | resend code: what the receiver still needs |
@@ -469,7 +513,9 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `examples/gen-samples.rs` | builds `samples/` |
 | `tests/synthetic.rs` | in-memory frame-sequence tests |
 | `tests/link.rs` | two-way tests with two engines and a faulty channel |
-| `tests/e2e.rs` | end-to-end tests through the binary |
+| `tests/session.rs` | two-way tests with two sessions and real folders |
+| `tests/app.rs` | two-way tests with two binaries in two pseudo-terminals |
+| `tests/e2e.rs` | end-to-end tests of the one-way commands through the binary |
 | `docs/live-test.md` | live test guide |
 | `AGENTS.md` | rules for coding agents; each folder in `src/` has its own, with a `TODO.md` |
 | `CLAUDE.md` | pointer that loads `AGENTS.md` in Claude Code |
@@ -479,7 +525,7 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 
 ## Limits
 
-- One transfer at a time, up to 4 GB and 1,048,576 packets; the receiver accepts 256 MB unless `--max-size` raises it. In practice the channel speed sets the limit.
+- `send` and `recv`: one transfer at a time, up to 4 GB and 1,048,576 packets; the receiver accepts 256 MB unless `--max-size` raises it. In practice the channel speed sets the limit.
 - Nothing is encrypted. Any person or camera that sees the code can read the files.
 - Camera input is a single stream; the receiver looks at every frame it is given.
 - Not tested on Windows.

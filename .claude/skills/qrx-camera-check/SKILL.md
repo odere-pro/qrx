@@ -5,11 +5,33 @@ description: Guide a person through the first real camera transfer with qrx on t
 
 # Check the camera
 
-Goal: one real transfer in each direction, at version 10 and then at version 15. The two-way version waits for this result.
+Goal: one real two-way transfer in each direction, at version 10 and then at version 15.
+
+Start with the app. Its first screen shows if each camera reads the other screen. Use the one-way steps below only to find the side that fails.
 
 The user runs every step in Terminal or iTerm. You read the output. The full procedure and its results table are in `docs/live-test.md`, section "First camera check".
 
-## Steps
+## Steps with the app
+
+1. Ask the user to run `make install` from the same commit on both machines.
+2. Give this command for both machines, with a new number for each run:
+
+   ```bash
+   qrx -o ~/qrx-link-1 --save-picture ~/qrx-link-1.png
+   ```
+
+3. Ask which of the three lines have a tick on each screen, and for the text below them.
+
+| Lines with a tick | Meaning | Next step |
+|---|---|---|
+| None | The camera did not open | Read the message. The user allows Camera, then restarts the terminal app |
+| Only the camera | The camera finds no clear code | Turn the laptops face to face, then read the saved picture |
+| The camera and "this camera reads the other screen" | The other camera does not read this screen | Work on the other side: distance, brightness, angle |
+| All three | Both directions work | The user presses `s` and sends a small folder |
+
+4. After a success, send in the other direction. Then use `--qr-version 15 --fps 10`.
+
+## One-way steps
 
 1. Ask the user to build the same branch on both machines with `make build`.
 2. Give the sender command:
@@ -56,4 +78,4 @@ Change one thing in each run. After 3 runs with no progress, stop and tell the u
 
 ## Record the result
 
-Add each result to the table in `docs/live-test.md`, section "First camera check": the run, `frames`, `decoded` and the result. Write only what the user showed you. When both directions work, tell the user that the two-way terminal app can start, and see the `qrx-develop` skill.
+Add each result of the app to the table in `docs/live-test.md`, section "Two laptops, linked". Add each one-way result to the table in section "First camera check". Write only what the user showed you. When both directions work, tell the user that the one-way commands can be removed, and see the `qrx-develop` skill.

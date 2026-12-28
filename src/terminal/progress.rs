@@ -183,6 +183,10 @@ fn width(c: char) -> usize {
     if c < '\u{1100}' { 1 } else { 2 }
 }
 
+pub(crate) fn text_width(text: &str) -> usize {
+    text.chars().map(width).sum()
+}
+
 pub(crate) fn keep_start(text: &str, cols: usize) -> String {
     let mut used = 0;
     text.chars()
@@ -194,7 +198,7 @@ pub(crate) fn keep_start(text: &str, cols: usize) -> String {
 }
 
 pub(crate) fn keep_end(text: &str, cols: usize) -> String {
-    if text.chars().map(width).sum::<usize>() <= cols {
+    if text_width(text) <= cols {
         return text.to_string();
     }
     let mut used = 3;
@@ -210,7 +214,7 @@ pub(crate) fn keep_end(text: &str, cols: usize) -> String {
     format!("...{}", tail.into_iter().collect::<String>())
 }
 
-fn time_left(secs: f64) -> String {
+pub(crate) fn time_left(secs: f64) -> String {
     let secs = secs.ceil() as u64;
     match secs {
         0..60 => format!("about {secs} s left"),

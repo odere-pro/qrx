@@ -656,7 +656,7 @@ fn announce(spec: &SourceSpec) -> Option<String> {
             Some(format!("opening camera {index}; if macOS asks for camera or screen recording access, allow it"))
         }
         SourceSpec::Iphone => Some("looking for an iPhone camera; if macOS asks for camera access, allow it".to_string()),
-        SourceSpec::Images(_) | SourceSpec::Video(_) => None,
+        SourceSpec::Images(_) | SourceSpec::Video(_) | SourceSpec::Watch(_) => None,
     }
 }
 

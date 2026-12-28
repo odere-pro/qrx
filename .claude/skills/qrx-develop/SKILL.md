@@ -11,28 +11,27 @@ description: Continue the development of qrx with the current state, the decisio
 
 | Part | State |
 |---|---|
-| One-way `send` and `recv`, guided mode, states and keys | Works in tests with stored frames, a simulated camera and a pseudo-terminal |
+| Two-way app: `qrx` and `qrx <paths>`, modules `session`, `app`, `board`, `checklist`, `eyes` | Works in tests with two linked binaries and real QR pictures, without a camera |
+| Two-way engine: modules `link`, `offer`, `inbox` | Works in memory and in the app |
+| One-way `send` and `recv` | Works in tests with stored frames, a simulated camera and a pseudo-terminal |
 | A real camera or a real screen | Not confirmed |
-| Two-way engine: modules `link`, `offer`, `inbox`, and version 2 frames in `protocol` | Works in memory. No command uses it |
-| Two-way terminal app | Not started |
 
 This table can be old. Check `git log` and the code before you repeat it.
 
 ## Next steps, in this order
 
-1. Get one real camera transfer in each direction, with the `qrx-camera-check` skill. Do not start step 2 before this works.
-2. Build the terminal app: both codes on one screen, a camera thread, the checklist, two panes and a completion screen. `qrx` links and waits. `qrx <paths>` links and offers those paths.
-3. Store the packets of an open batch on the disk with `resume::PacketFile`. Today they are lost if the receiver closes.
-4. Remove `send`, `recv`, `selftest`, the resend code and the iPhone camera. Move each safety test to the new engine first. Keep `sim` and `verify`.
-5. Use the feedback for speed: change the frame rate and the QR version to what the other side can read.
-6. Update `README.md`, `docs/live-test.md` and these skills. After step 4, `use-qrx` has wrong commands until you change it.
+1. Get one real two-way transfer in each direction. Use `docs/live-test.md`, section "Two laptops, linked", and the `qrx-camera-check` skill.
+2. Remove `send`, `recv`, `selftest`, the resend code and the iPhone camera. Do not start before step 1 works. Move each safety test to the new engine first. Keep `sim` and `verify`.
+3. Use the feedback for speed: change the frame rate and the QR version to what the other side can read.
+4. Update `README.md`, `docs/live-test.md` and these skills. After step 2, `use-qrx` has wrong commands until you change it.
 
 ## Two-way screen
 
-- The data code is on the left, and the system code is at the top right with the text below it.
-- Version 15 needs a window of about 126 x 43, and version 10 about 104 x 32. These sizes are calculated, not tested.
+- The data code is on the left, and the system code is to the right of it.
+- `board::smallest_window` gives the size: 104 x 32 for version 10, and 124 x 42 for version 15.
 - New files are ticked. The same files show "already here". Different files show "replace?" and are not ticked.
 - A pause and a stop act on both sides.
+- To see both screens without a camera, run `QRX_SHOW=1 cargo test --test app`. Then read `qrx-screens.txt` in the temporary folder.
 
 ## Finish a change
 

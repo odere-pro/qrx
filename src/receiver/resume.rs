@@ -116,6 +116,12 @@ impl PacketFile {
         Ok(())
     }
 
+    pub fn starts_with(&mut self, first: u8) -> bool {
+        let mut start = [0u8; LENGTH_BYTES + 1];
+        let read = self.file.seek(SeekFrom::Start(0)).and_then(|_| self.file.read_exact(&mut start));
+        read.is_ok() && start[LENGTH_BYTES] == first
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

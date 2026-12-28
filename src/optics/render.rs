@@ -1,9 +1,12 @@
 use anyhow::{Context, Result, bail};
-use image::{GrayImage, Luma};
+use image::{GrayImage, Luma, imageops};
 use qrcode::bits::Bits;
 use qrcode::{Color, EcLevel, QrCode, Version};
+use std::fs;
+use std::path::Path;
 
 pub const QUIET: usize = 2;
+const DARK_SCREEN: u8 = 20;
 
 const SGR_ON: &str = "\x1b[38;5;16;48;5;231m";
 const SGR_OFF: &str = "\x1b[0m";
@@ -135,6 +138,27 @@ pub fn to_image(qr: &QrMatrix, px: u32, quiet: usize) -> GrayImage {
         let dark = qr.padded((x / px) as usize, (y / px) as usize, quiet);
         Luma([if dark { 0 } else { 255 }])
     })
+}
+
+pub fn side_by_side(left: Option<&QrMatrix>, right: &QrMatrix, px: u32) -> GrayImage {
+    let parts: Vec<GrayImage> = left.into_iter().chain([right]).map(|qr| to_image(qr, px, QUIET)).collect();
+    let border = 4 * px;
+    let width = parts.iter().map(|part| part.width() + border).sum::<u32>() + border;
+    let height = parts.iter().map(GrayImage::height).max().unwrap_or(0) + 2 * border;
+    let mut screen = GrayImage::from_pixel(width, height, Luma([DARK_SCREEN]));
+    let mut x = border;
+    for part in &parts {
+        imageops::replace(&mut screen, part, x.into(), border.into());
+        x += part.width() + border;
+    }
+    screen
+}
+
+pub fn write_picture(picture: &GrayImage, file: &Path) -> Result<()> {
+    let mut bytes = format!("P5\n{} {}\n255\n", picture.width(), picture.height()).into_bytes();
+    bytes.extend_from_slice(picture.as_raw());
+    let next = file.with_extension("next");
+    fs::write(&next, bytes).and_then(|()| fs::rename(&next, file)).with_context(|| format!("cannot write {}", file.display()))
 }
 
 pub fn parse_ec(s: &str) -> Result<EcLevel, String> {
