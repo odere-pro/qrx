@@ -37,7 +37,8 @@ Use `qrx` if it is installed, or else `target/release/qrx`.
 | Link two laptops, then send in both directions | `qrx` on both |
 | Link and offer files at once | `qrx <paths>` on one, `qrx` on the other |
 | Save into another folder | `qrx -o <folder>` |
-| Save new files without a question, then quit | `qrx --yes --once` |
+| Quit when everything is sent | `qrx --once` |
+| Choose the files that arrive, or replace different files | `qrx --ask` on the receiving side |
 | Use a faster setting, if both sides read well | `qrx --qr-version 15 --fps 10` |
 | Send files or folders in one direction | `qrx send <paths>` |
 | Send with settings that a camera reads easily | `qrx send <paths> --qr-version 10 --fps 5` |
@@ -48,7 +49,10 @@ Use `qrx` if it is installed, or else `target/release/qrx`.
 | Compare the result with the original | `qrx verify <original> <received>` |
 
 - Quote each path that has a space.
-- In the app: `s` sends files, Space pauses both sides, `q` stops both sides or quits, and `r` tries the camera again. The arrow keys and Page Up or Page Down scroll the file list, and `f` follows the transfer again.
+- In the app: `s` sends files, Space pauses both sides, `q` stops both sides or quits, and `r` tries the camera again. The arrow keys and Page Up or Page Down scroll the file list, and `f` follows the transfer again. `h` hides the files, so that the log gets the space.
+- All files that are missing on the other side are sent without a question. An existing file is never replaced without `--ask`.
+- In a dark room, full brightness is too much for the camera. The user lowers both screens by 3 to 4 steps with the keyboard.
+- `● other side chooses` means that the other side runs with `--ask` or an older version. A person must press Enter there.
 - `○ not connected` means that no file is sent yet. Both cameras must read the other screen first.
 - The window of the app must be at least 104 x 32 for version 10, or 124 x 42 for version 15.
 - If the shell opens a folder named `qrx` and does not start the app, run `rehash` or open a new terminal window.

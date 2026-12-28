@@ -19,6 +19,7 @@ Each side shows one code for data and one for system messages. The sender then k
 | `link.rs` | `Link`, the state of both directions: offers, answers, batches, repeats, pause and stop. It opens no camera and writes no file |
 | `offer.rs` | The file list of the sender, its comparison with a folder, the choice of the receiver and the batches |
 | `inbox.rs` | `Inbox`: checks one batch against the list and the choice, then saves it file by file |
+| `log.rs` | `Log`: the lines with their times. `Pace`: the speed and the time left |
 | `session.rs` | `Session`: one side of a transfer. It joins `Link`, `Offer` and `Inbox`, remembers the choice, keeps packets, and gives a `Pane` with the status of each file |
 | `mod.rs` | The module list of the folder |
 
@@ -27,6 +28,7 @@ Each side shows one code for data and one for system messages. The sender then k
 - **Silence:** after `SILENCE` without a system message, the sender shows only idle codes.
 - **Saving:** a batch with a file that was not chosen is refused before a file is written.
 - **Status:** `Link` gives the status of each file. `Session` adds `Changed` and `Unfinished`, and keeps the last list on the screen after the end.
+- **Log:** `Session::follow` compares each step with the one before it and writes the log. The words are here, and `board.rs` gives the colours.
 - **Choice:** if the sender restarts with the same list, `Session` gives the same answer again and does not ask.
 - **Kept packets:** `Session` stores the packets of the open batch with `resume::PacketFile`. `Link::restore` gives them back after a restart. A transfer without a failed file removes all kept files that start with `DATA_CODE`.
 - **No room for files:** if the folder cannot be written, `Session` refuses the whole list and shows an error.

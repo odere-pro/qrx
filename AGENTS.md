@@ -29,7 +29,7 @@ Pipeline: files -> tar -> zstd -> RaptorQ packets -> QR frames -> camera, screen
 - Do not start `qrx` with a real camera, `make live-send`, `make live-recv` or `make selftest` from an agent shell. They need a visible terminal and the Screen Recording or Camera permission.
 - Ask the user to run them in Terminal or iTerm and to paste the output.
 - Never approve a macOS permission prompt. Only the user may.
-- No real screen or camera transfer is confirmed yet. Do not claim that one works.
+- Two laptops linked through their cameras on 2026-12-29. No real file transfer is confirmed yet. Do not claim that one works.
 
 ## Commands
 

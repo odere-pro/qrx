@@ -30,7 +30,7 @@ The sender and the receiver show the same states and take the same keys. One fol
 - **State:** `state_part` in `board.rs` adds the link to the state of the engine. The JSON result and the exit code use only the state.
 - **File lists:** a list follows the file that moves until a person scrolls. `board::scroll` gives the next place, and `Scroll` keeps it for each list.
 - **Mouse wheel:** the app asks the terminal to send arrow keys for the wheel (mode 1007), so that text selection still works. It leaves this mode on at the end, because some terminals have it on by default.
-- **Places:** the bar at the bottom has the status, the space under the small code has the hints and the keys, and the space below the codes has the files. Each fact is on the screen once. The test `each_fact_is_on_the_screen_once` checks it.
+- **Places:** the bar at the bottom has the status, the space under the small code has the hints and the keys, and the space below the codes has the files and the log. `h` hides the files. Each fact is on the screen once. The test `each_fact_is_on_the_screen_once` checks it.
 - **Small window:** without room below the codes, the hints and the files share the space under the small code.
 - **Goodbye:** if the other side left first, the app shows its codes for `GOODBYE` more, so that the other side sees the answer.
 - **Test screen:** `--test-screen` writes both codes as one picture, and `--source watch:` reads the picture of the other process.

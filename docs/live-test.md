@@ -82,8 +82,8 @@ This is the test of the two-way app. It also shows if each camera can read the o
    ```
 
 5. If macOS asks for the **Camera** permission, allow it. Then restart the terminal app and run the command again.
-6. Wait for `● connected` in the bar at the bottom of each screen. If it does not come, do what the text under the small code says.
-7. On one laptop, press `s` and give a small folder, for example `samples/docs`. On the other laptop, press Enter.
+6. Wait for `● connected` in the bar at the bottom of each screen. If it does not come, do what the text under the small code says. In a dark room, lower the brightness of both screens by 3 to 4 steps.
+7. On one laptop, press `s` and give a small folder, for example `samples/docs`. The transfer starts by itself.
 8. Wait for `finished` on both screens. Then send a folder in the other direction.
 9. Cover one camera for 5 seconds during a transfer. The transfer must continue by itself.
 10. Press Space on each side. Both screens must show `paused`, then `in progress`.
@@ -451,12 +451,14 @@ These messages come from the two-way app:
 
 | What you see | Likely cause | What to do |
 |---|---|---|
-| `Start qrx on the other laptop. Point this camera at its screen.` | The camera works, but it finds no code | Turn the laptops face to face. Check that the right camera is in use, or pass `--camera N`. |
-| `Turn this screen to the other camera.` | This side reads the other one, but not the reverse | Turn this laptop, or raise the brightness of its screen. |
+| `Start qrx on the other laptop. Point this camera at its two codes.` | The camera works, but it finds no code | Turn the laptops face to face. Check that the right camera is in use, or pass `--camera N`. |
+| `Turn this screen to the other camera.` | This side reads the other one, but not the reverse | Turn this laptop, or change the brightness of its screen: raise it in a bright room, and lower it in a dark room. |
 | `The small code is read, the large code is not.` | The data code is too dense or too small | Move the laptops closer, or use a lower `--qr-version`. |
 | `The other side runs another qrx version or qrx send.` | The builds are different, or the other side runs a one-way command | Run `qrx` from the same commit on both sides. |
 | `✗ camera` | macOS holds the camera back, or another app uses it | Read the message below it. Correct the cause and press `r`. |
-| `N different files are here already and were kept` | `--yes` never replaces a file | Run without `--yes` and tick the files, or use another folder. |
+| `N different files are here already and were kept` | qrx never replaces a file by itself | Run `qrx --ask` and tick the files, or use another folder. |
+| `nothing new for 10 s` in the log | The camera reads no new code | Move the laptops closer. In a dark room, lower the brightness of both screens. |
+| `● other side chooses` | The other side runs with `--ask`, or runs an older version | Press Enter on the other laptop. |
 | A side stays `in progress` and nothing moves | The other side left without a goodbye, or a camera is covered | Start the other side again. The transfer continues. |
 
 These messages come from the one-way commands:

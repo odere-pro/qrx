@@ -6,13 +6,18 @@ use std::time::Duration;
 use crate::bundle::{self, printable};
 use crate::control::State;
 use crate::inbox::Inbox;
-use crate::link::{Counts, Event, FileStatus, Flow, Link, SILENCE, Sight, Summary};
+use crate::link::{Counts, Event, FileStatus, Flow, Link, SILENCE, Sight, Summary, part_of};
+use crate::log::{Log, Mark, Pace, Speed};
 use crate::offer::{List, Listed, Offer, Picks, Standing, compare, standing};
 use crate::protocol::{self, Code, DATA_CODE, DATA_OVERHEAD, DataFrame, OTI_LEN, Object, classify};
 use crate::resume::{self, PacketFile};
+use crate::send::human_bytes;
 
 const SPARE_RECORDS: u64 = 1024;
 const MOST_NOTES: usize = 50;
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+const STALLED_AFTER: Duration = Duration::from_secs(10);
+const MOST_NAMES: usize = 3;
 const KEPT_PREFIX: &str = ".qrx-resume-";
 
 pub struct Settings {
@@ -66,9 +71,7 @@ impl Pane {
     }
 
     pub fn moved_bytes(&self) -> u64 {
-        let moving = self.bytes(&[FileStatus::Moving]);
-        let part = (moving * self.flow.held.min(self.flow.needed) as u64).checked_div(self.flow.needed as u64).unwrap_or(0);
-        self.bytes(&[FileStatus::Done]) + part
+        self.bytes(&[FileStatus::Done]) + part_of(self.bytes(&[FileStatus::Moving]), self.flow.held, self.flow.needed)
     }
 
     pub fn wanted_bytes(&self) -> u64 {
@@ -111,11 +114,125 @@ impl Pane {
         !self.is_over && !self.statuses.is_empty() && self.count(FileStatus::Offered) == self.statuses.len()
     }
 
+    pub fn entry_count(&self) -> String {
+        entry_count(self.entries.len())
+    }
+
     fn end(&mut self) {
         for open in self.statuses.iter_mut().filter(|status| is_open(**status)) {
             *open = FileStatus::Unfinished;
         }
         self.is_over = true;
+    }
+}
+
+fn entry_count(count: usize) -> String {
+    if count == 1 { "1 entry".to_string() } else { format!("{count} entries") }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Idle,
+    List,
+    Choice,
+    Files,
+}
+
+struct Way {
+    arrow: &'static str,
+    words: [&'static str; 3],
+    stage: Stage,
+    is_over: bool,
+    told: Picks,
+    pace: Pace,
+    speed: Option<Speed>,
+    moved: u64,
+    moved_at: Duration,
+    is_stalled: bool,
+    next_line: Duration,
+}
+
+impl Way {
+    fn new(arrow: &'static str, words: [&'static str; 3]) -> Way {
+        Way {
+            arrow,
+            words,
+            stage: Stage::Idle,
+            is_over: true,
+            told: Picks::new(),
+            pace: Pace::default(),
+            speed: None,
+            moved: 0,
+            moved_at: Duration::ZERO,
+            is_stalled: false,
+            next_line: Duration::ZERO,
+        }
+    }
+
+    fn begin(&mut self) {
+        self.is_over = false;
+        self.told.clear();
+    }
+
+    fn tell_files(&mut self, pane: &Pane, now: Duration, log: &mut Log) {
+        let done = (0u32..).zip(&pane.statuses).filter(|(_, status)| **status == FileStatus::Done).map(|(index, _)| index);
+        let new: Vec<&Listed> = done.filter(|&index| self.told.insert(index)).map(|index| &pane.entries[index as usize]).collect();
+        let (arrow, word) = (self.arrow, self.words[0]);
+        if new.len() > MOST_NAMES {
+            let bytes = new.iter().map(|listed| listed.size()).sum();
+            log.tell(now, Mark::Good, format!("{arrow} {word} {}, {}", entry_count(new.len()), human_bytes(bytes)));
+            return;
+        }
+        for listed in new {
+            log.tell(now, Mark::Good, format!("{arrow} {word} {} ({})", printable(&listed.path), human_bytes(listed.size())));
+        }
+    }
+
+    fn tell_end(&mut self, pane: &Pane, now: Duration, log: &mut Log) {
+        if std::mem::replace(&mut self.is_over, pane.is_over) || !pane.is_over {
+            return;
+        }
+        let totals = pane.totals();
+        let mut text = format!("{} finished: {} {}", self.arrow, self.words[0], totals.done);
+        let left = totals.changed + totals.failed + totals.unfinished;
+        for (count, word) in [(totals.same, self.words[1]), (totals.refused, self.words[2]), (left, "not finished")] {
+            if count > 0 {
+                text += &format!(", {word} {count}");
+            }
+        }
+        log.tell(now, if totals.is_complete() { Mark::Good } else { Mark::Bad }, text);
+    }
+
+    fn tell_progress(&mut self, moved: Option<(u64, u64)>, files: Option<(usize, usize)>, now: Duration, log: &mut Log) {
+        let Some((moved, whole)) = moved else {
+            self.pace.stop();
+            (self.speed, self.moved_at, self.is_stalled, self.next_line) = (None, now, false, now + PROGRESS_EVERY);
+            return;
+        };
+        self.speed = self.pace.speed(now, moved, whole);
+        if moved != self.moved {
+            (self.moved, self.moved_at, self.is_stalled) = (moved, now, false);
+        }
+        if !self.is_stalled && now - self.moved_at >= STALLED_AFTER {
+            self.is_stalled = true;
+            let text = format!("{} nothing new for {} s: move the laptops, or change the brightness", self.arrow, STALLED_AFTER.as_secs());
+            log.tell(now, Mark::Warn, text);
+        }
+        if now < self.next_line || self.is_stalled {
+            return;
+        }
+        self.next_line = now + PROGRESS_EVERY;
+        let percent = (100 * moved).checked_div(whole).unwrap_or(0);
+        let what = if files.is_some() { "" } else { "list " };
+        let mut text = format!("{} {what}{percent}%  {}/{}", self.arrow, human_bytes(moved), human_bytes(whole));
+        if let Some((done, wanted)) = files {
+            text += &format!("  {done}/{wanted} entries");
+        }
+        if let Some(speed) = self.speed {
+            text += &format!("  {}/s  {} left", human_bytes(speed.bytes_per_second as u64), speed.left());
+        }
+        log.tell(now, Mark::Busy, text);
     }
 }
 
@@ -203,6 +320,11 @@ pub struct Session {
     left_early: bool,
     peer_is_gone: bool,
     was_linked: bool,
+    log: Log,
+    outward: Way,
+    inward: Way,
+    told_link: bool,
+    told_pause: bool,
 }
 
 impl Session {
@@ -232,6 +354,11 @@ impl Session {
             left_early: false,
             peer_is_gone: false,
             was_linked: false,
+            log: Log::default(),
+            outward: Way::new("↑", ["sent", "already there", "not wanted"]),
+            inward: Way::new("↓", ["saved", "already here", "not chosen"]),
+            told_link: false,
+            told_pause: false,
         }
     }
 
@@ -240,6 +367,7 @@ impl Session {
         self.error = None;
         self.changed.clear();
         self.sending = Some(Pane::new(&offer.list.entries));
+        self.outward.begin();
         for path in &offer.skipped {
             self.note(format!("{path} is not a file, folder or link, so it is not sent"));
         }
@@ -284,6 +412,7 @@ impl Session {
         }
         self.refresh();
         self.was_linked |= self.is_linked();
+        self.follow();
         Ok(())
     }
 
@@ -339,10 +468,11 @@ impl Session {
             }
             Event::ListRefused(reason) => {
                 self.has_ended_one = true;
-                self.error = Some(format!("the list was refused: {}", printable(&reason)));
+                self.fail(format!("the list was refused: {}", printable(&reason)));
             }
             Event::PeerLeft(_) => {
                 self.peer_is_gone = true;
+                self.tell(Mark::Warn, "the other side left");
                 self.left_early |= self.link.state() == State::Stopped && !self.stopped_here;
             }
         }
@@ -351,9 +481,10 @@ impl Session {
 
     fn consider(&mut self, list: List) -> Result<()> {
         self.receiving = Some(Pane::new(&list.entries));
+        self.inward.begin();
         self.error = None;
         if let Err(error) = bundle::check_writable(&self.out) {
-            self.error = Some(format!("{error:#}"));
+            self.fail(format!("{error:#}"));
             self.asking = Some(Asking { standings: vec![Standing::Blocked; list.entries.len()], list });
             return self.answer(Picks::new(), Picks::new());
         }
@@ -370,7 +501,7 @@ impl Session {
         }
         if self.accept_new || is_known {
             if !different.is_empty() {
-                self.note(format!("{} different files are here already and were kept", different.len()));
+                self.note(format!("{} different files are here already and were kept; qrx --ask can replace them", different.len()));
             }
             return self.answer(new, Picks::new());
         }
@@ -489,8 +620,121 @@ impl Session {
         }
     }
 
+    pub fn tell(&mut self, mark: Mark, text: impl Into<String>) {
+        self.log.tell(self.now, mark, text);
+    }
+
+    pub fn log(&self) -> &Log {
+        &self.log
+    }
+
+    pub fn list_out(&self) -> Option<Flow> {
+        self.link.list_out().filter(|_| self.is_linked())
+    }
+
+    pub fn list_in(&self) -> Option<Flow> {
+        self.link.list_in().filter(|_| self.is_linked())
+    }
+
+    pub fn waits_for_the_other_choice(&self) -> bool {
+        self.outward.stage == Stage::Choice
+    }
+
+    pub fn speed(&self) -> Option<Speed> {
+        let speeds = || [self.outward.speed, self.inward.speed].into_iter().flatten();
+        speeds().reduce(|a, b| Speed {
+            bytes_per_second: a.bytes_per_second + b.bytes_per_second,
+            seconds_left: a.seconds_left.max(b.seconds_left),
+        })
+    }
+
+    fn outward_stage(&self) -> Stage {
+        match self.sending.as_ref().filter(|pane| !pane.is_over) {
+            Some(pane) if !pane.waits_for_choice() => Stage::Files,
+            Some(_) if self.was_linked => if self.link.list_out().is_some() { Stage::List } else { Stage::Choice },
+            _ => Stage::Idle,
+        }
+    }
+
+    fn inward_stage(&self) -> Stage {
+        match self.receiving.as_ref().filter(|pane| !pane.is_over) {
+            _ if self.link.list_in().is_some() => Stage::List,
+            Some(_) if self.asking.is_some() => Stage::Choice,
+            Some(_) => Stage::Files,
+            None => Stage::Idle,
+        }
+    }
+
+    fn follow(&mut self) {
+        let (now, is_linked) = (self.now, self.is_linked());
+        if std::mem::replace(&mut self.told_link, is_linked) != is_linked && !self.peer_is_gone {
+            match is_linked {
+                true => self.tell(Mark::Good, "connected"),
+                false => self.tell(Mark::Bad, "connection lost, trying again"),
+            }
+        }
+        let is_paused = self.link.is_paused();
+        if std::mem::replace(&mut self.told_pause, is_paused) != is_paused {
+            self.tell(Mark::Warn, if is_paused { "paused" } else { "continues" });
+        }
+        self.tell_outward_stage();
+        self.tell_inward_stage();
+        let lists = [self.link.list_out(), self.link.list_in()];
+        let ways = [(&mut self.outward, &self.sending), (&mut self.inward, &self.receiving)];
+        for ((way, pane), list) in ways.into_iter().zip(lists) {
+            let open = pane.as_ref().filter(|_| way.stage == Stage::Files);
+            let moved = match way.stage {
+                Stage::List => list.map(|flow| (flow.bytes, flow.all_bytes)),
+                Stage::Files => open.map(|pane| (pane.moved_bytes(), pane.wanted_bytes())),
+                Stage::Idle | Stage::Choice => None,
+            };
+            let files = open.map(|pane| (pane.count(FileStatus::Done), pane.wanted_files()));
+            way.tell_progress(moved.filter(|_| is_linked && !is_paused), files, now, &mut self.log);
+            if let Some(pane) = pane {
+                way.tell_files(pane, now, &mut self.log);
+                way.tell_end(pane, now, &mut self.log);
+            }
+        }
+    }
+
+    fn tell_outward_stage(&mut self) {
+        let stage = self.outward_stage();
+        let before = std::mem::replace(&mut self.outward.stage, stage);
+        if before == stage {
+            return;
+        }
+        match stage {
+            Stage::List => {
+                let size = self.link.list_out().map_or(0, |flow| flow.all_bytes);
+                self.tell(Mark::Info, format!("↑ sending the file list, {}", human_bytes(size)));
+            }
+            Stage::Choice => self.tell(Mark::Info, "↑ the other side has the list"),
+            Stage::Files => self.tell_start("↑ sending", self.sending.as_ref().map(start_text)),
+            Stage::Idle => {}
+        }
+    }
+
+    fn tell_inward_stage(&mut self) {
+        let stage = self.inward_stage();
+        let before = std::mem::replace(&mut self.inward.stage, stage);
+        if before == stage {
+            return;
+        }
+        match stage {
+            Stage::List => self.tell(Mark::Info, "↓ reading the file list"),
+            Stage::Choice => self.tell(Mark::Warn, "↓ choose the files, then press enter"),
+            Stage::Files => self.tell_start("↓ receiving", self.receiving.as_ref().map(start_text)),
+            Stage::Idle => {}
+        }
+    }
+
+    fn tell_start(&mut self, verb: &str, what: Option<String>) {
+        self.tell(Mark::Info, format!("{verb} {}", what.unwrap_or_default()));
+    }
+
     pub fn note(&mut self, text: String) {
         if self.notes.len() < MOST_NOTES && self.notes.last() != Some(&text) {
+            self.tell(Mark::Warn, text.clone());
             self.notes.push(text);
         }
     }
@@ -500,6 +744,7 @@ impl Session {
     }
 
     pub fn fail(&mut self, error: String) {
+        self.tell(Mark::Bad, error.clone());
         self.error = Some(error);
     }
 
@@ -610,6 +855,12 @@ impl Session {
         }
         (self.shown.clone(), self.link.system_code())
     }
+}
+
+fn start_text(pane: &Pane) -> String {
+    let same = pane.count(FileStatus::Same);
+    let known = if same > 0 { format!(", {same} are there already") } else { String::new() };
+    format!("{}, {}{known}", entry_count(pane.wanted_files()), human_bytes(pane.wanted_bytes()))
 }
 
 fn finish(pane: &mut Pane, summary: &Summary) {
