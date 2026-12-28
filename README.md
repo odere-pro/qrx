@@ -70,13 +70,13 @@ qrx
 
 Each screen shows two codes. The large **data code** carries the file list, the choice and the files. The small **system code** carries the state, the progress, the missing packets, a pause and a stop. No file is sent before both sides read each other.
 
-1. Wait for three ticks: the camera works, this camera reads the other screen, and the other camera reads this screen.
+1. Wait for three ticks in the bar at the bottom: the camera works, this camera reads the other screen, and the other camera reads this screen.
 2. Press `s` on one side. Type the paths, or drag the files into the window. Tab completes a name.
 3. On the other side, choose the files. New files are ticked. A file with the same content shows "already here". A file with other content shows "replace?" and is not ticked.
 4. Watch the status of each file on both screens.
 5. Send more, in one or in both directions, or press `q`.
 
-The first line of text says what happens now:
+The bar at the bottom has the status. Its first part says what happens now:
 
 | Text | Meaning |
 |---|---|
@@ -88,7 +88,9 @@ The first line of text says what happens now:
 | `in progress`, `paused`, `finished`, `stopped`, `error` | The state of the transfer |
 | `connection lost, trying again` | The codes were not read for 3 seconds. The transfer continues when they are |
 
-The line above the keys shows the time, the files and bytes that are done, the speed, the time left, and what the camera reads. A narrow window shows only the first parts.
+The three ticks follow in the same line. The line is green when the two sides are linked, and red after an error or a lost connection. The second line of the bar shows the active time, the progress, the speed and the time left. A narrow window shows shorter texts.
+
+The space under the small code says what to do now and which keys work. The space below the codes shows the files.
 
 To offer files at once, name them:
 
@@ -134,7 +136,7 @@ qrx report.pdf notes/
 
 Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side stopped first, `130` you stopped a transfer.
 
-- **Window:** version 10 needs 104 x 32 characters, and version 15 needs 124 x 42. A smaller window shows the size that it needs. With version 10 and 38 rows or more, the file lists get the full width below the codes.
+- **Window:** version 10 needs 104 x 33 characters, and version 15 needs 124 x 43. A smaller window shows the size that it needs. With version 10 and 38 rows or more, the file lists get the full width below the codes.
 - **After a break:** run the same command again. Saved files are skipped, and the packets of an open batch are kept in the output folder until the transfer ends.
 - **Speed:** version 10 at 5 codes each second gives at most 1.2 KB/s in each direction. If both sides read well, try `--qr-version 15 --fps 10`, which gives 4.8 KB/s.
 - **Scripts:** the app needs a terminal. Without one, `qrx` prints the help text and gives exit code `1`.

@@ -336,7 +336,6 @@ impl<'a> App<'a> {
             match seen {
                 Seen::Opened(label) => self.camera.label = Some(label),
                 Seen::Picture(reading) => {
-                    self.camera.pictures += 1;
                     let is_unclear = reading.codes.is_empty() && reading.sight == decode::Sight::Unreadable;
                     self.session.read(&reading.codes, is_unclear, started.elapsed())?;
                 }
@@ -574,6 +573,8 @@ fn draw_block(out: &mut impl Write, block: &Block) -> Result<()> {
             Tone::Busy => queue!(out, SetForegroundColor(Color::Cyan))?,
             Tone::Bad => queue!(out, SetForegroundColor(Color::Red))?,
             Tone::Bar => queue!(out, SetAttribute(Attribute::Reverse))?,
+            Tone::BarGood => queue!(out, SetForegroundColor(Color::Green), SetAttribute(Attribute::Reverse))?,
+            Tone::BarBad => queue!(out, SetForegroundColor(Color::Red), SetAttribute(Attribute::Reverse))?,
         }
         out.write_all(line.text.as_bytes())?;
         queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
