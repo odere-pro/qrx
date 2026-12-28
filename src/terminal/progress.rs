@@ -180,7 +180,10 @@ fn percent(part: u64, whole: u64) -> u64 {
 }
 
 fn width(c: char) -> usize {
-    if c < '\u{1100}' { 1 } else { 2 }
+    match c {
+        '\0'..'\u{1100}' | '\u{2010}'..='\u{2027}' | '\u{2190}'..='\u{21ff}' | '\u{2500}'..='\u{25fc}' | '✓' | '✗' => 1,
+        _ => 2,
+    }
 }
 
 pub(crate) fn text_width(text: &str) -> usize {

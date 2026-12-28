@@ -49,8 +49,8 @@ Use `qrx` if it is installed, or else `target/release/qrx`.
 
 - Quote each path that has a space.
 - In the app: `s` sends files, Space pauses both sides, `q` stops both sides or quits, and `r` tries the camera again. The arrow keys and Page Up or Page Down scroll the file list, and `f` follows the transfer again.
-- "waiting for the other laptop" means that no file is sent yet. Both cameras must read the other screen first.
-- The window of the app must be at least 104 x 33 for version 10, or 124 x 43 for version 15.
+- `○ not connected` means that no file is sent yet. Both cameras must read the other screen first.
+- The window of the app must be at least 104 x 32 for version 10, or 124 x 42 for version 15.
 - If the shell opens a folder named `qrx` and does not start the app, run `rehash` or open a new terminal window.
 - The window of `qrx send` must be large enough. Version 10 needs 61 x 32, and version 15 needs 81 x 42. `stty size` prints rows, then columns.
 - In `send` and `recv`, a pause on one side does not reach the other side. The receiver stops by itself. The sender does not know when to stop, so the user stops it with `q`.
