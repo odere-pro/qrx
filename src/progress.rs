@@ -1,13 +1,14 @@
 use crossterm::terminal;
 use std::collections::VecDeque;
 use std::io::{Write, stderr};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::bundle::printable;
 use crate::decode::Sight;
-use crate::protocol::OTI_LEN;
+use crate::protocol::{Meta, OTI_LEN};
 use crate::recv::RecvStats;
 use crate::send::human_bytes;
 
@@ -19,6 +20,7 @@ const REDRAW: Duration = Duration::from_millis(100);
 const TICK: Duration = Duration::from_millis(500);
 const BAR: std::ops::RangeInclusive<usize> = 10..=30;
 const MOST_FILES: usize = 10;
+pub const LINE_COLS: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileProgress {
@@ -29,6 +31,10 @@ pub struct FileProgress {
 }
 
 impl FileProgress {
+    pub fn is_complete(&self) -> bool {
+        self.held >= self.total
+    }
+
     fn rank(&self) -> u8 {
         match self.held {
             held if held >= self.total => 2,
@@ -37,15 +43,111 @@ impl FileProgress {
         }
     }
 
-    fn line(&self, cols: usize) -> String {
+    fn line(&self, cols: usize, done: &str) -> String {
         let state = match self.rank() {
-            2 => "received".to_string(),
+            2 => done.to_string(),
             1 => "waiting".to_string(),
             _ => format!("{}%", percent(self.held, self.total)),
         };
         let size = human_bytes(self.size);
         let room = cols.saturating_sub(2 + 8 + 2 + 3 + size.len());
         format!("  {state:>8}  {} ({size})", keep_end(&printable(&self.name), room))
+    }
+}
+
+pub fn per_file(meta: &Meta, body: u64, transfer_len: u64, count: &dyn Fn(Range<u64>) -> (u64, u64)) -> Vec<FileProgress> {
+    let longest = transfer_len.saturating_sub(body);
+    let (mut start, mut last_end) = (0, 0);
+    meta.files
+        .iter()
+        .map(|file| {
+            let end = file.end.min(longest);
+            if end > last_end {
+                (start, last_end) = (last_end, end);
+            }
+            let (held, total) = count(body + start..body + last_end);
+            FileProgress { name: file.name.clone(), size: file.size, held, total }
+        })
+        .collect()
+}
+
+pub fn list_files(files: &[FileProgress], cols: usize, room: usize, done: &str) -> Vec<String> {
+    let room = room.min(MOST_FILES);
+    if room == 0 {
+        return Vec::new();
+    }
+    let shown = if files.len() > room { room - 1 } else { files.len() };
+    let mut chosen: Vec<usize> = (0..files.len()).collect();
+    chosen.sort_by_key(|&index| files[index].rank());
+    chosen.truncate(shown);
+    chosen.sort();
+    let mut lines: Vec<String> = chosen.iter().map(|&index| files[index].line(cols, done)).collect();
+    if shown < files.len() {
+        lines.push(format!("  and {} more", files.len() - shown));
+    }
+    lines
+}
+
+fn with_bar(done: u64, text: &str, cols: usize) -> String {
+    let bar = cols.saturating_sub(text.len() + 2).clamp(*BAR.start(), *BAR.end());
+    let filled = bar * done as usize / 100;
+    format!("[{}{}]{text}", "#".repeat(filled), "-".repeat(bar - filled))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Showing {
+    pub shown: u64,
+    pub planned: u64,
+    pub frames: u64,
+    pub fps: f64,
+    pub resend: bool,
+    pub files: Vec<FileProgress>,
+}
+
+impl Showing {
+    fn everything(&self) -> String {
+        match self.files.len() {
+            _ if self.resend => format!("{} missing packets", self.planned),
+            0 => format!("{} packets", self.planned),
+            1 => "1 file".to_string(),
+            files => format!("{files} files"),
+        }
+    }
+
+    fn part(&self) -> String {
+        let complete = self.files.iter().filter(|file| file.is_complete()).count();
+        match self.files.len() {
+            0 => format!("{} of {}", self.shown, self.everything()),
+            _ => format!("{complete} of {}", self.everything()),
+        }
+    }
+
+    fn headline(&self, cols: usize) -> String {
+        if self.shown >= self.planned {
+            let passes = self.frames as f64 / self.planned.max(1) as f64;
+            return format!("{} shown | repair frames follow ({passes:.1}x) | q quits", self.everything());
+        }
+        let done = percent(self.shown, self.planned);
+        let left = time_left((self.planned - self.shown) as f64 / self.fps);
+        with_bar(done, &format!(" {done:>3}% | {} shown | {left} | q quits", self.part()), cols)
+    }
+
+    pub fn lines(&self, note: Option<&str>, details: &str, cols: usize, rows: usize) -> Vec<String> {
+        let note = note.map(|note| format!("{note} | ")).unwrap_or_default();
+        let headline = format!("{note}{}", self.headline(cols.saturating_sub(note.len())));
+        let mut lines = if rows < 2 { vec![format!("{headline} | {details}")] } else { vec![headline, details.to_string()] };
+        lines.extend(list_files(&self.files, cols, rows.saturating_sub(2), "shown"));
+        lines.iter().map(|line| keep_start(line, cols)).collect()
+    }
+
+    pub fn verdict(&self) -> String {
+        if self.shown >= self.planned {
+            return format!("{} shown in full; the receiver says if it needs more", self.everything());
+        }
+        let mut lines = vec![format!("stopped early: {} shown in full", self.part())];
+        let open: Vec<FileProgress> = self.files.iter().filter(|file| !file.is_complete()).cloned().collect();
+        lines.extend(list_files(&open, LINE_COLS, MOST_FILES, "shown"));
+        lines.join("\n")
     }
 }
 
@@ -152,9 +254,7 @@ impl Board {
             None => "estimating the time left".to_string(),
         };
         let text = format!(" {done:>3}%{speed} | {left}");
-        let bar = cols.saturating_sub(text.len() + 2).clamp(*BAR.start(), *BAR.end());
-        let filled = bar * done as usize / 100;
-        format!("[{}{}]{text}", "#".repeat(filled), "-".repeat(bar - filled))
+        with_bar(done, &text, cols)
     }
 
     fn sight(&self, now: f64) -> Sight {
@@ -183,30 +283,22 @@ impl Board {
         if files.is_empty() || room < 2 {
             return Vec::new();
         }
-        let received = files.iter().filter(|file| file.rank() == 2).count();
+        let received = files.iter().filter(|file| file.is_complete()).count();
         let note = if self.snapshot.complete { "" } else { "; gaps fill in when the transfer completes" };
         let mut lines = vec![format!("{received} of {} files received{note}", files.len())];
-        let room = (room - 1).min(MOST_FILES);
-        let shown = if files.len() > room { room - 1 } else { files.len() };
-        let mut chosen: Vec<usize> = (0..files.len()).collect();
-        chosen.sort_by_key(|&index| files[index].rank());
-        chosen.truncate(shown);
-        chosen.sort();
-        lines.extend(chosen.iter().map(|&index| files[index].line(cols)));
-        if shown < files.len() {
-            lines.push(format!("  and {} more", files.len() - shown));
-        }
+        lines.extend(list_files(files, cols, room - 1, "received"));
         lines
     }
 
     fn lines(&self, now: f64, cols: usize, rows: usize) -> Vec<String> {
         let stats = &self.snapshot.stats;
         let resumed = if stats.packets_resumed > 0 { format!(" ({} kept from before)", stats.packets_resumed) } else { String::new() };
+        let damaged = if stats.codes_damaged > 0 { format!(" | damaged {}", stats.codes_damaged) } else { String::new() };
         let refused = stats.refused.as_ref().map(|why| format!(" | refused: {}", printable(why))).unwrap_or_default();
         let mut lines = vec![
             self.headline(now, cols),
             format!(
-                "frames {} | decoded {} | packets {}/{}{resumed} | {now:.0} s{refused}",
+                "frames {} | decoded {}{damaged} | packets {}/{}{resumed} | {now:.0} s{refused}",
                 stats.frames_seen, stats.frames_decoded, stats.packets_unique, stats.packets_needed
             ),
         ];
@@ -345,6 +437,17 @@ mod tests {
     }
 
     #[test]
+    fn damaged_frames_are_counted_once_there_are_any() {
+        let mut board = Board::default();
+        let mut some = snapshot(4, 9, 0);
+        board.observe(0.0, some.clone(), Sight::Frame);
+        assert!(!text(&board, 0.0).contains("damaged"));
+        some.stats.codes_damaged = 2;
+        board.observe(1.0, some, Sight::Frame);
+        assert!(text(&board, 1.0).contains("decoded 0 | damaged 2 | packets 4/9"));
+    }
+
+    #[test]
     fn packets_kept_from_before_do_not_count_as_speed() {
         let mut board = Board::default();
         board.observe(0.0, Snapshot::default(), Sight::Nothing);
@@ -463,5 +566,36 @@ mod tests {
         assert_eq!(time_left(0.2), "about 1 s left");
         assert_eq!(time_left(61.0), "about 1 min 1 s left");
         assert_eq!(time_left(7300.0), "about 2 h 1 min left");
+    }
+
+    fn showing(shown: u64, frames: u64, files: Vec<FileProgress>) -> Showing {
+        Showing { shown, planned: 100, frames, fps: 10.0, resend: false, files }
+    }
+
+    #[test]
+    fn the_sender_shows_how_far_it_is() {
+        let half = showing(50, 50, vec![file("a.txt", 4, 4), file("b.txt", 1, 4)]);
+        let lines = half.lines(None, "v20-L", 100, 6);
+        assert_eq!(lines[0], "[###############---------------]  50% | 1 of 2 files shown | about 5 s left | q quits");
+        assert_eq!(lines[1..], ["v20-L", "     shown  a.txt (2.0 KB)", "       25%  b.txt (2.0 KB)"]);
+        assert_eq!(half.lines(Some("read 4/9 packets"), "v20-L", 200, 1).len(), 1);
+        assert!(half.lines(Some("read 4/9 packets"), "v20-L", 200, 1)[0].starts_with("read 4/9 packets | [###"));
+        assert_eq!(half.verdict(), "stopped early: 1 of 2 files shown in full\n       25%  b.txt (2.0 KB)");
+
+        let all = showing(100, 140, vec![file("a.txt", 4, 4), file("b.txt", 4, 4)]);
+        assert_eq!(all.lines(None, "v20-L", 100, 1), ["2 files shown | repair frames follow (1.4x) | q quits | v20-L"]);
+        assert_eq!(all.verdict(), "2 files shown in full; the receiver says if it needs more");
+    }
+
+    #[test]
+    fn a_resend_counts_packets() {
+        let resend = Showing { resend: true, ..showing(25, 25, vec![]) };
+        assert!(resend.headline(100).contains(" 25% | 25 of 100 missing packets shown | about 8 s left"));
+    }
+
+    #[test]
+    fn the_key_that_quits_is_visible_in_a_small_terminal() {
+        let line = &showing(5, 5, vec![file("a", 0, 9); 12]).lines(None, "v6-L", 80, 1)[0];
+        assert!(line.contains("q quits") && line.chars().count() <= 80, "{line}");
     }
 }

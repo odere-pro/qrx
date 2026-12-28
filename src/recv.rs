@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use crate::bundle::{self, AlreadyExists};
 use crate::decode::{QrDecoder, Sight, ZxingDecoder};
 use crate::fountain::{Assembler, Push};
-use crate::progress::{FileProgress, Progress, Snapshot};
-use crate::protocol::{self, DEFAULT_MAX_BYTES, Damaged, FRAME_OVERHEAD, Frame, Meta, OTI_LEN};
+use crate::progress::{self, FileProgress, Progress, Snapshot};
+use crate::protocol::{self, DEFAULT_MAX_BYTES, Damaged, FRAME_OVERHEAD, Frame, FrameError, Meta, OTI_LEN};
+use crate::resend::ResendCode;
 use crate::resume::{self, PacketFile};
 use crate::source::{self, FrameSource, SourceSpec};
 
@@ -36,6 +37,7 @@ pub struct RecvStats {
     pub frames_seen: u64,
     pub frames_decoded: u64,
     pub codes_rejected: u64,
+    pub codes_damaged: u64,
     pub packets_unique: u64,
     pub packets_needed: u64,
     pub packets_resumed: u64,
@@ -251,7 +253,9 @@ impl Receiver {
     }
 
     pub fn feed_bytes(&mut self, bytes: &[u8]) -> (bool, Option<Vec<u8>>) {
-        let accepted = Frame::parse(bytes).ok().and_then(|frame| {
+        let parsed = Frame::parse(bytes);
+        self.stats.codes_damaged += u64::from(parsed == Err(FrameError::BadChecksum));
+        let accepted = parsed.ok().and_then(|frame| {
             let index = self.find_or_start(&frame)?;
             self.frames += 1;
             self.sessions[index].last_seen = self.frames;
@@ -281,19 +285,17 @@ impl Receiver {
             return Vec::new();
         };
         let Some(body) = protocol::body_start(&assembler.head()).map(|start| start as u64) else { return Vec::new() };
-        let longest = assembler.transfer_len().saturating_sub(body);
-        let (mut start, mut last_end) = (0, 0);
-        meta.files
-            .iter()
-            .map(|file| {
-                let end = file.end.min(longest);
-                if end > last_end {
-                    (start, last_end) = (last_end, end);
-                }
-                let (held, total) = assembler.held_in(body + start..body + last_end);
-                FileProgress { name: file.name.clone(), size: file.size, held, total }
-            })
-            .collect()
+        progress::per_file(meta, body, assembler.transfer_len(), &|bytes| assembler.held_in(bytes))
+    }
+
+    pub fn resend_code(&self) -> Option<ResendCode> {
+        let session = self.sessions.first().filter(|session| session.kept.is_some() && !session.assembler.is_complete())?;
+        Some(ResendCode {
+            transfer_id: session.transfer_id,
+            symbol_size: session.assembler.symbol_size() as u16,
+            missing: session.assembler.most_missing(),
+            next_repair: session.assembler.next_repair(),
+        })
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -354,6 +356,34 @@ impl Receiver {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileState {
+    Received,
+    Partial,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileReport {
+    pub name: String,
+    pub size: u64,
+    pub state: FileState,
+    pub packets: u64,
+    pub packets_needed: u64,
+}
+
+impl From<&FileProgress> for FileReport {
+    fn from(file: &FileProgress) -> Self {
+        let state = match file.held {
+            _ if file.is_complete() => FileState::Received,
+            0 => FileState::Missing,
+            _ => FileState::Partial,
+        };
+        FileReport { name: file.name.clone(), size: file.size, state, packets: file.held, packets_needed: file.total }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RecvResult {
     pub ok: bool,
@@ -372,6 +402,12 @@ pub struct RecvResult {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resend: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileReport>,
+    #[serde(skip)]
+    pub progress: Vec<FileProgress>,
     #[serde(skip)]
     pub exit_code: u8,
 }
@@ -392,8 +428,34 @@ impl RecvResult {
             kb_per_s: 0.0,
             source: label,
             kept: None,
+            resend: None,
+            files: vec![],
+            progress: vec![],
             exit_code,
         }
+    }
+
+    fn unfinished(self, receiver: &Receiver) -> Self {
+        let resend = receiver.resend_code().map(|code| code.to_string());
+        RecvResult { resend, ..self }.keeping(receiver.kept_file()).listing(receiver.files())
+    }
+
+    fn listing(self, progress: Vec<FileProgress>) -> Self {
+        RecvResult { files: progress.iter().map(FileReport::from).collect(), progress, ..self }
+    }
+
+    fn file_check(&self) -> String {
+        let open: Vec<FileProgress> = self.progress.iter().filter(|file| !file.is_complete()).cloned().collect();
+        let count = self.progress.len();
+        match count {
+            0 => return String::new(),
+            1 if open.is_empty() => return "1 file complete and checked\n".to_string(),
+            _ if open.is_empty() => return format!("{count} files complete and checked\n"),
+            _ => {}
+        }
+        let mut lines = vec![format!("{} of {count} files complete; still missing or in part:", count - open.len())];
+        lines.extend(progress::list_files(&open, progress::LINE_COLS, open.len(), "received"));
+        lines.join("\n") + "\n"
     }
 
     fn keeping(self, file: Option<&Path>) -> Self {
@@ -402,19 +464,21 @@ impl RecvResult {
 
     pub fn render(&self) -> String {
         let s = &self.stats;
+        let damaged = if s.codes_damaged > 0 { format!(", {} damaged and dropped", s.codes_damaged) } else { String::new() };
         let frames = format!(
-            "{} of {} frames decoded, {} of {} packets",
+            "{} of {} frames decoded{damaged}, {} of {} packets",
             s.frames_decoded, s.frames_seen, s.packets_unique, s.packets_needed
         );
         match &self.error {
             None => format!(
-                "received {} ({} entries, {} bytes) into {}\n{frames}; {:.1} s, {:.1} KB/s\nsha256 {}\n",
+                "received {} ({} entries, {} bytes) into {}\n{frames}; {:.1} s, {:.1} KB/s\n{}sha256 {}\n",
                 bundle::printable(&self.roots.join(", ")),
                 self.entries,
                 self.bytes,
                 self.out,
                 self.seconds,
                 self.kb_per_s,
+                self.file_check(),
                 self.sha256
             ),
             Some(error) => {
@@ -422,7 +486,11 @@ impl RecvResult {
                     Some(file) => format!("no files written; packets kept in {file}"),
                     None => "nothing written".to_string(),
                 };
-                format!("FAILED: {}\n{frames}; {written}\n", bundle::printable(error))
+                let resend = match &self.resend {
+                    Some(code) => format!("to send only the missing part, add this to the same send command: --resend {code}\n"),
+                    None => String::new(),
+                };
+                format!("FAILED: {}\n{frames}; {written}\n{}{resend}", bundle::printable(error), self.file_check())
             }
         }
     }
@@ -539,11 +607,15 @@ fn what_next(receiver: &Receiver, resume: bool) -> String {
     }
 }
 
-fn what_if_stopped(receiver: &Receiver, resume: bool) -> Option<&'static str> {
+fn what_if_stopped(receiver: &Receiver, resume: bool) -> Option<String> {
+    let resend = receiver.resend_code().map(|code| format!("; to send only the missing part, add --resend {code} to the send command"));
     match receiver.kept_file() {
-        Some(_) => Some("stopped, no files written; run the same command again to continue"),
+        Some(_) => Some(format!(
+            "stopped, no files written; run the same command again to continue{}",
+            resend.unwrap_or_default()
+        )),
         None if receiver.stats.packets_unique > 0 && !resume => {
-            Some("stopped, nothing written; with --resume, an unfinished transfer continues on the next run")
+            Some("stopped, nothing written; with --resume, an unfinished transfer continues on the next run".to_string())
         }
         None => None,
     }
@@ -620,8 +692,8 @@ fn receive(
             receiver.take_notes().iter().for_each(|note| say(progress, note));
             let stopped = what_if_stopped(receiver, opts.resume);
             if warned != stopped {
+                source::say_when_interrupted(stopped.clone());
                 warned = stopped;
-                source::say_when_interrupted(stopped.map(str::to_string));
             }
             if let Some(progress) = progress.as_mut().filter(|progress| progress.is_due()) {
                 progress.show(receiver.snapshot(), receiver.sight);
@@ -642,14 +714,14 @@ fn receive(
             }
             Ended::Timeout => {
                 let failed = RecvResult::failed(opts, label, stats, timeout(format!("{refused}{next}")), 3);
-                return Ok(failed.keeping(receiver.kept_file()));
+                return Ok(failed.unfinished(receiver));
             }
             Ended::SourceEnded | Ended::Stopped => {
                 let error = format!(
                     "incomplete: source ended with {} of {} packets{refused}{next}",
                     stats.packets_unique, stats.packets_needed
                 );
-                return Ok(RecvResult::failed(opts, label, stats, error, 2).keeping(receiver.kept_file()));
+                return Ok(RecvResult::failed(opts, label, stats, error, 2).unfinished(receiver));
             }
         };
 
@@ -676,6 +748,7 @@ fn receive(
                 return Ok(RecvResult::failed(opts, label, stats, explain(&error), 1).keeping(receiver.kept_file()));
             }
         };
+        let files = receiver.files();
         receiver.forget_kept();
         let fresh = stats.packets_needed.saturating_sub(stats.packets_resumed) as f64 / stats.packets_needed.max(1) as f64;
         return Ok(RecvResult {
@@ -692,8 +765,12 @@ fn receive(
             kb_per_s: if seconds > 0.0 { fresh * payload.len() as f64 / 1024.0 / seconds } else { 0.0 },
             source: label,
             kept: None,
+            resend: None,
+            files: vec![],
+            progress: vec![],
             exit_code: 0,
-        });
+        }
+        .listing(files));
     }
 }
 
@@ -757,7 +834,7 @@ mod tests {
         damaged[40] ^= 0xFF;
         assert_eq!(receiver.feed_bytes(&damaged), (false, None));
         assert!(receiver.feed_bytes(&good).0);
-        assert_eq!(receiver.stats.codes_rejected, 3);
+        assert_eq!((receiver.stats.codes_rejected, receiver.stats.codes_damaged), (3, 1));
         assert_eq!(receiver.stats.packets_unique, 1);
     }
 
@@ -1112,6 +1189,9 @@ mod tests {
             kb_per_s: 0.0,
             source: "test".into(),
             kept: None,
+            resend: None,
+            files: vec![],
+            progress: vec![],
             exit_code: 0,
         };
         let text = result.render();
@@ -1212,6 +1292,27 @@ mod tests {
         let result = (0..fresh.frames_needed() + 2).find_map(|_| receiver.feed_bytes(&fresh.next_frame_bytes()).1);
         assert_eq!(result.unwrap(), data);
         assert_eq!(receiver.stats.packets_resumed, had - 1);
+    }
+
+    #[test]
+    fn the_resend_code_covers_exactly_what_is_missing() {
+        let work = tempfile::TempDir::new().unwrap();
+        let data = listed(&[20_000, 20_000, 20_000]);
+        let mut maker = FrameMaker::new(&data, 20, EcLevel::L).unwrap();
+        let mut receiver = Receiver::new();
+        assert!(receiver.resend_code().is_none());
+        receiver.feed_bytes(&maker.next_frame_bytes());
+        receiver.feed_bytes(&maker.next_frame_bytes());
+        assert!(receiver.resend_code().is_none(), "without kept packets a partial resend cannot finish");
+
+        let mut receiver = Receiver::new().keeping_packets_in(Some(work.path().to_path_buf()));
+        for _ in 0..10 {
+            receiver.feed_bytes(&maker.next_frame_bytes());
+        }
+        let code = receiver.resend_code().unwrap();
+        assert_eq!(code.transfer_id, protocol::transfer_id(&data));
+        assert_eq!((code.symbol_size, code.next_repair), (832, 0));
+        assert_eq!(code.missing as u64, maker.frames_needed() - 10);
     }
 
     #[test]

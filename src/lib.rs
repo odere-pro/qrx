@@ -6,6 +6,7 @@ pub mod protocol;
 pub mod recv;
 pub mod selftest;
 pub mod render;
+pub mod resend;
 pub mod resume;
 pub mod send;
 pub mod sim;

@@ -1139,6 +1139,7 @@ fn a_stopped_transfer_continues_on_the_next_run() {
     let (code, said) = stop_after(&camera, &out, &["--resume"], &ready);
     assert_eq!(code, Some(130), "{said}");
     assert!(said.contains("run the same command again to continue"), "{said}");
+    assert!(said.contains(&format!("add --resend {:08x}-832-", qrx::protocol::transfer_id(&payload))), "{said}");
     assert_eq!(kept().unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(names_in(&out).len(), 1, "only the kept packets may be there");
 
@@ -1211,5 +1212,130 @@ fn a_damaged_resume_file_costs_only_the_damaged_packets() {
     let report = json(&run(&mut camera.recv(&out, "camera:2", &["--resume", "--json"])));
     assert_eq!(report["packets_resumed"], 28, "{report}");
     assert_eq!(names_in(&out), ["archives"]);
+    run(qrx().arg("verify").arg(&sample).arg(out.join("archives")));
+}
+
+fn dump(input: &Path, frames: &Path, extra: &[&str]) -> Output {
+    qrx().arg("send").arg(input).arg("--frames-out").arg(frames).args(["--px", "3"]).args(extra).output().unwrap()
+}
+
+#[test]
+fn only_the_missing_part_is_sent_again() {
+    let sample = samples().join("archives");
+    let work = TempDir::new().unwrap();
+    let folder = |name: &str| work.path().join(name);
+    let out = folder("out");
+    assert!(dump(&sample, &folder("first"), &["--overhead", "1.2"]).status.success());
+    run(qrx().arg("sim").arg(folder("first")).arg(folder("seen")).args(["--drop", "0.4"]));
+
+    let stopped = recv_images(&folder("seen"), &out, &["--resume"]);
+    assert_eq!(stopped.status.code(), Some(2));
+    let report = json(&stopped);
+    let files = report["files"].as_array().unwrap();
+    assert!(files.iter().any(|file| file["state"] == "partial" || file["state"] == "missing"), "{report}");
+    let missing = report["packets_needed"].as_u64().unwrap() - report["packets_unique"].as_u64().unwrap();
+    let code = report["resend"].as_str().unwrap().to_string();
+
+    assert!(dump(&sample, &folder("again"), &["--resend", &code, "--overhead", "1.0"]).status.success());
+    let sent = names_in(&folder("again")).len() as u64;
+    assert!((missing..=missing + 3).contains(&sent), "{sent} frames for {missing} missing packets");
+    let done = json(&recv_images(&folder("again"), &out, &["--resume"]));
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["files"].as_array().unwrap().len(), files.len());
+    assert!(done["files"].as_array().unwrap().iter().all(|file| file["state"] == "received"), "{done}");
+    assert!(done["resend"].is_null());
+    assert_eq!(names_in(&out), ["archives"]);
+    run(qrx().arg("verify").arg(&sample).arg(out.join("archives")));
+}
+
+#[test]
+fn an_unfinished_transfer_names_its_files_and_the_way_on() {
+    let sample = samples().join("archives");
+    let work = TempDir::new().unwrap();
+    let (frames, out) = (work.path().join("frames"), work.path().join("out"));
+    assert!(dump(&sample, &frames, &["--max-frames", "30"]).status.success());
+    let receive = |extra: &[&str]| {
+        let output = qrx().args(["recv", "--source"]).arg(format!("images:{}", frames.display())).arg("-o").arg(&out).args(extra).output();
+        let output = output.unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let said = receive(&[]);
+    assert!(said.contains("files complete; still missing or in part:\n") && said.contains("  archives/"), "{said}");
+    assert!(!said.contains("--resend"), "a partial resend needs the kept packets: {said}");
+    assert!(receive(&["--resume"]).contains("add this to the same send command: --resend "));
+}
+
+#[test]
+fn a_resend_code_of_another_transfer_is_refused() {
+    let work = TempDir::new().unwrap();
+    let frames = work.path().join("frames");
+    let sample = samples().join("archives");
+    let id = qrx::protocol::transfer_id(&payload_of(&sample));
+    for (input, code, extra, reason) in [
+        ("docs", format!("{id:08x}-832-5-0"), &[][..], "belongs to another transfer"),
+        ("archives", format!("{id:08x}-832-500-0"), &[], "more packets than the transfer has"),
+        ("archives", format!("{id:08x}-832-5-0"), &["--qr-version", "10"], "version 20, not 10"),
+        ("archives", format!("{id:08x}-832-5"), &[], "four parts"),
+    ] {
+        let output = dump(&samples().join(input), &frames, &[&["--resend", &code], extra].concat());
+        assert_eq!(output.status.code(), Some(1));
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(reason), "{said}");
+        assert!(!frames.exists() || names_in(&frames).is_empty());
+    }
+}
+
+#[test]
+fn the_sender_says_which_files_it_has_shown() {
+    let send = |extra: &str| {
+        let sample = samples().join("archives");
+        in_terminal(&format!("'{}' send '{}' --qr-version 20 --fps 120 {extra}", env!("CARGO_BIN_EXE_qrx"), sample.display()), 120, 60)
+    };
+    let (Some((0, short)), Some((0, full))) = (send("--max-frames 30"), send("--max-frames 70")) else {
+        eprintln!("SKIPPED the_sender_says_which_files_it_has_shown: no usable `script` command for a pseudo-terminal");
+        return;
+    };
+    assert!(short.contains("% | 0 of ") && short.contains(" s left | q quits"), "{short}");
+    let after = short.rsplit("\x1b[?1049l").next().unwrap();
+    assert!(after.contains("stopped early: ") && after.contains("  archives/"), "{after}");
+    assert!(full.contains("files shown | repair frames follow (1."), "{full}");
+    assert!(full.rsplit("\x1b[?1049l").next().unwrap().contains("files shown in full"), "{full}");
+}
+
+#[test]
+fn corrupted_frames_are_dropped_and_a_resend_repairs_them() {
+    let sample = samples().join("archives");
+    let work = TempDir::new().unwrap();
+    let folder = |name: &str| work.path().join(name);
+    let (seen, out) = (folder("seen"), folder("out"));
+    let payload = payload_of(&sample);
+    let mut maker = qrx::send::FrameMaker::new(&payload, 20, qrcode::EcLevel::L).unwrap();
+    fs::create_dir(&seen).unwrap();
+    let needed = maker.frames_needed();
+    for number in 0..needed {
+        let mut bytes = maker.next_frame_bytes();
+        if number % 6 == 5 {
+            bytes[100] ^= 0xFF;
+        }
+        let code = qrx::render::encode_qr(&bytes, 20, qrcode::EcLevel::L).unwrap();
+        qrx::render::to_image(&code, 3, qrx::render::QUIET).save(seen.join(format!("frame-{number:06}.png"))).unwrap();
+    }
+    let damaged = needed / 6;
+
+    let stopped = recv_images(&seen, &out, &["--resume"]);
+    assert_eq!(stopped.status.code(), Some(2));
+    let report = json(&stopped);
+    assert_eq!(report["codes_damaged"], damaged, "{report}");
+    assert_eq!(report["packets_unique"], needed - damaged, "{report}");
+    assert!(report["files"].as_array().unwrap().iter().any(|file| file["state"] == "partial"), "{report}");
+    assert!(names_in(&out).iter().all(|name| name.starts_with(".qrx-resume-")), "nothing damaged may be written");
+
+    let code = report["resend"].as_str().unwrap();
+    assert!(dump(&sample, &folder("again"), &["--resend", code, "--overhead", "1.0"]).status.success());
+    assert!((names_in(&folder("again")).len() as u64) < needed / 2);
+    let done = json(&recv_images(&folder("again"), &out, &["--resume"]));
+    let (meta, _) = qrx::protocol::unwrap(&payload, qrx::protocol::MAX_BUNDLE_BYTES).unwrap();
+    assert_eq!(done["sha256"], meta.sha256, "{done}");
     run(qrx().arg("verify").arg(&sample).arg(out.join("archives")));
 }

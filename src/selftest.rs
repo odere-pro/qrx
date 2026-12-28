@@ -343,6 +343,7 @@ mod tests {
             frames_seen: 400,
             frames_decoded: 380,
             codes_rejected: 0,
+            codes_damaged: 0,
             packets_unique: 96,
             packets_needed: 96,
             packets_resumed: 0,
@@ -427,6 +428,7 @@ mod tests {
             overhead: 1.3,
             px: 4,
             max_frames: None,
+            resend: None,
         };
         let opts = |send| SelfTestOpts { send, source: None, timeout: None, keep: None, json: true };
         let err = run(&opts(send(vec![PathBuf::from("-")], 10.0))).unwrap_err().to_string();
