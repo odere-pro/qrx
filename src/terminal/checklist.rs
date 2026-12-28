@@ -94,6 +94,8 @@ impl Checklist {
             KeyCode::Down | KeyCode::Char('j') => self.at = (self.at + 1).min(last),
             KeyCode::PageUp => self.at = self.at.saturating_sub(10),
             KeyCode::PageDown => self.at = (self.at + 10).min(last),
+            KeyCode::Home => self.at = 0,
+            KeyCode::End => self.at = last,
             KeyCode::Char(' ') => self.toggle(),
             KeyCode::Char('a') => self.toggle_new(),
             KeyCode::Enter => return Some(self.choice()),

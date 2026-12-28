@@ -79,7 +79,7 @@ impl QrDecoder for ZxingDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{QUIET, capacity, encode_qr, to_image};
+    use crate::render::{QUIET, capacity, encode_qr, side_by_side, to_image};
     use image::{Luma, imageops};
     use qrcode::EcLevel;
 
@@ -94,6 +94,21 @@ mod tests {
         let qr = encode_qr(&data, 12, EcLevel::L).unwrap();
         let image = to_image(&qr, 4, QUIET);
         assert_eq!(decode_one(&image).expect("decodes"), data);
+    }
+
+    #[test]
+    fn both_codes_are_read_if_the_line_spacing_stretches_them() {
+        let bytes = |length: usize, seed: usize| (0..length).map(|i| (((i + seed) * 157) >> 3) as u8).collect::<Vec<u8>>();
+        let large = bytes(capacity(10, EcLevel::L).unwrap(), 1);
+        let small = bytes(capacity(5, EcLevel::M).unwrap(), 900);
+        let codes = [encode_qr(&large, 10, EcLevel::L).unwrap(), encode_qr(&small, 5, EcLevel::M).unwrap()];
+        let screen = side_by_side(Some(&codes[0]), &codes[1], 4);
+        for percent in [100, 125, 145, 160] {
+            let high = screen.height() * percent / 100;
+            let stretched = imageops::resize(&screen, screen.width(), high, imageops::FilterType::Triangle);
+            let found = ZxingDecoder.decode(&imageops::blur(&stretched, 1.2));
+            assert!(found.contains(&large) && found.contains(&small), "{percent}%: {} codes", found.len());
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ The user runs every step in Terminal or iTerm. You read the output. The full pro
    qrx -o ~/qrx-link-1 --save-picture ~/qrx-link-1.png
    ```
 
-3. Ask which of the three lines have a tick on each screen, and for the text below them.
+3. Ask which of the three lines have a tick on each screen, and for the text below them. Ask also for the line above the keys: it counts the pictures and the codes that the camera read.
 
 | Lines with a tick | Meaning | Next step |
 |---|---|---|
@@ -71,7 +71,8 @@ Ask the user to check what else is in view before they share it. Open only the p
 | A code that is not sharp | Change the distance until it is sharp |
 | A small or cut code | Move closer, or turn the laptop |
 | A reflection on the code | Change the angle or the light |
-| Lines through the code | Set the line spacing of the terminal to 1.0 |
+| Gaps between the lines of the code | Set the line spacing of the terminal to 1.0 |
+| A code that is taller than wide, without gaps | Nothing. The decoder reads it |
 | A sharp and complete code | Nothing. The fault is in the decoder: keep the picture and use it as a test case |
 
 Change one thing in each run. After 3 runs with no progress, stop and tell the user what you know and what is still open.

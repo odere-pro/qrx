@@ -107,6 +107,10 @@ impl Pane {
         found.map(|(listed, _)| listed.path.clone()).collect()
     }
 
+    pub fn waits_for_choice(&self) -> bool {
+        !self.is_over && !self.statuses.is_empty() && self.count(FileStatus::Offered) == self.statuses.len()
+    }
+
     fn end(&mut self) {
         for open in self.statuses.iter_mut().filter(|status| is_open(**status)) {
             *open = FileStatus::Unfinished;
@@ -198,6 +202,7 @@ pub struct Session {
     stopped_here: bool,
     left_early: bool,
     peer_is_gone: bool,
+    was_linked: bool,
 }
 
 impl Session {
@@ -226,6 +231,7 @@ impl Session {
             stopped_here: false,
             left_early: false,
             peer_is_gone: false,
+            was_linked: false,
         }
     }
 
@@ -277,6 +283,7 @@ impl Session {
             self.handle(event)?;
         }
         self.refresh();
+        self.was_linked |= self.is_linked();
         Ok(())
     }
 
@@ -510,6 +517,15 @@ impl Session {
 
     pub fn sight(&self) -> Sight {
         self.link.sight()
+    }
+
+    pub fn is_linked(&self) -> bool {
+        let sight = self.sight();
+        sight.reads_system && sight.is_seen
+    }
+
+    pub fn was_linked(&self) -> bool {
+        self.was_linked
     }
 
     pub fn counts(&self) -> Counts {

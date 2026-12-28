@@ -31,6 +31,8 @@ This table can be old. Check `git log` and the code before you repeat it.
 - `board::smallest_window` gives the size: 104 x 32 for version 10, and 124 x 42 for version 15.
 - New files are ticked. The same files show "already here". Different files show "replace?" and are not ticked.
 - A pause and a stop act on both sides.
+- "in progress" is shown only while the two sides are linked. Before that, the first line says "waiting for the other laptop".
+- Every file list scrolls, and the line above the keys has the statistics.
 - To see both screens without a camera, run `QRX_SHOW=1 cargo test --test app`. Then read `qrx-screens.txt` in the temporary folder.
 
 ## Finish a change

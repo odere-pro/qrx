@@ -76,6 +76,20 @@ Each screen shows two codes. The large **data code** carries the file list, the 
 4. Watch the status of each file on both screens.
 5. Send more, in one or in both directions, or press `q`.
 
+The first line of text says what happens now:
+
+| Text | Meaning |
+|---|---|
+| `waiting for the other laptop` | The two sides are not linked yet, so nothing is sent |
+| `connected` | The two sides are linked, and no transfer runs |
+| `the other side left, waiting for it` | The other person quit the app. Start it there again to continue |
+| `connected, the other side chooses` | The other person has not accepted the list yet |
+| `choose the files to save` | You have not accepted the list yet |
+| `in progress`, `paused`, `finished`, `stopped`, `error` | The state of the transfer |
+| `connection lost, trying again` | The codes were not read for 3 seconds. The transfer continues when they are |
+
+The line above the keys shows the time, the files and bytes that are done, the speed, the time left, and what the camera reads. A narrow window shows only the first parts.
+
 To offer files at once, name them:
 
 ```bash
@@ -87,11 +101,15 @@ qrx report.pdf notes/
 | `s` | Send files |
 | `o` | Change the folder for the files that arrive, when no transfer runs |
 | Space or `p` | Pause or continue both sides |
+| Up, Down, Page Up, Page Down, Home, End | Scroll through a file list that is longer than its place on the screen |
+| `f` | Follow the file that moves again, after you scrolled |
+| Tab | Scroll the other list, when both sides send |
 | `r` | Try the camera again after an error |
 | `q`, Esc or Ctrl-C | Stop both sides during a transfer, or else quit. A second `q` quits without an answer from the other side |
 
 | Status on the sending side | Status on the receiving side | Meaning |
 |---|---|---|
+| `ready` | | The two sides are not linked yet |
 | `offered` | `offered` | The other side has not chosen yet |
 | `waiting` | `waiting` | The file comes later |
 | `sending` | `receiving` | The file is in the current batch |
@@ -116,7 +134,7 @@ qrx report.pdf notes/
 
 Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side stopped first, `130` you stopped a transfer.
 
-- **Window:** version 10 needs 104 x 32 characters, and version 15 needs 124 x 42. A smaller window shows the size that it needs. With version 10 and 37 rows or more, the file lists get the full width below the codes.
+- **Window:** version 10 needs 104 x 32 characters, and version 15 needs 124 x 42. A smaller window shows the size that it needs. With version 10 and 38 rows or more, the file lists get the full width below the codes.
 - **After a break:** run the same command again. Saved files are skipped, and the packets of an open batch are kept in the output folder until the transfer ends.
 - **Speed:** version 10 at 5 codes each second gives at most 1.2 KB/s in each direction. If both sides read well, try `--qr-version 15 --fps 10`, which gives 4.8 KB/s.
 - **Scripts:** the app needs a terminal. Without one, `qrx` prints the help text and gives exit code `1`.
@@ -427,7 +445,7 @@ It prints the transfer rate and `PASS` or `FAIL`.
 
 ## Tuning
 
-- **Terminal**: line spacing must be 1.0, or gaps cut through the code. A smaller font fits a larger QR version.
+- **Terminal**: the code must have no gaps between its lines. If you see gaps, set the line spacing to 1.0. A taller code without gaps is read as well as a square one. A smaller font fits a larger QR version.
 - **Start low**: `--qr-version 15 --fps 8`. Raise one at a time while the receiver's "decoded" count keeps up with "frames".
 - **Frame rate**: a 30 fps camera reads up to about 15 fps reliably. Above that some frames are missed, which costs time but never correctness.
 - **Camera**: fill the picture with the code, keep it in focus, avoid glare. Raise screen brightness.

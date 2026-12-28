@@ -44,7 +44,7 @@ make check
 
 Terminal settings on the sending side:
 
-- **Line spacing 1.0.** Anything larger leaves gaps through the code.
+- **No gaps between the lines of the code.** If you see gaps, set the line spacing to 1.0. A code that is only taller than wide is not a problem.
 - **Dark or light theme, either works.** The code is drawn in fixed black on white.
 - **Window size sets the code size.** A smaller font or a larger window fits a larger QR version.
 
@@ -73,7 +73,7 @@ On a new clone, run `make samples` once. Git does not store the empty folder in 
 This is the test of the two-way app. It also shows if each camera can read the other screen.
 
 1. Install the same commit on both laptops with `make install`.
-2. In Terminal or iTerm, set the line spacing to 1.0. Make the window at least 104 x 32 characters.
+2. In Terminal or iTerm, make the window at least 104 x 32 characters. If you see gaps between the lines of a code, set the line spacing to 1.0.
 3. Put the laptops face to face. Both codes of a screen must be in the picture of the other camera.
 4. On both laptops, run:
 
@@ -454,7 +454,6 @@ These messages come from the two-way app:
 | `Point this camera at the other screen. No code in N pictures.` | The camera works, but it finds no code | Turn the laptops face to face. Check that the right camera is in use, or pass `--camera N`. |
 | `Turn this screen to the other camera.` | This side reads the other one, but not the reverse | Turn this laptop, or raise the brightness of its screen. |
 | `The small code is read, the large code is not.` | The data code is too dense or too small | Move the laptops closer, or use a lower `--qr-version`. |
-| `The codes are stretched.` | The line spacing of the terminal is not 1.0 | Set the line height to 100% in iTerm, or the line spacing to 1.0 in Terminal. |
 | `The other side runs another qrx version or qrx send.` | The builds are different, or the other side runs a one-way command | Run `qrx` from the same commit on both sides. |
 | `camera: no picture` | macOS holds the camera back, or another app uses it | Read the message below it. Correct the cause and press `r`. |
 | `N different files are here already and were kept` | `--yes` never replaces a file | Run without `--yes` and tick the files, or use another folder. |

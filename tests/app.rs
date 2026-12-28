@@ -235,6 +235,42 @@ fn keep(laptop: &mut Laptop) -> TempDir {
 }
 
 #[test]
+fn a_long_list_is_scrolled_before_the_link_and_a_lost_link_is_shown() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    fs::create_dir(work.path().join("many")).unwrap();
+    for index in 1..200 {
+        fs::write(work.path().join(format!("many/f{index:03}")), "text").unwrap();
+    }
+    let mut left = desk.laptop_in(work, true, (COLS, ROWS), &["many"]);
+    left.sees("waiting for the other laptop");
+    left.sees("ready     200 entries, 796 B");
+    left.sees("sent 0 of 200, 0 B of 796 B");
+    left.sees("ready  many/f001 (4 B)");
+    left.press("\x1b[F");
+    left.sees("-200 of 200 | Ready to send 200 entries");
+    left.sees("ready  many/f199 (4 B)");
+    left.press("\x1b[H\x1b[B\x1b[B");
+    left.sees("3-14 of 200 | Ready");
+    left.press("\x1b[6~\x1b[6~");
+    left.sees("27-38 of 200 | Ready");
+    left.press("f");
+    left.sees("1-12 of 200 | Ready");
+    assert!(!left.screen().contains("in progress"), "{}", left.screen());
+
+    let mut right = desk.laptop(false, (COLS, ROWS), &[]);
+    right.sees("choose the files to save");
+    right.sees("| line 1 of 200");
+    left.sees("connected, the other side chooses");
+    left.sees("offered  many/f001 (4 B)");
+    right.child.kill().unwrap();
+    fs::remove_file(desk.room.path().join("right.pgm")).unwrap();
+    left.sees("connection lost, trying again");
+    left.press("qq");
+    assert_eq!(left.end().0, 130);
+}
+
+#[test]
 fn a_person_links_sends_chooses_pauses_and_quits() {
     let Some(desk) = Desk::new() else { return };
     let work = TempDir::new().unwrap();
@@ -245,7 +281,7 @@ fn a_person_links_sends_chooses_pauses_and_quits() {
     fs::write(work.path().join("my docs/secret.txt"), "not for you").unwrap();
     let mut left = desk.laptop_in(work, true, (COLS, ROWS), &[]);
     left.sees("Point this camera at the other screen.");
-    left.sees("not started");
+    left.sees("waiting for the other laptop");
     let mut right = desk.laptop(false, (COLS, ROWS), &[]);
     for side in [&left, &right] {
         side.sees("✓ this camera reads the other screen");
