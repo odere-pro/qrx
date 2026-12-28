@@ -3,17 +3,19 @@ use image::GrayImage;
 use serde::Serialize;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::bundle::{self, AlreadyExists};
+use crate::control::{Controls, Keyboard, State};
 use crate::decode::{QrDecoder, Sight, ZxingDecoder};
 use crate::fountain::{Assembler, Push};
+use crate::picker::{self, Choice};
 use crate::progress::{self, FileProgress, Progress, Snapshot};
 use crate::protocol::{self, DEFAULT_MAX_BYTES, Damaged, FRAME_OVERHEAD, Frame, FrameError, Meta, OTI_LEN};
 use crate::resend::ResendCode;
 use crate::resume::{self, PacketFile};
-use crate::source::{self, FrameSource, SourceSpec};
+use crate::source::{self, FrameSource, KeepingPicture, SourceSpec};
 
 const SWITCH_AFTER: u32 = 15;
 const MAX_SESSIONS: usize = 4;
@@ -21,15 +23,18 @@ const LONGEST_SECS: f64 = 1e9;
 const KEPT_ROOM: u64 = 1024;
 const MOST_UNSAVED: usize = 64;
 const MOST_DAMAGED: u32 = 3;
+const PAUSE_TICK: Duration = Duration::from_millis(50);
+const STOPPED: u8 = 130;
 
 pub struct RecvOpts {
     pub out: PathBuf,
-    pub source: SourceSpec,
+    pub source: Option<SourceSpec>,
     pub timeout: Option<f64>,
     pub json: bool,
     pub max_bytes: u64,
     pub force: bool,
     pub resume: bool,
+    pub picture: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -148,7 +153,7 @@ impl Receiver {
     }
 
     fn stop_keeping(&mut self, error: &Error) {
-        self.notes.push(format!("{}; going on without --resume", bundle::printable(&format!("{error:#}"))));
+        self.notes.push(format!("{}; going on without keeping packets", bundle::printable(&format!("{error:#}"))));
         self.keep_in = None;
     }
 
@@ -387,6 +392,7 @@ impl From<&FileProgress> for FileReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct RecvResult {
     pub ok: bool,
+    pub state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub out: String,
@@ -410,12 +416,15 @@ pub struct RecvResult {
     pub progress: Vec<FileProgress>,
     #[serde(skip)]
     pub exit_code: u8,
+    #[serde(skip)]
+    pub in_the_way: bool,
 }
 
 impl RecvResult {
     fn failed(opts: &RecvOpts, label: String, stats: RecvStats, error: String, exit_code: u8) -> Self {
         RecvResult {
             ok: false,
+            state: if exit_code == STOPPED { State::Stopped } else { State::Error },
             error: Some(error),
             out: opts.out.display().to_string(),
             roots: vec![],
@@ -432,7 +441,13 @@ impl RecvResult {
             files: vec![],
             progress: vec![],
             exit_code,
+            in_the_way: false,
         }
+    }
+
+    fn refused(opts: &RecvOpts, label: String, stats: RecvStats, error: &Error, receiver: &Receiver) -> Self {
+        let in_the_way = error.downcast_ref::<AlreadyExists>().is_some();
+        RecvResult { in_the_way, ..Self::failed(opts, label, stats, explain(error), 1) }.keeping(receiver.kept_file())
     }
 
     fn unfinished(self, receiver: &Receiver) -> Self {
@@ -490,7 +505,8 @@ impl RecvResult {
                     Some(code) => format!("to send only the missing part, add this to the same send command: --resend {code}\n"),
                     None => String::new(),
                 };
-                format!("FAILED: {}\n{frames}; {written}\n{}{resend}", bundle::printable(error), self.file_check())
+                let failed = if self.state == State::Stopped { "STOPPED" } else { "FAILED" };
+                format!("{failed}: {}\n{frames}; {written}\n{}{resend}", bundle::printable(error), self.file_check())
             }
         }
     }
@@ -533,13 +549,14 @@ pub fn collect(
     accept: &dyn Fn(&Meta) -> Result<()>,
     after_frame: &mut dyn FnMut(&mut Receiver) -> bool,
 ) -> Result<Collected> {
-    collect_into(&mut Receiver::with_limit(max_bytes), frames, deadline, accept, after_frame)
+    collect_into(&mut Receiver::with_limit(max_bytes), frames, deadline, &Controls::default(), accept, after_frame)
 }
 
 fn collect_into(
     receiver: &mut Receiver,
     frames: &mut dyn FrameSource,
     deadline: Option<Instant>,
+    controls: &Controls,
     accept: &dyn Fn(&Meta) -> Result<()>,
     after_frame: &mut dyn FnMut(&mut Receiver) -> bool,
 ) -> Result<Collected> {
@@ -549,12 +566,22 @@ fn collect_into(
     let mut previewed: Option<u32> = None;
     let overdue = || deadline.is_some_and(|d| Instant::now() >= d);
     let _watchdog = deadline.and_then(|d| frames.stopper().map(|stop| stop_at(d, stop)));
+    controls.reading_from(frames.stopper());
     let mut ended = loop {
+        if controls.stopped() {
+            break Ended::Stopped;
+        }
         if overdue() {
             break Ended::Timeout;
         }
+        if controls.paused() && !frames.is_live() {
+            std::thread::sleep(PAUSE_TICK);
+            continue;
+        }
         let began = Instant::now();
         let image = match frames.next_frame() {
+            Ok(_) | Err(_) if controls.stopped() => break Ended::Stopped,
+            Ok(Some(_)) if controls.paused() => continue,
             Ok(Some(image)) => image,
             Ok(None) | Err(_) if overdue() => break Ended::Timeout,
             Ok(None) => break Ended::SourceEnded,
@@ -599,7 +626,7 @@ fn what_next(receiver: &Receiver, resume: bool) -> String {
     if receiver.kept_file().is_some() {
         "; run the same command again to continue".to_string()
     } else if receiver.stats.packets_unique > 0 && !resume {
-        "; with --resume, an unfinished transfer continues on the next run".to_string()
+        "; without --no-resume, an unfinished transfer continues on the next run".to_string()
     } else if receiver.stats.frames_decoded == 0 && receiver.stats.frames_seen > 0 && receiver.stats.refused.is_none() {
         format!("; {}", receiver.best_sight.describe())
     } else {
@@ -607,17 +634,19 @@ fn what_next(receiver: &Receiver, resume: bool) -> String {
     }
 }
 
-fn what_if_stopped(receiver: &Receiver, resume: bool) -> Option<String> {
+const STOPPED_EARLY: &str = "stopped, nothing written";
+
+fn what_if_stopped(receiver: &Receiver, resume: bool) -> String {
     let resend = receiver.resend_code().map(|code| format!("; to send only the missing part, add --resend {code} to the send command"));
     match receiver.kept_file() {
-        Some(_) => Some(format!(
+        Some(_) => format!(
             "stopped, no files written; run the same command again to continue{}",
             resend.unwrap_or_default()
-        )),
+        ),
         None if receiver.stats.packets_unique > 0 && !resume => {
-            Some("stopped, nothing written; with --resume, an unfinished transfer continues on the next run".to_string())
+            "stopped, nothing written; without --no-resume, an unfinished transfer continues on the next run".to_string()
         }
-        None => None,
+        None => STOPPED_EARLY.to_string(),
     }
 }
 
@@ -631,51 +660,115 @@ fn announce(spec: &SourceSpec) -> Option<String> {
     }
 }
 
+enum Chosen {
+    Source(SourceSpec),
+    Stopped,
+    TimedOut,
+}
+
+fn choose_source(opts: &RecvOpts, deadline: Option<Instant>, interactive: bool) -> Result<Chosen> {
+    if let Some(source) = &opts.source {
+        return Ok(Chosen::Source(source.clone()));
+    }
+    let cameras = if interactive { source::camera::list().map(|listing| source::camera::choices(&listing)) } else { Ok(vec![]) };
+    let cameras = cameras.unwrap_or_default();
+    let names: Vec<String> = cameras.iter().map(|(index, name)| format!("{name} (camera:{index})")).collect();
+    let title = format!("{} | choose a camera", State::NotStarted.label());
+    let picked = if cameras.len() > 1 { picker::choose(&title, &names, deadline)? } else { None };
+    let index = match picked {
+        Some(Choice::Stopped) => return Ok(Chosen::Stopped),
+        Some(Choice::TimedOut) => return Ok(Chosen::TimedOut),
+        Some(Choice::Item(place)) => cameras[place].0,
+        None => cameras.first().map_or(0, |(index, _)| *index),
+    };
+    if let Some((_, name)) = cameras.iter().find(|(camera, _)| *camera == index) {
+        eprintln!("using camera {index}, {}", bundle::printable(name));
+    }
+    Ok(Chosen::Source(SourceSpec::Camera(index)))
+}
+
 pub fn run(opts: &RecvOpts) -> Result<RecvResult> {
     let started = Instant::now();
     let deadline = opts.timeout.map(|secs| deadline_after(started, secs));
     source::handle_interrupts();
+    source::say_when_interrupted(Some(STOPPED_EARLY.to_string()));
     bundle::check_writable(&opts.out)?;
-    let print = |line: &str| {
-        if !opts.json {
-            eprintln!("{line}");
-        }
-    };
-    if let Some(line) = announce(&opts.source) {
-        print(&line);
-    }
+    opts.picture.as_deref().map_or(Ok(()), source::check_picture_path)?;
     let timeout = |detail: String| format!("timeout after {} s{detail}", opts.timeout.unwrap_or(0.0));
-    let mut frames = match source::open(&opts.source, deadline, &print) {
-        Ok(frames) => frames,
-        Err(error) if deadline.is_some_and(|d| Instant::now() >= d) => {
-            let (label, why) = (opts.source.to_string(), timeout(format!(": {error:#}")));
-            return Ok(RecvResult::failed(opts, label, RecvStats::default(), why, 3));
-        }
-        Err(error) => return Err(error),
+    let interactive = !opts.json && std::io::stderr().is_terminal();
+    let without_source = |error: String, exit_code: u8| {
+        Ok(RecvResult::failed(opts, "camera".to_string(), RecvStats::default(), error, exit_code))
     };
-    let label = frames.label();
-    let mut progress = (!opts.json && std::io::stderr().is_terminal()).then(|| {
-        eprintln!("receiving from {label}; Ctrl-C to stop");
-        Progress::start(started)
-    });
+    let source = match choose_source(opts, deadline, interactive)? {
+        Chosen::Source(source) => source,
+        Chosen::Stopped => return without_source("stopped before a camera was chosen".to_string(), STOPPED),
+        Chosen::TimedOut => return without_source(timeout(": no camera was chosen".to_string()), 3),
+    };
+    if let Some(line) = announce(&source).filter(|_| !opts.json) {
+        eprintln!("{line}");
+    }
+    let controls = Arc::new(Controls::default());
+    let mut progress = interactive.then(|| Progress::start(started));
+    let keyboard = progress.as_ref().and_then(|progress| Keyboard::start(Arc::clone(&controls), progress.on_pause()));
+    if let Some(progress) = progress.as_ref().filter(|_| keyboard.is_some()) {
+        progress.show_keys();
+    }
     let mut receiver =
         Receiver::with_limit(opts.max_bytes).keeping_packets_in(opts.resume.then(|| opts.out.clone()));
-    let result = receive(opts, frames.as_mut(), deadline, &mut receiver, &mut progress, label, &timeout);
+    let result = open_and_receive(opts, &source, deadline, &controls, &mut receiver, &mut progress, &timeout);
+    if let Some(progress) = &progress {
+        progress.finish(result.as_ref().map_or(State::Error, |result| result.state));
+    }
+    drop(keyboard);
     drop(progress);
     receiver.take_notes().iter().for_each(|note| eprintln!("{note}"));
     source::say_when_interrupted(None);
     result
 }
 
+fn open_and_receive(
+    opts: &RecvOpts,
+    source: &SourceSpec,
+    deadline: Option<Instant>,
+    controls: &Controls,
+    receiver: &mut Receiver,
+    progress: &mut Option<Progress>,
+    timeout: &dyn Fn(String) -> String,
+) -> Result<RecvResult> {
+    let say = |line: &str| match &*progress {
+        Some(progress) => progress.say(line),
+        None if !opts.json => eprintln!("{line}"),
+        None => {}
+    };
+    let mut frames = match source::open(source, deadline, &say) {
+        Ok(frames) => frames,
+        Err(error) if deadline.is_some_and(|d| Instant::now() >= d) => {
+            let (label, why) = (source.to_string(), timeout(format!(": {error:#}")));
+            return Ok(RecvResult::failed(opts, label, RecvStats::default(), why, 3));
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(path) = &opts.picture {
+        frames = Box::new(KeepingPicture::new(frames, path));
+        say(&format!("keeping one camera picture in {}", path.display()));
+    }
+    if let Some(progress) = &*progress {
+        progress.say(&format!("receiving from {}", frames.label()));
+        progress.opened();
+    }
+    receive(opts, frames.as_mut(), deadline, controls, receiver, progress, timeout)
+}
+
 fn receive(
     opts: &RecvOpts,
     frames: &mut dyn FrameSource,
     deadline: Option<Instant>,
+    controls: &Controls,
     receiver: &mut Receiver,
     progress: &mut Option<Progress>,
-    label: String,
     timeout: &dyn Fn(String) -> String,
 ) -> Result<RecvResult> {
+    let label = frames.label();
     let accept = |meta: &Meta| {
         protocol::check_size(meta, opts.max_bytes)?;
         bundle::check_room(&opts.out, meta.size)?;
@@ -686,13 +779,13 @@ fn receive(
         None => eprintln!("{line}"),
     };
     let mut damaged = 0;
-    let mut warned = None;
+    let mut warned = String::new();
     loop {
-        let Collected { ended, stats, seconds } = collect_into(receiver, frames, deadline, &accept, &mut |receiver| {
+        let Collected { ended, stats, seconds } = collect_into(receiver, frames, deadline, controls, &accept, &mut |receiver| {
             receiver.take_notes().iter().for_each(|note| say(progress, note));
             let stopped = what_if_stopped(receiver, opts.resume);
             if warned != stopped {
-                source::say_when_interrupted(stopped.clone());
+                source::say_when_interrupted(Some(stopped.clone()));
                 warned = stopped;
             }
             if let Some(progress) = progress.as_mut().filter(|progress| progress.is_due()) {
@@ -709,14 +802,17 @@ fn receive(
             Ended::Complete(payload) => payload,
             Ended::Refused(error) => {
                 receiver.forget_kept_if_new();
-                let failed = RecvResult::failed(opts, label, stats, explain(&error), 1);
-                return Ok(failed.keeping(receiver.kept_file()));
+                return Ok(RecvResult::refused(opts, label, stats, &error, receiver));
             }
             Ended::Timeout => {
                 let failed = RecvResult::failed(opts, label, stats, timeout(format!("{refused}{next}")), 3);
                 return Ok(failed.unfinished(receiver));
             }
-            Ended::SourceEnded | Ended::Stopped => {
+            Ended::Stopped => {
+                let error = format!("stopped with {} of {} packets{refused}{next}", stats.packets_unique, stats.packets_needed);
+                return Ok(RecvResult::failed(opts, label, stats, error, STOPPED).unfinished(receiver));
+            }
+            Ended::SourceEnded => {
                 let error = format!(
                     "incomplete: source ended with {} of {} packets{refused}{next}",
                     stats.packets_unique, stats.packets_needed
@@ -739,13 +835,13 @@ fn receive(
             }
             Err(error) => {
                 receiver.forget_kept_if_new();
-                return Ok(RecvResult::failed(opts, label, stats, explain(&error), 1).keeping(receiver.kept_file()));
+                return Ok(RecvResult::refused(opts, label, stats, &error, receiver));
             }
         };
         let roots = match bundle::unpack_into(&tar, &opts.out, opts.force) {
             Ok(roots) => roots,
             Err(error) => {
-                return Ok(RecvResult::failed(opts, label, stats, explain(&error), 1).keeping(receiver.kept_file()));
+                return Ok(RecvResult::refused(opts, label, stats, &error, receiver));
             }
         };
         let files = receiver.files();
@@ -753,6 +849,7 @@ fn receive(
         let fresh = stats.packets_needed.saturating_sub(stats.packets_resumed) as f64 / stats.packets_needed.max(1) as f64;
         return Ok(RecvResult {
             ok: true,
+            state: State::Finished,
             error: None,
             out: opts.out.display().to_string(),
             roots,
@@ -769,6 +866,7 @@ fn receive(
             files: vec![],
             progress: vec![],
             exit_code: 0,
+            in_the_way: false,
         }
         .listing(files));
     }
@@ -1177,6 +1275,7 @@ mod tests {
     fn result_line_escapes_names_from_the_sender() {
         let result = RecvResult {
             ok: true,
+            state: State::Finished,
             error: None,
             out: "out".into(),
             roots: vec!["evil\x1b[2J\x1b[31mname".into()],
@@ -1193,6 +1292,7 @@ mod tests {
             files: vec![],
             progress: vec![],
             exit_code: 0,
+            in_the_way: false,
         };
         let text = result.render();
         assert!(!text.contains('\x1b'), "{text:?}");
@@ -1349,15 +1449,16 @@ mod tests {
         }
         let opts = RecvOpts {
             out: out.to_path_buf(),
-            source: SourceSpec::Camera(0),
+            source: Some(SourceSpec::Camera(0)),
             timeout: None,
             json: true,
             max_bytes: DEFAULT_MAX_BYTES,
             force: false,
             resume,
+            picture: None,
         };
         let mut receiver = Receiver::new().keeping_packets_in(resume.then(|| out.to_path_buf()));
-        receive(&opts, &mut Live(reel.into_iter()), None, &mut receiver, &mut None, "live".into(), &|why| why).unwrap()
+        receive(&opts, &mut Live(reel.into_iter()), None, &Controls::default(), &mut receiver, &mut None, &|why| why).unwrap()
     }
 
     #[test]
@@ -1382,6 +1483,35 @@ mod tests {
             assert_eq!(result.exit_code, 1);
             assert!(!out.exists());
         }
+    }
+
+    #[test]
+    fn a_paused_camera_is_ignored_and_a_stop_ends_the_transfer() {
+        let data = payload(5000);
+        let mut maker = FrameMaker::new(&data, 20, EcLevel::L).unwrap();
+        let reel: Vec<QrMatrix> = (0..6).map(|_| maker.next_qr().unwrap()).collect();
+        let controls = Controls::default();
+        let mut receiver = Receiver::new();
+        let ended = collect_into(&mut receiver, &mut Live(reel.into_iter()), None, &controls, &|_| Ok(()), &mut |receiver| {
+            if receiver.stats.frames_seen == 2 {
+                controls.toggle_pause();
+            }
+            true
+        });
+        assert!(matches!(ended.unwrap().ended, Ended::SourceEnded));
+        assert_eq!(receiver.stats.frames_seen, 2, "frames that pass during a pause do not count");
+
+        let controls = Controls::default();
+        let mut receiver = Receiver::new();
+        let mut frames = Frames(FrameMaker::new(&data, 20, EcLevel::L).unwrap(), 100);
+        let ended = collect_into(&mut receiver, &mut frames, None, &controls, &|_| Ok(()), &mut |receiver| {
+            if receiver.stats.frames_seen == 3 {
+                controls.stop();
+            }
+            true
+        });
+        assert!(matches!(ended.unwrap().ended, Ended::Stopped));
+        assert_eq!(receiver.stats.packets_unique, 3);
     }
 
     #[test]

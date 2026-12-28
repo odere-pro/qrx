@@ -1,6 +1,12 @@
 pub mod bundle;
+pub mod control;
 pub mod decode;
 pub mod fountain;
+pub mod guide;
+pub mod inbox;
+pub mod link;
+pub mod offer;
+pub mod picker;
 pub mod progress;
 pub mod protocol;
 pub mod recv;

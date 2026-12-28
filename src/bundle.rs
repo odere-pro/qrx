@@ -65,7 +65,7 @@ pub fn printable(text: &str) -> String {
     out
 }
 
-fn show(path: &Path) -> String {
+pub(crate) fn show(path: &Path) -> String {
     let text = path.to_string_lossy();
     match text.char_indices().nth(SHOWN_CHARS) {
         Some((end, _)) => format!("{}...", printable(&text[..end])),
@@ -89,23 +89,23 @@ pub(crate) fn mode_of(meta: &fs::Metadata) -> u32 {
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+pub(crate) fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(unix)]
-fn make_link(target: &Path, at: &Path) -> io::Result<()> {
+pub(crate) fn make_link(target: &Path, at: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, at)
 }
 
 #[cfg(not(unix))]
-fn make_link(_target: &Path, _at: &Path) -> io::Result<()> {
+pub(crate) fn make_link(_target: &Path, _at: &Path) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "links are not supported on this system"))
 }
 
@@ -117,7 +117,7 @@ fn is_folder(path: &Path) -> bool {
     fs::symlink_metadata(path).map(|m| m.file_type().is_dir()).unwrap_or(false)
 }
 
-fn header(kind: EntryType, size: u64, mode: u32) -> Header {
+pub(crate) fn header(kind: EntryType, size: u64, mode: u32) -> Header {
     let mut header = Header::new_gnu();
     header.set_entry_type(kind);
     header.set_size(size);
@@ -128,7 +128,7 @@ fn header(kind: EntryType, size: u64, mode: u32) -> Header {
     header
 }
 
-pub fn pack(inputs: &[PathBuf]) -> Result<Bundle> {
+pub(crate) fn sources(inputs: &[PathBuf]) -> Result<Vec<(PathBuf, OsString)>> {
     if inputs.is_empty() {
         bail!("nothing to send");
     }
@@ -156,7 +156,11 @@ pub fn pack(inputs: &[PathBuf]) -> Result<Bundle> {
         add_up(&source, &mut total)?;
         sources.push((source, name));
     }
+    Ok(sources)
+}
 
+pub fn pack(inputs: &[PathBuf]) -> Result<Bundle> {
+    let sources = sources(inputs)?;
     let mut builder = Builder::new(Vec::new());
     let mut packed = Packed::default();
     let mut roots = Vec::new();
@@ -217,7 +221,7 @@ pub(crate) fn top_level_name(input: &Path) -> Result<OsString> {
         .with_context(|| format!("{} has no name to send it under", input.display()))
 }
 
-fn append_link(builder: &mut Builder<Vec<u8>>, name: &Path, target: &OsStr) -> io::Result<()> {
+pub(crate) fn append_link(builder: &mut Builder<Vec<u8>>, name: &Path, target: &OsStr) -> io::Result<()> {
     let target = target.as_encoded_bytes();
     let mut link = header(EntryType::Symlink, 0, 0o777);
     if link.set_link_name_literal(target).is_err() {
@@ -269,7 +273,7 @@ fn add_path(builder: &mut Builder<Vec<u8>>, src: &Path, name: &Path, packed: &mu
     Ok(())
 }
 
-fn check_entry_path(path: &Path) -> Result<()> {
+pub(crate) fn check_entry_path(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
         bail!("bundle has an entry with an empty path");
     }
@@ -288,7 +292,7 @@ fn check_entry_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn relative(path: &Path) -> PathBuf {
+pub(crate) fn relative(path: &Path) -> PathBuf {
     path.components().filter(|c| matches!(c, Component::Normal(_))).collect()
 }
 

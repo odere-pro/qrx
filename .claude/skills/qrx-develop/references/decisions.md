@@ -1,0 +1,53 @@
+# Decisions and findings
+
+Why qrx works as it does. Change a row only if the owner agrees or a test proves it wrong.
+
+## Decisions of the owner
+
+| Decision | Date |
+|---|---|
+| No comments in the code | 2026-12-22 |
+| Resume is on by default | 2026-12-28 |
+| Each terminal shows two codes at once, one for data and one for system messages. The one-way mode goes away, so a machine without a camera can no longer send | 2026-12-28 |
+| The app detects by itself which code is which | 2026-12-28 |
+| System messages only, no typed chat | 2026-12-28 |
+| The receiver skips files that it has, and chooses from the others | 2026-12-28 |
+| No iPhone camera in the two-way version | 2026-12-28 |
+
+## Design
+
+| Decision | Reason |
+|---|---|
+| zxing-cpp decodes the codes | The Rust library `rqrr` read 0 of 10 version 20 codes after a rotation of 2 degrees or a resize to 0.6x. zxing-cpp read all of them |
+| `ffmpeg` reads the camera, the screen and videos | One input path for all, and no camera library to build |
+| RaptorQ fountain code | Any set of slightly more packets than the minimum gives the data back |
+| Random block order in each round | A fixed order let a regular loss starve one block |
+| Debug assertions are off for dependencies | `raptorq` needs over 4 minutes for 4 MB with them |
+| Fixed black on white | The terminal theme has no effect |
+| `auto` stops at version 15 | A large window gave version 40, which no camera test supports |
+| Transfer id from the hash of the payload | A restarted sender continues the same transfer |
+
+## Two-way engine
+
+- The type of a code is in its first byte, and the checksum is checked first. A damaged code never counts as the other type.
+- A session number in each code separates the own screen, the other side and a third screen.
+- The sender waits for `saved` before the next batch. One system message can then describe one object only.
+- An answer can arrive before the system message that belongs to it. The engine accepts it, because it proves that the batch arrived.
+- The engine numbers each list. Without the number, a second offer of the same files looks like the first one.
+- After 3 seconds without a system message, the sender shows only idle codes. It then loses no packets while a camera is covered.
+- A damaged file is asked for again, up to 3 times. After that, both sides show it as failed.
+- An existing file counts as "same" only if its content and executable bit are equal and its permissions are not wider.
+
+## Known and accepted
+
+- Nothing is encrypted, and the channel has no authentication.
+- One crafted frame with a copied transfer id can spoil a one-way transfer. The hash check then refuses it.
+- Links that point outside the output folder are created as links, and never written through.
+- Git does not store the empty folder `samples/project/assets/empty`. Run `make samples` once on a new clone.
+
+## What real hardware showed
+
+- On 2026-12-28, a second machine ran `recv --source camera:0` three times. The camera gave about 29 pictures each second at 1920x1080, and `decoded` stayed at 0. The cause is not known. `--save-picture` was added for this.
+- The screen capture of the first machine gave no picture within 15 seconds. A missing Screen Recording permission looks like that. It ran in the terminal of a desktop app, not in Terminal or iTerm.
+- While `ffmpeg` waits for a permission, only a kill signal stops it.
+- `ffmpeg` must run with `-fps_mode passthrough`. Without it, it can repeat one macOS picture thousands of times. This comes from its code, not from a live run.

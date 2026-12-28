@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event};
 use crossterm::terminal::{
     self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen,
     LeaveAlternateScreen,
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::bundle;
+use crate::control::{self, Command, State};
 use crate::fountain::PacketStream;
 use crate::progress::{self, FileProgress, Showing};
 use crate::protocol::{self, FRAME_OVERHEAD, Frame, MAX_BUNDLE_BYTES, OTI_LEN};
@@ -21,7 +22,11 @@ use crate::resend::ResendCode;
 use crate::source;
 
 pub const DEFAULT_DUMP_VERSION: u8 = 20;
+pub const DEFAULT_FPS: f64 = 10.0;
+pub const AUTO_VERSION_MAX: u8 = 15;
 const MIN_SYMBOL: usize = 16;
+const TIP_SECS: f64 = 10.0;
+const PAUSE_TICK: Duration = Duration::from_millis(200);
 
 pub struct SendOpts {
     pub inputs: Vec<PathBuf>,
@@ -190,11 +195,18 @@ pub fn run(opts: &SendOpts) -> Result<String> {
             dump_frames(opts, &prepare(opts)?, dir)
         }
         None => {
-            live_version(opts)?;
-            live(opts, &prepare(opts)?)?;
+            show(opts)?;
             Ok(String::new())
         }
     }
+}
+
+pub fn show(opts: &SendOpts) -> Result<State> {
+    live_version(opts)?;
+    if io::stderr().is_terminal() {
+        eprintln!("{}: packing the files", State::NotStarted.label());
+    }
+    live(opts, &prepare(opts)?)
 }
 
 fn dump_frames(opts: &SendOpts, prepared: &Prepared, dir: &Path) -> Result<String> {
@@ -265,15 +277,35 @@ impl Drop for TerminalGuard {
     }
 }
 
+fn largest_version(ec: EcLevel, cols: usize, rows: usize, max: u8) -> Option<u8> {
+    render::pick_version(cols, rows, 1, QUIET, max).filter(|&version| symbol_size_for(version, ec).is_ok())
+}
+
+fn window_tip(version: u8, ec: EcLevel) -> Option<String> {
+    if version >= AUTO_VERSION_MAX {
+        return None;
+    }
+    let gain = symbol_size_for(AUTO_VERSION_MAX, ec).ok()? as f64 / symbol_size_for(version, ec).ok()? as f64;
+    let (cols, rows) = (render::terminal_cols(AUTO_VERSION_MAX, QUIET), render::terminal_rows(AUTO_VERSION_MAX, QUIET) + 1);
+    Some(format!("tip: an {cols}x{rows} window sends {gain:.1}x more per frame; press q, enlarge, rerun"))
+}
+
+fn remark<'a>(note: Option<&'a str>, tip: Option<&'a str>, sent: u64, fps: f64) -> Option<&'a str> {
+    note.or(tip.filter(|_| sent as f64 <= TIP_SECS * fps))
+}
+
 fn choose_live_version(requested: Option<u8>, ec: EcLevel, cols: usize, rows: usize) -> Result<u8> {
     match requested {
         Some(version) => {
             let (need_cols, need_rows) =
                 (render::terminal_cols(version, QUIET), render::terminal_rows(version, QUIET) + 1);
             if need_cols > cols || need_rows > rows {
-                let fits = match choose_live_version(None, ec, cols, rows) {
-                    Ok(best) => format!("the largest version that fits here is {best} (`--qr-version {best}` or `auto`)"),
-                    Err(_) => "no version fits here".to_string(),
+                let fits = match largest_version(ec, cols, rows, 40) {
+                    Some(best) => {
+                        let auto = if best <= AUTO_VERSION_MAX { " or `auto`" } else { "" };
+                        format!("the largest version that fits here is {best} (`--qr-version {best}`{auto})")
+                    }
+                    None => "no version fits here".to_string(),
                 };
                 bail!(
                     "QR version {version} needs a {need_cols}x{need_rows} terminal, this one is {cols}x{rows}; \
@@ -282,8 +314,7 @@ fn choose_live_version(requested: Option<u8>, ec: EcLevel, cols: usize, rows: us
             }
             Ok(version)
         }
-        None => render::pick_version(cols, rows, 1, QUIET, 40)
-            .filter(|&v| symbol_size_for(v, ec).is_ok())
+        None => largest_version(ec, cols, rows, AUTO_VERSION_MAX)
             .with_context(|| format!("terminal is too small ({cols}x{rows}) to show a QR code")),
     }
 }
@@ -318,7 +349,7 @@ pub fn live_version(opts: &SendOpts) -> Result<(u8, u16, u16)> {
     Ok((version, cols, rows))
 }
 
-fn live(opts: &SendOpts, prepared: &Prepared) -> Result<()> {
+fn live(opts: &SendOpts, prepared: &Prepared) -> Result<State> {
     let done = live_loop(opts, prepared, &mut |_| Tick::default())?;
     let (sent, needed, secs) = (done.frames_shown as f64, done.frames_needed, done.seconds.max(1e-9));
     eprintln!(
@@ -330,7 +361,7 @@ fn live(opts: &SendOpts, prepared: &Prepared) -> Result<()> {
         sent / needed as f64,
     );
     eprintln!("{}", done.showing.verdict());
-    Ok(())
+    Ok(done.showing.state)
 }
 
 pub fn live_loop(
@@ -344,7 +375,8 @@ pub fn live_loop(
     let symbol = maker.symbol_size() as f64;
     let body = protocol::body_start(&prepared.payload).unwrap_or(0) as u64;
     let meta = protocol::peek(&prepared.payload).filter(|_| opts.resend.is_none());
-    let showing = |maker: &FrameMaker, frames: u64| Showing {
+    let showing = |maker: &FrameMaker, frames: u64, state: State| Showing {
+        state,
         shown: maker.stream.shown(),
         planned: needed,
         frames,
@@ -365,10 +397,16 @@ pub fn live_loop(
         needed as f64 / opts.fps,
     );
 
+    let automatic = opts.qr_version.is_none() && opts.resend.is_none();
+    let tip = window_tip(version, opts.ec).filter(|_| automatic);
+
     let frame_time = Duration::from_secs_f64(1.0 / opts.fps);
     let started = Instant::now();
     let mut sent = 0u64;
     let mut quit = false;
+    let mut paused = false;
+    let mut idle = Duration::ZERO;
+    let mut current: Option<QrMatrix> = None;
     let mut note: Option<String> = None;
     {
         let _guard = TerminalGuard::enter()?;
@@ -379,24 +417,29 @@ pub fn live_loop(
         'frames: loop {
             while event::poll(Duration::ZERO)? {
                 match event::read()? {
-                    Event::Key(key) if key.kind != KeyEventKind::Release => {
-                        let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-                        if ctrl_c || matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
-                            quit = true;
-                            break 'frames;
-                        }
-                    }
                     Event::Resize(c, r) => {
                         cols = c;
                         rows = r;
                         queue!(out, Clear(ClearType::All))?;
                     }
-                    _ => {}
+                    event => match control::command(&event) {
+                        Some(Command::Stop) => {
+                            quit = true;
+                            break 'frames;
+                        }
+                        Some(Command::Pause) => paused = !paused,
+                        None => {}
+                    },
                 }
             }
 
-            let qr = maker.next_qr()?;
-            sent += 1;
+            let qr = match current.take().filter(|_| paused) {
+                Some(shown) => shown,
+                None => {
+                    sent += 1;
+                    maker.next_qr()?
+                }
+            };
             let left = cols.saturating_sub(qr_cols) / 2;
             queue!(out, BeginSynchronizedUpdate)?;
             if qr_cols > cols || qr_rows + 1 > rows {
@@ -408,7 +451,9 @@ pub fn live_loop(
                     out.write_all(line.as_bytes())?;
                 }
                 let details = format!("{static_status} | frame {sent}");
-                let lines = showing(&maker, sent).lines(note.as_deref(), &details, cols as usize, (rows - qr_rows) as usize);
+                let state = if paused { State::Paused } else { State::InProgress };
+                let first = remark(note.as_deref(), tip.as_deref(), sent, opts.fps);
+                let lines = showing(&maker, sent, state).lines(first, &details, cols as usize, (rows - qr_rows) as usize);
                 queue!(out, MoveTo(0, qr_rows), Clear(ClearType::FromCursorDown))?;
                 for (row, line) in lines.iter().enumerate() {
                     queue!(out, MoveTo(0, qr_rows + row as u16))?;
@@ -423,6 +468,14 @@ pub fn live_loop(
             if tick.stop || opts.max_frames.is_some_and(|max| sent >= max) {
                 break;
             }
+            current = Some(qr);
+            if paused {
+                let waiting = Instant::now();
+                event::poll(PAUSE_TICK)?;
+                idle += waiting.elapsed();
+                next_at = Instant::now();
+                continue;
+            }
             next_at += frame_time;
             let now = Instant::now();
             if next_at > now {
@@ -433,14 +486,15 @@ pub fn live_loop(
         }
     }
 
+    let complete = maker.stream.shown() >= needed;
     Ok(LiveSummary {
         version,
         symbol_size: maker.symbol_size() as usize,
         frames_needed: needed,
         frames_shown: sent,
-        seconds: started.elapsed().as_secs_f64(),
+        seconds: started.elapsed().saturating_sub(idle).as_secs_f64(),
         quit,
-        showing: showing(&maker, sent),
+        showing: showing(&maker, sent, if complete { State::Finished } else { State::Stopped }),
     })
 }
 
@@ -487,11 +541,34 @@ mod tests {
         assert!(err.contains("101x52"), "{err}");
         assert!(err.contains("largest version that fits here is 6"), "{err}");
         assert!(choose_live_version(Some(20), EcLevel::L, 20, 8).unwrap_err().to_string().contains("no version fits"));
-        assert_eq!(choose_live_version(None, EcLevel::L, 101, 52).unwrap(), 20);
+        assert_eq!(choose_live_version(None, EcLevel::L, 80, 24).unwrap(), 6);
         assert!(choose_live_version(None, EcLevel::L, 20, 8).is_err());
         assert!(choose_live_version(None, EcLevel::L, 33, 18).is_ok());
         let err = choose_live_version(None, EcLevel::H, 33, 18).unwrap_err().to_string();
         assert!(err.contains("terminal is too small"), "{err}");
+    }
+
+    #[test]
+    fn auto_stays_at_a_version_that_a_camera_can_read() {
+        for (cols, rows) in [(81, 42), (101, 52), (500, 500)] {
+            assert_eq!(choose_live_version(None, EcLevel::L, cols, rows).unwrap(), 15, "{cols}x{rows}");
+        }
+        assert_eq!(choose_live_version(None, EcLevel::L, 80, 42).unwrap(), 14);
+        assert_eq!(choose_live_version(Some(40), EcLevel::L, 500, 500).unwrap(), 40);
+        let error = choose_live_version(Some(40), EcLevel::L, 101, 52).unwrap_err().to_string();
+        assert!(error.contains("fits here is 20 (`--qr-version 20`)"), "{error}");
+    }
+
+    #[test]
+    fn a_small_window_gets_a_tip_that_fits_it() {
+        let tip = window_tip(6, EcLevel::L).unwrap();
+        assert!(tip.contains("81x42") && tip.contains("4.7x"), "{tip}");
+        assert!(tip.len() <= 80, "{tip}");
+        assert_eq!(window_tip(15, EcLevel::L), None);
+        assert_eq!(window_tip(20, EcLevel::L), None);
+        assert_eq!(remark(None, Some("tip"), 100, 10.0), Some("tip"));
+        assert_eq!(remark(None, Some("tip"), 101, 10.0), None, "the progress must come back");
+        assert_eq!(remark(Some("note"), Some("tip"), 1, 10.0), Some("note"));
     }
 
     #[test]

@@ -62,6 +62,53 @@ pub trait FrameSource: Send {
     }
 }
 
+const PICTURE_EVERY: Duration = Duration::from_secs(2);
+
+pub struct KeepingPicture {
+    inner: Box<dyn FrameSource>,
+    path: PathBuf,
+    saved: Option<Instant>,
+}
+
+impl KeepingPicture {
+    pub fn new(inner: Box<dyn FrameSource>, path: &Path) -> Self {
+        KeepingPicture { inner, path: path.to_path_buf(), saved: None }
+    }
+}
+
+pub fn check_picture_path(path: &Path) -> Result<()> {
+    if path.extension().is_none_or(|kind| !kind.eq_ignore_ascii_case("png")) {
+        bail!("the picture must be a .png file, got {}", path.display());
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        bail!("{} already exists; choose another name for the picture", path.display());
+    }
+    Ok(())
+}
+
+impl FrameSource for KeepingPicture {
+    fn next_frame(&mut self) -> Result<Option<GrayImage>> {
+        let frame = self.inner.next_frame()?;
+        if let Some(image) = frame.as_ref().filter(|_| self.saved.is_none_or(|at| at.elapsed() >= PICTURE_EVERY)) {
+            image.save(&self.path).with_context(|| format!("cannot write {}", self.path.display()))?;
+            self.saved = Some(Instant::now());
+        }
+        Ok(frame)
+    }
+
+    fn label(&self) -> String {
+        self.inner.label()
+    }
+
+    fn is_live(&self) -> bool {
+        self.inner.is_live()
+    }
+
+    fn stopper(&self) -> Option<Box<dyn Fn() + Send>> {
+        self.inner.stopper()
+    }
+}
+
 fn first_that_opens<T>(
     cameras: &[(u32, String)],
     say: &dyn Fn(&str),
@@ -417,18 +464,21 @@ static INTERRUPT_NOTE: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn handle_interrupts() {
     INTERRUPT_HANDLER.call_once(|| {
-        let _ = ctrlc::set_handler(|| {
-            stop_all();
-            let _unpacked = crate::bundle::stop_unpacking();
-            let _screen = crate::send::release_terminal();
-            let mut errors = std::io::stderr().lock();
-            let _ = writeln!(errors);
-            if let Some(note) = INTERRUPT_NOTE.try_lock().ok().and_then(|note| note.clone()) {
-                let _ = writeln!(errors, "{note}");
-            }
-            std::process::exit(130);
-        });
+        let _ = ctrlc::set_handler(|| interrupt());
     });
+}
+
+pub fn interrupt() -> ! {
+    stop_all();
+    let _unpacked = crate::bundle::stop_unpacking();
+    let _screen = crate::send::release_terminal();
+    crate::control::restore_keys();
+    let mut errors = std::io::stderr().lock();
+    let _ = writeln!(errors);
+    if let Some(note) = INTERRUPT_NOTE.try_lock().ok().and_then(|note| note.clone()) {
+        let _ = writeln!(errors, "{note}");
+    }
+    std::process::exit(130);
 }
 
 pub fn say_when_interrupted(note: Option<String>) {
@@ -539,6 +589,13 @@ pub mod camera {
     pub fn find_iphones(listing: &str) -> Vec<(u32, String)> {
         devices(listing)
             .filter(|(_, name)| name.contains("iPhone") && !name.contains("Desk View"))
+            .map(|(index, name)| (index, name.to_string()))
+            .collect()
+    }
+
+    pub fn choices(listing: &str) -> Vec<(u32, String)> {
+        devices(listing)
+            .filter(|(_, name)| !name.starts_with("Capture screen") && !name.contains("Desk View"))
             .map(|(index, name)| (index, name.to_string()))
             .collect()
     }
@@ -695,6 +752,27 @@ mod tests {
         let second = read_pgm(&mut reader).unwrap().unwrap();
         assert_eq!(second.as_raw(), b"\n ");
         assert!(read_pgm(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn one_picture_is_kept_and_no_file_is_replaced() {
+        let dir = tempdir().unwrap();
+        for (name, shade) in [("a.png", 10u8), ("b.png", 20)] {
+            GrayImage::from_pixel(4, 4, Luma([shade])).save(dir.path().join(name)).unwrap();
+        }
+        let kept = dir.path().join("kept.png");
+        check_picture_path(&kept).unwrap();
+        let mut source = KeepingPicture::new(Box::new(ImageDirSource::open(dir.path()).unwrap()), &kept);
+        while source.next_frame().unwrap().is_some() {}
+        assert_eq!(image::open(&kept).unwrap().into_luma8().get_pixel(0, 0).0[0], 10);
+        assert!(check_picture_path(&kept).unwrap_err().to_string().contains("already exists"));
+        assert!(check_picture_path(&dir.path().join("kept.txt")).is_err());
+    }
+
+    #[test]
+    fn the_menu_offers_cameras_only() {
+        let listing = "[0] FaceTime HD Camera\n[1] iPhone Camera\n[2] iPhone Desk View Camera\n[3] Capture screen 0";
+        assert_eq!(camera::choices(listing), [(0, "FaceTime HD Camera".to_string()), (1, "iPhone Camera".to_string())]);
     }
 
     #[test]
