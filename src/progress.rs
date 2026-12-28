@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::bundle::printable;
+use crate::control::State;
 use crate::decode::Sight;
 use crate::protocol::{Meta, OTI_LEN};
 use crate::recv::RecvStats;
@@ -96,6 +97,7 @@ fn with_bar(done: u64, text: &str, cols: usize) -> String {
 
 #[derive(Debug, Clone, Default)]
 pub struct Showing {
+    pub state: State,
     pub shown: u64,
     pub planned: u64,
     pub frames: u64,
@@ -122,29 +124,42 @@ impl Showing {
         }
     }
 
-    fn headline(&self, cols: usize) -> String {
+    fn headline(&self, cols: usize, short: bool) -> String {
+        let state = self.state.label();
         if self.shown >= self.planned {
             let passes = self.frames as f64 / self.planned.max(1) as f64;
-            return format!("{} shown | repair frames follow ({passes:.1}x) | q quits", self.everything());
+            return format!("{state} | {} shown | repair frames follow ({passes:.1}x)", self.everything());
         }
         let done = percent(self.shown, self.planned);
-        let left = time_left((self.planned - self.shown) as f64 / self.fps);
-        with_bar(done, &format!(" {done:>3}% | {} shown | {left} | q quits", self.part()), cols)
+        let mut text = format!(" {done:>3}%");
+        if !short {
+            text += &format!(" | {} shown", self.part());
+        }
+        if self.state == State::InProgress {
+            text += &format!(" | {}", time_left((self.planned - self.shown) as f64 / self.fps));
+        }
+        format!("{state} | {}", with_bar(done, &text, cols.saturating_sub(state.len() + 3)))
     }
 
     pub fn lines(&self, note: Option<&str>, details: &str, cols: usize, rows: usize) -> Vec<String> {
         let note = note.map(|note| format!("{note} | ")).unwrap_or_default();
-        let headline = format!("{note}{}", self.headline(cols.saturating_sub(note.len())));
-        let mut lines = if rows < 2 { vec![format!("{headline} | {details}")] } else { vec![headline, details.to_string()] };
-        lines.extend(list_files(&self.files, cols, rows.saturating_sub(2), "shown"));
+        let keys = self.state.keys();
+        let taken = note.len() + if rows < 2 { keys.len() + 3 } else { 0 };
+        let headline = format!("{note}{}", self.headline(cols.saturating_sub(taken), rows < 2));
+        let mut lines = match rows {
+            0 | 1 => vec![format!("{headline} | {keys} | {details}")],
+            2 => vec![headline, format!("{keys} | {details}")],
+            _ => vec![headline, keys.to_string(), details.to_string()],
+        };
+        lines.extend(list_files(&self.files, cols, rows.saturating_sub(3), "shown"));
         lines.iter().map(|line| keep_start(line, cols)).collect()
     }
 
     pub fn verdict(&self) -> String {
         if self.shown >= self.planned {
-            return format!("{} shown in full; the receiver says if it needs more", self.everything());
+            return format!("{}: {} shown in full; the receiver says if it needs more", self.state.label(), self.everything());
         }
-        let mut lines = vec![format!("stopped early: {} shown in full", self.part())];
+        let mut lines = vec![format!("{}: {} shown in full", self.state.label(), self.part())];
         let open: Vec<FileProgress> = self.files.iter().filter(|file| !file.is_complete()).cloned().collect();
         lines.extend(list_files(&open, LINE_COLS, MOST_FILES, "shown"));
         lines.join("\n")
@@ -168,7 +183,7 @@ fn width(c: char) -> usize {
     if c < '\u{1100}' { 1 } else { 2 }
 }
 
-fn keep_start(text: &str, cols: usize) -> String {
+pub(crate) fn keep_start(text: &str, cols: usize) -> String {
     let mut used = 0;
     text.chars()
         .take_while(|&c| {
@@ -178,7 +193,7 @@ fn keep_start(text: &str, cols: usize) -> String {
         .collect()
 }
 
-fn keep_end(text: &str, cols: usize) -> String {
+pub(crate) fn keep_end(text: &str, cols: usize) -> String {
     if text.chars().map(width).sum::<usize>() <= cols {
         return text.to_string();
     }
@@ -211,9 +226,33 @@ struct Board {
     last_new: f64,
     last_picture: f64,
     sights: Vec<(f64, Sight)>,
+    opening: bool,
+    paused: bool,
+    keys: bool,
+    ended: Option<State>,
 }
 
 impl Board {
+    fn state(&self) -> State {
+        match self.ended {
+            Some(state) => state,
+            None if self.paused => State::Paused,
+            None if self.snapshot.stats.packets_needed == 0 => State::NotStarted,
+            None => State::InProgress,
+        }
+    }
+
+    fn resume_clock(&mut self, now: f64) {
+        self.window.clear();
+        self.last_new = now;
+        self.last_picture = now;
+    }
+
+    fn pause(&mut self, now: f64, paused: bool) {
+        self.paused = paused;
+        self.resume_clock(now);
+    }
+
     fn observe(&mut self, now: f64, snapshot: Snapshot, sight: Sight) {
         if snapshot.stats.frames_seen > self.snapshot.stats.frames_seen {
             self.last_picture = now;
@@ -241,20 +280,23 @@ impl Board {
     }
 
     fn headline(&self, now: f64, cols: usize) -> String {
-        let stats = &self.snapshot.stats;
+        let (state, stats) = (self.state(), &self.snapshot.stats);
+        let active = matches!(state, State::NotStarted | State::InProgress);
         let done = if self.snapshot.complete { 100 } else { percent(stats.packets_unique, stats.packets_needed).min(99) };
-        let rate = self.packets_per_second(now).filter(|_| stats.packets_needed > 0);
+        let rate = self.packets_per_second(now).filter(|_| stats.packets_needed > 0 && active);
         let missing = stats.packets_needed.saturating_sub(stats.packets_unique).max(1);
         let speed = rate.map(|rate| format!(" | {:.1} KB/s", rate * self.snapshot.symbol_size as f64 / 1024.0)).unwrap_or_default();
         let left = match rate {
-            _ if self.snapshot.complete => "complete".to_string(),
-            _ if stats.packets_needed == 0 => "waiting for the first frame".to_string(),
-            Some(rate) if rate > 0.0 => time_left(missing as f64 / rate),
-            Some(_) => "time left unknown".to_string(),
-            None => "estimating the time left".to_string(),
+            _ if self.snapshot.complete => " | complete".to_string(),
+            _ if !active => String::new(),
+            _ if self.opening => " | opening the camera".to_string(),
+            _ if stats.packets_needed == 0 => " | waiting for the first frame".to_string(),
+            Some(rate) if rate > 0.0 => format!(" | {}", time_left(missing as f64 / rate)),
+            Some(_) => " | time left unknown".to_string(),
+            None => " | estimating the time left".to_string(),
         };
-        let text = format!(" {done:>3}%{speed} | {left}");
-        with_bar(done, &text, cols)
+        let label = state.label();
+        format!("{label} | {}", with_bar(done, &format!(" {done:>3}%{speed}{left}"), cols.saturating_sub(label.len() + 3)))
     }
 
     fn sight(&self, now: f64) -> Sight {
@@ -262,7 +304,7 @@ impl Board {
     }
 
     fn remark(&self, now: f64) -> Option<String> {
-        if self.snapshot.complete {
+        if self.snapshot.complete || self.opening || self.paused || self.ended.is_some() {
             return None;
         }
         let dark = now - self.last_picture;
@@ -284,7 +326,7 @@ impl Board {
             return Vec::new();
         }
         let received = files.iter().filter(|file| file.is_complete()).count();
-        let note = if self.snapshot.complete { "" } else { "; gaps fill in when the transfer completes" };
+        let note = if self.snapshot.complete || self.ended.is_some() { "" } else { "; gaps fill in when the transfer completes" };
         let mut lines = vec![format!("{received} of {} files received{note}", files.len())];
         lines.extend(list_files(files, cols, room - 1, "received"));
         lines
@@ -302,12 +344,17 @@ impl Board {
                 stats.frames_seen, stats.frames_decoded, stats.packets_unique, stats.packets_needed
             ),
         ];
+        lines.extend((self.keys && self.ended.is_none()).then(|| self.state().keys().to_string()));
         lines.extend(self.remark(now));
         let room = rows.saturating_sub(lines.len() + 1);
         lines.extend(self.file_lines(cols, room));
         lines.truncate(rows.saturating_sub(1).max(1));
         lines.iter().map(|line| keep_start(line, cols)).collect()
     }
+}
+
+pub(crate) fn terminal_size() -> (u16, u16) {
+    terminal::size().ok().filter(|&(cols, rows)| cols > 0 && rows > 0).unwrap_or((80, 24))
 }
 
 struct Screen {
@@ -327,7 +374,7 @@ impl Screen {
     }
 
     fn draw(&mut self) {
-        let size = terminal::size().ok().filter(|&(cols, rows)| cols > 0 && rows > 0).unwrap_or((80, 24));
+        let size = terminal_size();
         if size != self.size {
             self.size = size;
             if self.drawn > 0 {
@@ -361,7 +408,7 @@ fn hold(screen: &Mutex<Screen>) -> MutexGuard<'_, Screen> {
 
 impl Progress {
     pub fn start(started: Instant) -> Self {
-        let board = Board { last_picture: started.elapsed().as_secs_f64(), ..Board::default() };
+        let board = Board { last_picture: started.elapsed().as_secs_f64(), opening: true, ..Board::default() };
         let screen = Arc::new(Mutex::new(Screen { board, started, drawn: 0, size: (0, 0) }));
         let (stop, stopped) = mpsc::channel::<()>();
         let shared = Arc::clone(&screen);
@@ -383,6 +430,38 @@ impl Progress {
         screen.board.observe(now, snapshot, sight);
         screen.draw();
         self.last_draw = Some(Instant::now());
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Board, f64)) {
+        let mut screen = hold(&self.screen);
+        let now = screen.started.elapsed().as_secs_f64();
+        change(&mut screen.board, now);
+        screen.draw();
+    }
+
+    pub fn on_pause(&self) -> impl Fn(bool) + Send + 'static {
+        let screen = Arc::clone(&self.screen);
+        move |paused| {
+            let mut screen = hold(&screen);
+            let now = screen.started.elapsed().as_secs_f64();
+            screen.board.pause(now, paused);
+            screen.draw();
+        }
+    }
+
+    pub fn show_keys(&self) {
+        self.change(|board, _| board.keys = true);
+    }
+
+    pub fn opened(&self) {
+        self.change(|board, now| {
+            board.opening = false;
+            board.resume_clock(now);
+        });
+    }
+
+    pub fn finish(&self, state: State) {
+        self.change(|board, _| board.ended = Some(state));
     }
 
     pub fn say(&self, text: &str) {
@@ -432,7 +511,7 @@ mod tests {
             board.observe(second as f64, snapshot(second * 2, 100, 0), Sight::Frame);
         }
         let shown = text(&board, 20.0);
-        assert!(shown.starts_with("[############------------------]  40% | 2.0 KB/s | about 30 s left\n"), "{shown}");
+        assert!(shown.starts_with("in progress | [############------------------]  40% | 2.0 KB/s | about 30 s left\n"), "{shown}");
         assert!(shown.contains("frames 41 | decoded 0 | packets 40/100 | 20 s"), "{shown}");
     }
 
@@ -558,7 +637,30 @@ mod tests {
         assert!(text(&board, 0.0).contains("]  99% |"));
         board.observe(1.0, Snapshot { complete: true, files: vec![file("a", 1, 1)], ..snapshot(9, 9, 0) }, Sight::Frame);
         let shown = text(&board, 1.0);
-        assert!(shown.contains("100%") && shown.contains("complete") && shown.ends_with("1 of 1 files received\n  received  a (2.0 KB)"), "{shown}");
+        assert!(shown.contains("100% | 0.0 KB/s | complete") && shown.ends_with("1 of 1 files received\n  received  a (2.0 KB)"), "{shown}");
+    }
+
+    #[test]
+    fn every_state_has_its_name_on_the_first_line() {
+        let mut board = Board { opening: true, keys: true, ..Board::default() };
+        assert!(text(&board, 9.0).starts_with("not started | [") && text(&board, 9.0).contains("opening the camera"));
+        assert!(!text(&board, 9.0).contains("no new picture"));
+        board.opening = false;
+        board.observe(0.0, snapshot(5, 10, 0), Sight::Frame);
+        assert!(text(&board, 0.0).starts_with("in progress | [") && text(&board, 0.0).contains("space pauses | q stops"));
+
+        board.pause(1.0, true);
+        let shown = text(&board, 60.0);
+        assert!(shown.starts_with("paused | [") && shown.contains(" 50%\n") && shown.contains("space continues"), "{shown}");
+        assert!(!shown.contains("no new"), "{shown}");
+        board.pause(60.0, false);
+        assert!(text(&board, 61.0).starts_with("in progress | [") && !text(&board, 61.0).contains("no new"));
+
+        for (state, name) in [(State::Stopped, "stopped"), (State::Finished, "finished"), (State::Error, "error")] {
+            board.ended = Some(state);
+            let shown = text(&board, 99.0);
+            assert!(shown.starts_with(&format!("{name} | [")) && !shown.contains("q stops"), "{shown}");
+        }
     }
 
     #[test]
@@ -569,33 +671,39 @@ mod tests {
     }
 
     fn showing(shown: u64, frames: u64, files: Vec<FileProgress>) -> Showing {
-        Showing { shown, planned: 100, frames, fps: 10.0, resend: false, files }
+        Showing { state: State::InProgress, shown, planned: 100, frames, fps: 10.0, resend: false, files }
     }
 
     #[test]
     fn the_sender_shows_how_far_it_is() {
         let half = showing(50, 50, vec![file("a.txt", 4, 4), file("b.txt", 1, 4)]);
         let lines = half.lines(None, "v20-L", 100, 6);
-        assert_eq!(lines[0], "[###############---------------]  50% | 1 of 2 files shown | about 5 s left | q quits");
-        assert_eq!(lines[1..], ["v20-L", "     shown  a.txt (2.0 KB)", "       25%  b.txt (2.0 KB)"]);
+        assert_eq!(lines[0], "in progress | [###############---------------]  50% | 1 of 2 files shown | about 5 s left");
+        assert_eq!(lines[1..], ["space pauses | q stops", "v20-L", "     shown  a.txt (2.0 KB)", "       25%  b.txt (2.0 KB)"]);
         assert_eq!(half.lines(Some("read 4/9 packets"), "v20-L", 200, 1).len(), 1);
-        assert!(half.lines(Some("read 4/9 packets"), "v20-L", 200, 1)[0].starts_with("read 4/9 packets | [###"));
-        assert_eq!(half.verdict(), "stopped early: 1 of 2 files shown in full\n       25%  b.txt (2.0 KB)");
+        assert!(half.lines(Some("read 4/9 packets"), "v20-L", 200, 1)[0].starts_with("read 4/9 packets | in progress | [###"));
+        let half = Showing { state: State::Stopped, ..half };
+        assert_eq!(half.verdict(), "stopped: 1 of 2 files shown in full\n       25%  b.txt (2.0 KB)");
 
         let all = showing(100, 140, vec![file("a.txt", 4, 4), file("b.txt", 4, 4)]);
-        assert_eq!(all.lines(None, "v20-L", 100, 1), ["2 files shown | repair frames follow (1.4x) | q quits | v20-L"]);
-        assert_eq!(all.verdict(), "2 files shown in full; the receiver says if it needs more");
+        assert_eq!(all.lines(None, "v20-L", 100, 1), ["in progress | 2 files shown | repair frames follow (1.4x) | space pauses | q stops | v20-L"]);
+        let all = Showing { state: State::Finished, ..all };
+        assert_eq!(all.verdict(), "finished: 2 files shown in full; the receiver says if it needs more");
     }
 
     #[test]
     fn a_resend_counts_packets() {
         let resend = Showing { resend: true, ..showing(25, 25, vec![]) };
-        assert!(resend.headline(100).contains(" 25% | 25 of 100 missing packets shown | about 8 s left"));
+        assert!(resend.headline(100, false).contains(" 25% | 25 of 100 missing packets shown | about 8 s left"));
     }
 
     #[test]
     fn the_key_that_quits_is_visible_in_a_small_terminal() {
         let line = &showing(5, 5, vec![file("a", 0, 9); 12]).lines(None, "v6-L", 80, 1)[0];
-        assert!(line.contains("q quits") && line.chars().count() <= 80, "{line}");
+        assert!(line.contains("space pauses | q stops") && line.chars().count() <= 80, "{line}");
+        let paused = Showing { state: State::Paused, ..showing(5, 5, vec![]) };
+        let line = &paused.lines(None, "v6-L", 80, 1)[0];
+        assert!(line.starts_with("paused | [") && line.contains("space continues | q stops"), "{line}");
+        assert!(!line.contains(" left"), "{line}");
     }
 }

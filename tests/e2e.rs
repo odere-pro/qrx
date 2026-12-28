@@ -214,7 +214,7 @@ fn too_few_frames_fails_cleanly() {
     assert_eq!(report["ok"], false);
     assert!(report["error"].as_str().unwrap().starts_with("incomplete"), "{report}");
     assert!(report["packets_unique"].as_u64().unwrap() < report["packets_needed"].as_u64().unwrap());
-    assert!(!out.exists(), "nothing may be written for an incomplete transfer");
+    assert!(names_in(&out).iter().all(|name| name.starts_with(".qrx-resume-")), "only kept packets may be there");
 }
 
 #[test]
@@ -1043,12 +1043,183 @@ fn a_missing_iphone_is_explained() {
     assert!(error.contains("no iPhone camera found") && error.contains("[0] FaceTime HD Camera"), "{error}");
 }
 
-fn drawn_by(command: &Command) -> Option<(i32, String)> {
+fn shell_line(command: &Command) -> String {
     let quote = |text: &std::ffi::OsStr| format!("'{}'", text.to_string_lossy());
     let variables = command.get_envs().map(|(key, value)| format!("{}={}", key.to_string_lossy(), quote(value.unwrap())));
     let words = std::iter::once(command.get_program()).chain(command.get_args()).map(quote);
     let line: Vec<String> = std::iter::once("env".to_string()).chain(variables).chain(words).collect();
-    in_terminal(&line.join(" "), 90, 30)
+    line.join(" ")
+}
+
+fn drawn_by(command: &Command) -> Option<(i32, String)> {
+    in_terminal(&shell_line(command), 90, 30)
+}
+
+fn typed(command: &str, cols: u32, rows: u32, keys: &[(&str, &str)]) -> Option<(i32, String)> {
+    if !cfg!(target_os = "macos") {
+        eprintln!("SKIPPED: keys are typed through the macOS `script` command only");
+        return None;
+    }
+    let work = TempDir::new().unwrap();
+    let typescript = work.path().join("typescript");
+    let sized = format!("stty rows {rows} cols {cols}; {command}; code=$?; stty -a | tr ' ' '\\n' | grep icanon; exit $code");
+    let mut script = Command::new("script");
+    script.args(["-q", "-t", "0"]).arg(&typescript).args(["sh", "-c", &sized]);
+    let mut child = script.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut keyboard = child.stdin.take().unwrap();
+    let drawn = || String::from_utf8_lossy(&fs::read(&typescript).unwrap_or_default()).replace('\r', "");
+    let mut from = 0;
+    for (awaited, key) in keys {
+        let found = (0..400).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            drawn().get(from..).and_then(|new| new.find(awaited)).map(|at| from + at + awaited.len())
+        });
+        let Some(end) = found else {
+            let _ = child.kill();
+            panic!("never saw {awaited:?} in {}", drawn());
+        };
+        from = end;
+        keyboard.write_all(key.as_bytes()).unwrap();
+        keyboard.flush().unwrap();
+    }
+    let status = child.wait().unwrap();
+    drop(keyboard);
+    let drawn = drawn();
+    let modes = drawn.trim_end().rsplit('\n').next().unwrap();
+    assert!(modes.ends_with("icanon") && !modes.ends_with("-icanon"), "the terminal was not given back: {drawn}");
+    Some((status.code()?, drawn))
+}
+
+fn typed_to(command: &Command, keys: &[(&str, &str)]) -> Option<(i32, String)> {
+    typed(&shell_line(command), 90, 30, keys)
+}
+
+#[test]
+fn the_sender_pauses_continues_and_stops() {
+    let sample = samples().join("archives");
+    let command = format!("'{}' send '{}' --qr-version 10 --fps 20", env!("CARGO_BIN_EXE_qrx"), sample.display());
+    let keys = [("in progress | [", " "), ("paused | [", " "), ("in progress | [", "q")];
+    let Some((code, drawn)) = typed(&command, 100, 45, &keys) else { return };
+    assert_eq!(code, 0, "{drawn}");
+    assert!(drawn.contains("not started: packing the files"), "{drawn}");
+    assert!(drawn.contains("space continues | q stops"), "{drawn}");
+    assert!(drawn.rsplit("\x1b[?1049l").next().unwrap().contains("stopped: 0 of 2 files shown in full"), "{drawn}");
+}
+
+#[test]
+fn a_paused_sender_shows_the_same_frame() {
+    let sample = samples().join("archives");
+    let command = format!("'{}' send '{}' --qr-version 10 --fps 20", env!("CARGO_BIN_EXE_qrx"), sample.display());
+    let keys = [("| frame 3", "p"), ("paused | [", ""), ("paused | [", ""), ("paused | [", "q")];
+    let Some((_, drawn)) = typed(&command, 100, 45, &keys) else { return };
+    let paused = &drawn[drawn.find("paused | [").unwrap()..];
+    let mut numbers: Vec<&str> = paused.split("| frame ").skip(1).map(|rest| rest.split('\x1b').next().unwrap()).collect();
+    assert!(numbers.len() >= 3, "{paused}");
+    numbers.dedup();
+    assert_eq!(numbers.len(), 1, "{numbers:?}");
+}
+
+#[test]
+fn the_receiver_pauses_continues_and_stops() {
+    let Some(camera) = FakeCamera::new(&IPHONES) else { return };
+    let sample = samples().join("archives");
+    let payload = payload_of(&sample);
+    let out = camera.work.path().join("out");
+    camera.films(&pictures_of(&payload, 0..30), true);
+    let keys = [("no new p", " "), ("paused | [", " "), ("in progress | [", "q")];
+    let Some((code, drawn)) = typed_to(&camera.recv(&out, "camera:2", &[]), &keys) else { return };
+    assert_eq!(code, 130, "{drawn}");
+    assert!(drawn.contains("not started | [") && drawn.contains("space continues | q stops"), "{drawn}");
+    let end = &drawn[drawn.rfind("stopped | [").unwrap()..];
+    assert!(end.contains("STOPPED: stopped with 30 of 57 packets; run the same command again to continue"), "{end}");
+    assert!(end.contains("52%  archives/release.zip") && end.contains("--resend "), "{end}");
+
+    camera.films(&pictures_of(&payload, 0..60), false);
+    let report = json(&run(&mut camera.recv(&out, "camera:2", &["--json"])));
+    assert_eq!((&report["packets_resumed"], &report["state"]), (&30.into(), &"finished".into()), "{report}");
+}
+
+#[test]
+fn the_guide_sends_and_says_what_comes_next() {
+    let work = TempDir::new().unwrap();
+    fs::create_dir(work.path().join("my docs")).unwrap();
+    fs::write(work.path().join("my docs/note.txt"), "hello").unwrap();
+    let command = format!("cd '{}' && '{}'", work.path().display(), env!("CARGO_BIN_EXE_qrx"));
+    let keys = [
+        ("q quits", "\n"),
+        ("esc goes back", "nothing\n"),
+        ("cannot read nothing", "\x15my\t"),
+        ("> my\\ docs/", "\t"),
+        ("note.txt", "\n"),
+        ("repair frames follow", "q"),
+        ("what next?", "2"),
+        ("What do you want to do?", "3"),
+    ];
+    let Some((code, drawn)) = typed(&command, 100, 45, &keys) else { return };
+    assert_eq!(code, 0, "{drawn}");
+    assert!(drawn.contains("same as: qrx send my\\ docs/note.txt"), "{drawn}");
+    assert!(drawn.contains("finished: 1 file shown in full"), "{drawn}");
+    assert!(drawn.contains("finished | what next?") && drawn.contains("Start another transfer"), "{drawn}");
+}
+
+#[test]
+fn the_guide_receives_and_offers_to_replace_files() {
+    let Some(camera) = FakeCamera::new(&["FaceTime HD Camera", "iPhone Camera", "iPhone (Test) Camera"]) else { return };
+    let sample = samples().join("docs/notes.txt");
+    camera.films(&pictures_of(&payload_of(&sample), 0..5), false);
+    let out = camera.work.path().join("in box");
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("notes.txt"), "old").unwrap();
+    let folder = format!("{}\n", out.display().to_string().replace(' ', "\\ "));
+    let mut command = qrx();
+    command.env("PATH", &camera.path).arg("start");
+    let keys = [
+        ("q quits", "2"),
+        ("Press enter for qrx-out", &folder),
+        ("choose a camera", "3"),
+        ("error | what next?", "1"),
+        ("choose a camera", "3"),
+        ("finished | what next?", "1"),
+    ];
+    let Some((code, drawn)) = typed_to(&command, &keys) else { return };
+    assert_eq!(code, 0, "{drawn}");
+    assert!(drawn.contains("Receive again and replace the existing files") && drawn.contains("received notes.txt"), "{drawn}");
+    assert_eq!(fs::read(out.join("notes.txt")).unwrap(), fs::read(&sample).unwrap());
+}
+
+#[test]
+fn a_script_gets_help_and_not_a_menu() {
+    for (arguments, words) in [(&[][..], "Usage: qrx"), (&["start"], "needs a terminal")] {
+        let output = qrx().args(arguments).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(words));
+    }
+}
+
+#[test]
+fn the_camera_can_be_chosen_from_a_menu() {
+    let Some(camera) = FakeCamera::new(&IPHONES) else { return };
+    let sample = samples().join("docs/notes.txt");
+    camera.films(&pictures_of(&payload_of(&sample), 0..5), false);
+    let receive = |out: &str| {
+        let mut command = qrx();
+        command.env("PATH", &camera.path).args(["recv", "-o"]).arg(camera.work.path().join(out));
+        command
+    };
+    for (out, keys) in [("arrows", &[("choose a camera", "\x1b[B"), ("> 2  ", "\x1b[B"), ("> 3  ", "\n")][..]), ("number", &[("q quits", "3")])] {
+        let Some((code, drawn)) = typed_to(&receive(out), keys) else { return };
+        assert_eq!(code, 0, "{drawn}");
+        assert!(drawn.contains("> 1  FaceTime HD Camera (camera:0)") && !drawn.contains("Desk View"), "{drawn}");
+        assert!(drawn.contains("using camera 2, iPhone (Test) Camera") && drawn.contains("finished | ["), "{drawn}");
+        assert_eq!(fs::read(camera.work.path().join(out).join("notes.txt")).unwrap(), fs::read(&sample).unwrap());
+    }
+    let (code, drawn) = typed_to(&receive("none"), &[("q quits", "q")]).unwrap();
+    assert_eq!(code, 130, "{drawn}");
+    assert!(drawn.contains("STOPPED: stopped before a camera was chosen"), "{drawn}");
+    let (code, drawn) = drawn_by(receive("late").args(["--timeout", "1"])).unwrap();
+    assert_eq!(code, 3, "{drawn}");
+    let piped = receive("piped").output().unwrap();
+    assert!(String::from_utf8_lossy(&piped.stderr).contains("opening camera 0;"), "a script gets no menu");
 }
 
 #[test]
@@ -1136,7 +1307,7 @@ fn a_stopped_transfer_continues_on_the_next_run() {
     let record = 2 + 832 + qrx::protocol::FRAME_OVERHEAD as u64;
     let kept = || fs::read_dir(&out).ok()?.next()?.ok()?.metadata().ok();
     let ready = || kept().is_some_and(|meta| meta.len() == 30 * record);
-    let (code, said) = stop_after(&camera, &out, &["--resume"], &ready);
+    let (code, said) = stop_after(&camera, &out, &[], &ready);
     assert_eq!(code, Some(130), "{said}");
     assert!(said.contains("run the same command again to continue"), "{said}");
     assert!(said.contains(&format!("add --resend {:08x}-832-", qrx::protocol::transfer_id(&payload))), "{said}");
@@ -1144,7 +1315,7 @@ fn a_stopped_transfer_continues_on_the_next_run() {
     assert_eq!(names_in(&out).len(), 1, "only the kept packets may be there");
 
     camera.films(&pictures_of(&payload, 30..needed + 1), false);
-    let report = json(&run(&mut camera.recv(&out, "camera:2", &["--resume", "--json"])));
+    let report = json(&run(&mut camera.recv(&out, "camera:2", &["--json"])));
     assert_eq!(report["packets_resumed"], 30, "{report}");
     assert!(report["frames_seen"].as_u64().unwrap() <= needed + 1 - 30, "{report}");
     assert_eq!(names_in(&out), ["archives"]);
@@ -1152,17 +1323,17 @@ fn a_stopped_transfer_continues_on_the_next_run() {
 }
 
 #[test]
-fn a_stopped_transfer_leaves_nothing_without_resume() {
+fn a_stopped_transfer_leaves_nothing_with_no_resume() {
     let Some(camera) = FakeCamera::new(&IPHONES) else { return };
     let out = camera.work.path().join("out");
     camera.films(&pictures_of(&payload_of(&samples().join("archives")), 0..30), false);
-    let output = camera.recv(&out, "camera:2", &[]).output().unwrap();
+    let output = camera.recv(&out, "camera:2", &["--no-resume"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
     let said = String::from_utf8_lossy(&output.stdout);
-    assert!(said.contains("30 of 57 packets; with --resume,") && said.contains("nothing written"), "{said}");
+    assert!(said.contains("30 of 57 packets; without --no-resume,") && said.contains("nothing written"), "{said}");
     assert!(!out.exists());
 
-    let kept = camera.recv(&out, "camera:2", &["--resume"]).output().unwrap();
+    let kept = camera.recv(&out, "camera:2", &[]).output().unwrap();
     assert_eq!(kept.status.code(), Some(2));
     let said = String::from_utf8_lossy(&kept.stdout);
     assert!(said.contains("run the same command again") && said.contains("no files written; packets kept in"), "{said}");
@@ -1184,11 +1355,11 @@ fn a_link_at_the_resume_path_is_not_followed() {
     std::os::unix::fs::symlink(&victim, out.join(&name)).unwrap();
 
     camera.films(&pictures_of(&payload, 0..5), false);
-    let stopped = camera.recv(&out, "camera:2", &["--resume"]).output().unwrap();
+    let stopped = camera.recv(&out, "camera:2", &[]).output().unwrap();
     assert_eq!(stopped.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&stopped.stderr).contains("going on without --resume"));
+    assert!(String::from_utf8_lossy(&stopped.stderr).contains("going on without keeping packets"));
     camera.films(&pictures_of(&payload, 0..20), false);
-    run(&mut camera.recv(&out, "camera:2", &["--resume"]));
+    run(&mut camera.recv(&out, "camera:2", &[]));
     assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
     assert!(fs::symlink_metadata(out.join(&name)).unwrap().file_type().is_symlink());
     run(qrx().arg("verify").arg(&sample).arg(out.join("docs")));
@@ -1201,7 +1372,7 @@ fn a_damaged_resume_file_costs_only_the_damaged_packets() {
     let payload = payload_of(&sample);
     let out = camera.work.path().join("out");
     camera.films(&pictures_of(&payload, 0..30), false);
-    assert_eq!(camera.recv(&out, "camera:2", &["--resume"]).output().unwrap().status.code(), Some(2));
+    assert_eq!(camera.recv(&out, "camera:2", &[]).output().unwrap().status.code(), Some(2));
     let kept = out.join(&names_in(&out)[0]);
     let mut bytes = fs::read(&kept).unwrap();
     bytes[500] ^= 0xFF;
@@ -1209,7 +1380,7 @@ fn a_damaged_resume_file_costs_only_the_damaged_packets() {
     fs::write(&kept, bytes).unwrap();
 
     camera.films(&pictures_of(&payload, 0..60), false);
-    let report = json(&run(&mut camera.recv(&out, "camera:2", &["--resume", "--json"])));
+    let report = json(&run(&mut camera.recv(&out, "camera:2", &["--json"])));
     assert_eq!(report["packets_resumed"], 28, "{report}");
     assert_eq!(names_in(&out), ["archives"]);
     run(qrx().arg("verify").arg(&sample).arg(out.join("archives")));
@@ -1228,7 +1399,7 @@ fn only_the_missing_part_is_sent_again() {
     assert!(dump(&sample, &folder("first"), &["--overhead", "1.2"]).status.success());
     run(qrx().arg("sim").arg(folder("first")).arg(folder("seen")).args(["--drop", "0.4"]));
 
-    let stopped = recv_images(&folder("seen"), &out, &["--resume"]);
+    let stopped = recv_images(&folder("seen"), &out, &[]);
     assert_eq!(stopped.status.code(), Some(2));
     let report = json(&stopped);
     let files = report["files"].as_array().unwrap();
@@ -1239,7 +1410,7 @@ fn only_the_missing_part_is_sent_again() {
     assert!(dump(&sample, &folder("again"), &["--resend", &code, "--overhead", "1.0"]).status.success());
     let sent = names_in(&folder("again")).len() as u64;
     assert!((missing..=missing + 3).contains(&sent), "{sent} frames for {missing} missing packets");
-    let done = json(&recv_images(&folder("again"), &out, &["--resume"]));
+    let done = json(&recv_images(&folder("again"), &out, &[]));
     assert_eq!(done["ok"], true, "{done}");
     assert_eq!(done["files"].as_array().unwrap().len(), files.len());
     assert!(done["files"].as_array().unwrap().iter().all(|file| file["state"] == "received"), "{done}");
@@ -1260,10 +1431,52 @@ fn an_unfinished_transfer_names_its_files_and_the_way_on() {
         assert_eq!(output.status.code(), Some(2));
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
-    let said = receive(&[]);
+    let said = receive(&["--no-resume"]);
     assert!(said.contains("files complete; still missing or in part:\n") && said.contains("  archives/"), "{said}");
     assert!(!said.contains("--resend"), "a partial resend needs the kept packets: {said}");
-    assert!(receive(&["--resume"]).contains("add this to the same send command: --resend "));
+    assert!(!out.exists());
+    assert!(receive(&[]).contains("add this to the same send command: --resend "));
+    assert!(receive(&["--resume"]).contains("run the same command again to continue"), "the old option still works");
+}
+
+#[test]
+fn a_small_window_gets_a_tip_and_a_large_one_a_readable_code() {
+    let send = |extra: &str, cols: u32, rows: u32| {
+        let sample = samples().join("docs");
+        let command = format!("'{}' send '{}' --fps 120 --max-frames 2 {extra}", env!("CARGO_BIN_EXE_qrx"), sample.display());
+        in_terminal(&command, cols, rows)
+    };
+    let Some((code, small)) = send("", 80, 24) else {
+        eprintln!("SKIPPED a_small_window_gets_a_tip_and_a_large_one_a_readable_code: no usable `script` command");
+        return;
+    };
+    assert_eq!(code, 0, "{small}");
+    assert!(small.contains("tip: an 81x42 window sends 4.7x more per frame; press q, enlarge, rerun"), "{small}");
+    let (_, chosen) = send("--qr-version 6", 80, 24).unwrap();
+    assert!(!chosen.contains("tip: "), "{chosen}");
+    let (_, large) = send("", 200, 100).unwrap();
+    assert!(large.contains("v15-L 488 B/frame") && !large.contains("tip: "), "{large}");
+}
+
+#[test]
+fn make_install_puts_the_binary_in_place() {
+    if !have("make") {
+        eprintln!("SKIPPED make_install_puts_the_binary_in_place: no make");
+        return;
+    }
+    let work = TempDir::new().unwrap();
+    let prefix = work.path().join("my tools");
+    let install = |path: &str| {
+        let mut make = Command::new("make");
+        make.current_dir(env!("CARGO_MANIFEST_DIR")).args(["install", "CARGO=true"]).env("PATH", path);
+        make.arg(format!("QRX={}", env!("CARGO_BIN_EXE_qrx"))).arg(format!("PREFIX={}", prefix.display()));
+        String::from_utf8_lossy(&run(&mut make).stdout).into_owned()
+    };
+    let path = std::env::var("PATH").unwrap();
+    assert!(install(&path).contains("is not on your PATH"));
+    assert!(!install(&format!("{}/bin:{path}", prefix.display())).contains("is not on your PATH"));
+    let version = run(Command::new(prefix.join("bin/qrx")).arg("--version"));
+    assert!(String::from_utf8_lossy(&version.stdout).starts_with("qrx "));
 }
 
 #[test]
@@ -1296,11 +1509,11 @@ fn the_sender_says_which_files_it_has_shown() {
         eprintln!("SKIPPED the_sender_says_which_files_it_has_shown: no usable `script` command for a pseudo-terminal");
         return;
     };
-    assert!(short.contains("% | 0 of ") && short.contains(" s left | q quits"), "{short}");
+    assert!(short.contains("% | 0 of ") && short.contains(" s left") && short.contains("space pauses | q stops"), "{short}");
     let after = short.rsplit("\x1b[?1049l").next().unwrap();
-    assert!(after.contains("stopped early: ") && after.contains("  archives/"), "{after}");
+    assert!(after.contains("stopped: 0 of ") && after.contains("  archives/"), "{after}");
     assert!(full.contains("files shown | repair frames follow (1."), "{full}");
-    assert!(full.rsplit("\x1b[?1049l").next().unwrap().contains("files shown in full"), "{full}");
+    assert!(full.rsplit("\x1b[?1049l").next().unwrap().contains("finished: 2 files shown in full"), "{full}");
 }
 
 #[test]
@@ -1323,7 +1536,7 @@ fn corrupted_frames_are_dropped_and_a_resend_repairs_them() {
     }
     let damaged = needed / 6;
 
-    let stopped = recv_images(&seen, &out, &["--resume"]);
+    let stopped = recv_images(&seen, &out, &[]);
     assert_eq!(stopped.status.code(), Some(2));
     let report = json(&stopped);
     assert_eq!(report["codes_damaged"], damaged, "{report}");
@@ -1334,7 +1547,7 @@ fn corrupted_frames_are_dropped_and_a_resend_repairs_them() {
     let code = report["resend"].as_str().unwrap();
     assert!(dump(&sample, &folder("again"), &["--resend", code, "--overhead", "1.0"]).status.success());
     assert!((names_in(&folder("again")).len() as u64) < needed / 2);
-    let done = json(&recv_images(&folder("again"), &out, &["--resume"]));
+    let done = json(&recv_images(&folder("again"), &out, &[]));
     let (meta, _) = qrx::protocol::unwrap(&payload, qrx::protocol::MAX_BUNDLE_BYTES).unwrap();
     assert_eq!(done["sha256"], meta.sha256, "{done}");
     run(qrx().arg("verify").arg(&sample).arg(out.join("archives")));

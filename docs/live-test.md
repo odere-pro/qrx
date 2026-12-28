@@ -56,7 +56,7 @@ stty size
 | 30 | 141 | 72 | 1 704 |
 | 40 | 181 | 92 | 2 928 |
 
-The commands below use `V=15`, a safe start for a camera, which needs 81 x 42. A default 80 x 24 window fits only version 6. If you cannot enlarge the window, leave `V=` out: the sender then picks the largest version that fits.
+The commands below use `V=15`, a safe start for a camera, which needs 81 x 42. A default 80 x 24 window fits only version 6. If you cannot enlarge the window, leave `V=` out: the sender then picks the largest version that fits, up to 15.
 
 ## Pick a sample
 
@@ -109,7 +109,7 @@ Options, all optional:
 | Variable | Meaning | Default |
 |---|---|---|
 | `S=` | sample to send, or `all` | `project` |
-| `V=` | QR version | largest that fits the window |
+| `V=` | QR version | largest that fits the window, up to 15 |
 | `FPS=` | frames per second | 10 |
 | `SCREEN=camera:N` | read another device: a second display, or a camera pointed at the screen | the main display |
 
@@ -223,7 +223,7 @@ Both machines need this repository built, so the receiver can compare against it
    make live-recv S=docs
    ```
 
-   Add `SRC=iphone` to use an iPhone, or `SRC=camera:N` to use another camera. `target/release/qrx recv --list-cameras` shows the numbers.
+   The receiver shows a menu if it finds several cameras. To skip the menu, add `SRC=iphone` or `SRC=camera:N`. `target/release/qrx recv --list-cameras` shows the numbers.
 
 4. The receiver stops by itself and prints `PASS`. Stop the sender with `q`.
 
@@ -234,10 +234,10 @@ target/release/qrx send ~/work/my-folder notes.pdf
 ```
 
 ```bash
-target/release/qrx recv -o received/ --source iphone --resume
+target/release/qrx recv -o received/ --source iphone
 ```
 
-With `--resume`, a run that you stop with Ctrl-C continues when you run the same command again. Do not use `make live-recv` for this. It deletes its output folder first.
+A run that you stop with `q` or Ctrl-C continues when you run the same command again. Do not use `make live-recv` for this. It deletes its output folder first.
 
 These features need the new version on one or both machines:
 
@@ -245,24 +245,25 @@ These features need the new version on one or both machines:
 |---|---|---|
 | Bar, speed, time left, what the camera sees | new | any |
 | `--source iphone` | new | any |
-| `--resume` while the sender keeps running | new | any |
-| `--resume` after the sender restarts | new | new |
+| Resume while the sender keeps running | new | any |
+| Resume after the sender restarts | new | new |
 | Status of each file | new | new |
-| Resend code (`recv --resume`, then `send --resend`) | new | new |
+| Resend code (from `recv`, then `send --resend`) | new | new |
 
 ## Reading the output
 
 The sender's status lines, under the code:
 
 ```
-[###########-------------------]  38% | 2 of 6 files shown | about 2 s left | q quits
+in progress | [###########-------------------]  38% | 2 of 6 files shown | about 2 s left
+space pauses | q stops
 v15-L 488 B/frame x 8 fps = 3.8 KB/s | 9.7 KB in 21 frames (~3 s) | frame 8
 ```
 
 After one pass, the first line changes:
 
 ```
-6 files shown | repair frames follow (3.0x) | q quits
+in progress | 6 files shown | repair frames follow (3.0x)
 ```
 
 A list of the files follows if the window has free rows under the code.
@@ -279,8 +280,9 @@ A list of the files follows if the window has free rows under the code.
 The receiver while running:
 
 ```
-[####################----------]  66% | 3.3 KB/s | about 3 s left
+in progress | [####################----------]  66% | 3.3 KB/s | about 3 s left
 frames 62 | decoded 55 | packets 14/21 | 2 s
+space pauses | q stops
 4 of 6 files received; gaps fill in when the transfer completes
 ```
 
@@ -361,14 +363,14 @@ target/release/qrx recv -o out/live --force --json --timeout 300 > result.json
 | `uses qrx frame version N` | The two machines have different versions | Update and rebuild qrx on both machines. |
 | `no new packet for N s` | The picture was lost, or the sender repeats packets that are already here | Read the rest of the line. After a resume, wait for the sender to pass the packets that you have. |
 | `no iPhone camera found` | The Mac does not see the iPhone | Unlock the iPhone and keep it near the Mac. Turn on Continuity Camera in the settings of the iPhone. |
-| `going on without --resume` | The packet file is a link, is open to other users, or is in use | Read the reason in the message. Delete that file or use another output folder. |
+| `going on without keeping packets` | The packet file is a link, is open to other users, or is in use | Read the reason in the message. Delete that file or use another output folder. |
 | `decoded` rises, `packets` stuck | receiver is seeing an old or different transfer | Restart the receiver. It also follows a restarted sender by itself after 15 new frames. |
 | `decoded` much lower than `frames` | frames change faster than the camera can read | Lower `FPS`, or lower `V`. |
 | Stripes or gaps through the code | terminal line spacing above 1.0 | Set it to 1.0 in the terminal's settings. |
 | Self-test: `no code yet in N pictures` and N keeps rising | the terminal is not on the captured display, or is covered | Move the terminal to the main display and keep it uncovered, or pass `SCREEN=camera:N` for the display it is on. Enlarge the font if the code is tiny. |
 | `QR version N needs a WxH terminal` | window too small | The message names the largest version that fits. Use it, leave `V=` out, or enlarge the window or shrink the font. |
 | `terminal too small` after resizing | window shrank during a transfer | Enlarge it again; the transfer continues. |
-| Receiver never finishes on a large transfer | too few frames getting through | Check `decoded` is rising. Leave the sender running; it repeats forever. Use `--resume` to continue in a later run. |
+| Receiver never finishes on a large transfer | too few frames getting through | Check `decoded` is rising. Leave the sender running; it repeats forever. If you stop it, run the same command again to continue. |
 | `the transfer arrived damaged` | The packets did not give the right hash | Wait. The receiver collects the transfer again, up to 3 times in total. |
 | `FAIL` from `verify` | the two machines have different samples | Run `make samples` on both. A transfer with a wrong hash is never written, so `FAIL` means the reference differs. |
 | `the resend code belongs to another transfer` | A file, the order of the paths or an option such as `--no-compress` is not the same as in the first run | Send everything again without `--resend`. |

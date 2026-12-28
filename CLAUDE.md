@@ -11,6 +11,7 @@ Pipeline: files -> tar -> zstd -> RaptorQ packets -> QR frames -> camera, screen
 | Command                           | Use                                                  |
 | --------------------------------- | ---------------------------------------------------- |
 | `make build`                      | Release binary at `target/release/qrx`               |
+| `make install`                    | Copy the release binary to `~/.local/bin/qrx`        |
 | `make test`                       | Unit tests, seconds                                  |
 | `make synthetic`                  | In-memory transfer tests                             |
 | `make e2e`                        | End-to-end tests through the real binary             |
@@ -21,7 +22,7 @@ Pipeline: files -> tar -> zstd -> RaptorQ packets -> QR frames -> camera, screen
 | `/transfer <file or folder>`      | Any path through a simulated camera, then compared   |
 
 `recv`, `selftest`, `sim` and `verify` accept `--json`.
-Exit codes of `recv` and `selftest`: `0` success, `1` error or differences, `2` incomplete, `3` timeout, `130` interrupted.
+Exit codes of `recv` and `selftest`: `0` success, `1` error or differences, `2` incomplete, `3` timeout, `130` stopped by the user.
 
 ## Rules
 
@@ -53,4 +54,6 @@ Exit codes of `recv` and `selftest`: `0` success, `1` error or differences, `2` 
 | `src/protocol.rs`, `src/fountain.rs`   | Frame format, packet stream and reassembly      |
 | `src/send.rs`, `src/render.rs`         | Sender and QR drawing                           |
 | `src/recv.rs`, `src/source.rs`         | Receiver and its camera, image and video inputs |
+| `src/guide.rs`, `src/picker.rs`        | Guided mode, path prompts and menus             |
+| `src/control.rs`, `src/progress.rs`    | States, keys and the live view                  |
 | `src/sim.rs`, `src/verify.rs`          | Simulated channel and comparison                |

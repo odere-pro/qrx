@@ -9,10 +9,12 @@ PROFILE ?= camera
 # Live sender: QR version (auto or 3..40) and frames per second.
 V       ?= auto
 FPS     ?= 10
-# Live receiver: camera, camera:N, iphone, or video:<file>.
-SRC     ?= camera
+# Live receiver: empty for a menu, or camera, camera:N, iphone, video:<file>.
+SRC     ?=
 # Self-test reader: empty for the main screen, or camera:N.
 SCREEN  ?=
+# Install folder: the binary goes to $(PREFIX)/bin.
+PREFIX  ?= $(HOME)/.local
 OUT     := out
 
 ifeq ($(S),all)
@@ -23,10 +25,11 @@ SAMPLE := samples/$(S)
 NAME   := $(notdir $(patsubst %/,%,$(S)))
 endif
 
-.PHONY: help build test synthetic e2e check samples demo selftest live-send live-recv cameras clean
+.PHONY: help build install test synthetic e2e check samples demo selftest live-send live-recv cameras clean
 
 help:
 	@echo "make build              build the release binary ($(QRX))"
+	@echo "make install            build, then copy qrx to $(PREFIX)/bin (PREFIX=<dir> to change)"
 	@echo "make test               unit tests"
 	@echo "make synthetic          in-memory tests: pack, frame sequence, read back, compare"
 	@echo "make e2e                end-to-end tests: every sample through clean, lossy and camera channels"
@@ -41,6 +44,12 @@ help:
 
 build:
 	$(CARGO) build --release
+
+install: build
+	mkdir -p "$(PREFIX)/bin"
+	install -m 755 $(QRX) "$(PREFIX)/bin/qrx"
+	@echo "installed $(PREFIX)/bin/qrx"
+	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "$(PREFIX)/bin is not on your PATH; add it to run qrx by name";; esac
 
 test:
 	$(CARGO) test --lib --bins
@@ -73,7 +82,7 @@ live-send: build
 
 live-recv: build
 	rm -rf "$(OUT)/live"
-	$(QRX) recv -o "$(OUT)/live" --source "$(SRC)"
+	$(QRX) recv -o "$(OUT)/live" $(if $(SRC),--source "$(SRC)")
 	$(QRX) verify "$(SAMPLE)" "$(OUT)/live/$(NAME)"
 
 cameras: build

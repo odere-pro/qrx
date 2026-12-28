@@ -31,9 +31,33 @@ WiFi moves 10–100+ MB/s. Both `send` and `recv` print the rate they actually a
 make build
 ```
 
-The binary is `target/release/qrx`.
+The binary is `target/release/qrx`. To run it as `qrx` from any folder, install it:
+
+```bash
+make install
+```
+
+This copies the binary to `~/.local/bin`. Use `make install PREFIX=<dir>` for another place. The command says if that folder is not on your `PATH`.
 
 ## Use
+
+### Guided mode
+
+Run `qrx` with no command, or `qrx start`:
+
+```bash
+qrx
+```
+
+1. Choose to send or to receive.
+2. Type the paths to send, or the folder to save into. Tab completes a name. You can also drag files into the window.
+3. To receive, choose a camera if the machine has several.
+4. Watch the transfer. The keys are in [States and keys](#states-and-keys).
+5. Choose what comes next: continue, try again, start another transfer or quit.
+
+The guided mode prints the same transfer as one command, so you can use that command later. It needs a terminal. A script gets the help text and exit code `1`.
+
+### Direct commands
 
 On the sending machine:
 
@@ -65,12 +89,35 @@ The receiver can start at any time and in any order of frames. It stops by itsel
 
 Each path given to `send` arrives under its own base name: `send samples/project a/b.png` gives `received/project/…` and `received/b.png`. Dot files, dot folders, empty folders, permissions (read, write and execute bits) and non-ASCII names are kept. A link inside a folder is sent as a link; a link given on the command line is followed. Owner and timestamps are not sent. Names with control characters are refused.
 
+### States and keys
+
+The first line of the live view starts with the state of the transfer:
+
+| State | Sender | Receiver |
+|---|---|---|
+| `not started` | It packs the files. | It opens the camera or waits for the first frame. |
+| `in progress` | It shows frames. | It collects packets. |
+| `paused` | The picture stands still. | It ignores the camera. With images or video, it waits. |
+| `stopped` | You stopped it before every file was shown. | You stopped it before the end. |
+| `finished` | Every file was shown in full. | The files are checked and saved. |
+| `error` | The message says why. | The message says why. |
+
+| Key | Effect |
+|---|---|
+| Space or `p` | Pause, and continue |
+| `q` or Esc | Stop, and show a summary |
+| Ctrl-C | Stop at once |
+
+- The two sides do not know the state of each other. A pause on one side does not pause the other side.
+- `--timeout` continues to count during a pause.
+- The receiver reads keys only if its input is a terminal.
+
 ### send
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--fps <n>` | 10 | Frames per second. |
-| `--qr-version <auto\|3..40>` | auto | Code density. `auto` picks the largest that fits the terminal. |
+| `--qr-version <auto\|3..40>` | auto | Code density. `auto` picks the largest that fits the terminal, up to 15. A camera reads that density more easily. Use a number for a higher version. |
 | `--ec <L\|M\|Q\|H>` | L | QR error correction. L holds the most data; lost frames are already covered by the fountain code. |
 | `--no-compress` | off | Skip zstd. |
 | `--name <file>` | stdin.bin | Name given to stdin data on arrival. |
@@ -82,7 +129,8 @@ Each path given to `send` arrives under its own base name: `send samples/project
 In a terminal, the sender draws its progress under the code:
 
 ```
-[############------------------]  40% | 1 of 3 files shown | about 8 s left | q quits
+in progress | [############------------------]  40% | 1 of 3 files shown | about 8 s left
+space pauses | q stops
 v15-L 488 B/frame x 8 fps = 3.8 KB/s | 46.3 KB in 98 frames (~12 s) | frame 40
      shown  docs/notes.txt (1.2 KB)
        52%  docs/report.docx (8.4 KB)
@@ -92,6 +140,7 @@ v15-L 488 B/frame x 8 fps = 3.8 KB/s | 46.3 KB in 98 frames (~12 s) | frame 40
 - "Shown" means that every packet of that file was on the screen once. The sender cannot know what the receiver read.
 - After all files were shown, the sender continues with repair frames. Each one replaces any lost frame.
 - The file list needs free rows under the code. In a small window, only the first line stays.
+- If the window is too small for version 15, a tip says how large it must be and how much more each frame then holds. It stays for 10 seconds.
 - When you stop the sender, it says if every file was shown in full, and names the files that were not.
 
 ### recv
@@ -99,15 +148,17 @@ v15-L 488 B/frame x 8 fps = 3.8 KB/s | 46.3 KB in 98 frames (~12 s) | frame 40
 | Option | Default | Meaning |
 |---|---|---|
 | `-o, --out <dir>` | qrx-out | Folder to unpack into. |
-| `--source <src>` | camera | `camera`, `camera:N`, `iphone`, `images:<dir>` or `video:<file>`. |
+| `--source <src>` | the camera, or a menu | `camera` (the first one), `camera:N`, `iphone`, `images:<dir>` or `video:<file>`. |
 | `--list-cameras` | – | List capture devices and exit. |
 | `--timeout <sec>` | none | Give up after this long, even when the source never opens or has gone silent. |
 | `--max-size <size>` | 256M | Largest transfer to accept, unpacked: bytes, or a number with K, M or G, up to 4G. |
 | `--force` | off | Replace files and folders of the same name in the output folder. |
-| `--resume` | off | Keep the packets of an unfinished transfer in the output folder, and continue from them on the next run. |
+| `--no-resume` | off | Keep no packets of an unfinished transfer. The next run then starts from zero. See [Resume](#resume). |
 | `--json` | off | Print the result as JSON, errors included. |
 
-Exit codes: `0` received and verified, `1` error (a wrong option included), `2` source ended before the transfer was complete, `3` timeout, `130` interrupted with Ctrl-C. Files are written only when the transfer is complete and its hash matches. Without `--resume`, a run that fails leaves nothing behind.
+Exit codes: `0` received and verified, `1` error (a wrong option included), `2` source ended before the transfer was complete, `3` timeout, `130` stopped with `q` or Ctrl-C. Files are written only when the transfer is complete and its hash matches. A run that fails can leave one hidden file with packets, see [Resume](#resume). With `--no-resume`, it leaves nothing behind.
+
+Without `--source`, the receiver shows a menu if it finds several cameras on macOS. Choose with the arrow keys and Enter, or with a number. The menu leaves out screens and "Desk View" cameras. A script, or a run with `--json`, gets camera 0 and no menu.
 
 `--source iphone` reads the camera list on macOS. It takes the first camera with "iPhone" in its name and skips the "Desk View" cameras. If that camera gives no picture, the receiver tries the next one. It prints the camera that it uses.
 
@@ -116,8 +167,9 @@ Exit codes: `0` received and verified, `1` error (a wrong option included), `2` 
 In a terminal, the receiver draws its progress in place. With `--json`, or when the error output is not a terminal, it draws nothing.
 
 ```
-[##################------------]  62% | 3.4 KB/s | about 11 s left
+in progress | [##################------------]  62% | 3.4 KB/s | about 11 s left
 frames 212 | decoded 180 | packets 75/120 | 25 s
+space pauses | q stops
 2 of 4 files received; gaps fill in when the transfer completes
   received  images/diagram.svg (1.4 KB)
   received  images/logo.png (11.9 KB)
@@ -135,19 +187,19 @@ frames 212 | decoded 180 | packets 75/120 | 25 s
 
 #### Resume
 
-With `--resume`, the receiver stores each new packet in a hidden file, `.qrx-resume-…`, in the output folder. Only your user can open that file. If the run stops, run the same command again to continue.
+The receiver stores each new packet in a hidden file, `.qrx-resume-…`, in the output folder. Only your user can open that file. If the run stops, run the same command again to continue.
 
 - The same files at the same QR version continue the same transfer, also after the sender restarts. This needs a sender built from this version or later.
 - A different QR version changes the packet size. The receiver then starts from zero.
 - Any change to the files or to their order starts a new transfer.
 - The receiver deletes the file after a success or a failed hash check. The file of a transfer that you give up stays until you delete it.
-- The receiver does not follow a link at that path. It gives a warning and continues without `--resume`.
+- The receiver does not follow a link at that path. It gives a warning and continues without the file.
 
 #### Resend
 
 While the sender runs, lost and damaged frames need no action. The receiver drops a damaged frame, and the repair frames of the sender replace it. The status line and the result count the damaged frames.
 
-If the transfer stops before it is complete, the receiver lists the files that are not complete. With `--resume`, it also prints a resend code:
+If the transfer stops before it is complete, the receiver lists the files that are not complete. It also prints a resend code, unless you used `--no-resume`:
 
 ```
 0 of 2 files complete; still missing or in part:
@@ -156,7 +208,7 @@ If the transfer stops before it is complete, the receiver lists the files that a
 to send only the missing part, add this to the same send command: --resend 3bc35862-832-27-0
 ```
 
-1. On the receiving machine, run the same `recv --resume` command again.
+1. On the receiving machine, run the same `recv` command again.
 2. On the sending machine, run the same `send` command with the code:
 
    ```bash
@@ -170,7 +222,7 @@ The sender then shows only new repair frames, 27 in this example and not all 57.
 - The sender refuses the code if a file, the order of the paths or an option changed. In that case, send everything again.
 - A damaged frame counts as missing. Its content is not reliable, so the receiver cannot say which file it belonged to. That file shows as `partial` or `missing`.
 - If every frame is good but the hash of the whole transfer is wrong, the receiver cannot find the bad part. It then needs the whole transfer again.
-- With `--json`, the result has the code in `resend` and the state of each file in `files`: `received`, `partial` or `missing`. The number of damaged frames is in `codes_damaged`.
+- With `--json`, the result has the code in `resend` and the state of each file in `files`: `received`, `partial` or `missing`. The state of the transfer is in `state`: `finished`, `stopped` or `error`. The number of damaged frames is in `codes_damaged`.
 
 If a complete transfer fails its hash check and the source is a camera, the receiver collects it again. After 3 damaged transfers it stops with an error.
 
@@ -317,6 +369,8 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `src/bundle.rs` | pack paths to tar, safe unpack |
 | `src/fountain.rs` | RaptorQ packet stream and assembler |
 | `src/render.rs` | QR matrix to terminal half-blocks or image |
+| `src/guide.rs`, `src/picker.rs` | guided mode, path prompts and menus |
+| `src/control.rs` | states of a transfer, and the keys that pause and stop |
 | `src/send.rs` | live sender and frame dump |
 | `src/source.rs` | frame sources: camera, image folder, video |
 | `src/decode.rs` | QR decoding |

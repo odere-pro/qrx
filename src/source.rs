@@ -417,18 +417,21 @@ static INTERRUPT_NOTE: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn handle_interrupts() {
     INTERRUPT_HANDLER.call_once(|| {
-        let _ = ctrlc::set_handler(|| {
-            stop_all();
-            let _unpacked = crate::bundle::stop_unpacking();
-            let _screen = crate::send::release_terminal();
-            let mut errors = std::io::stderr().lock();
-            let _ = writeln!(errors);
-            if let Some(note) = INTERRUPT_NOTE.try_lock().ok().and_then(|note| note.clone()) {
-                let _ = writeln!(errors, "{note}");
-            }
-            std::process::exit(130);
-        });
+        let _ = ctrlc::set_handler(|| interrupt());
     });
+}
+
+pub fn interrupt() -> ! {
+    stop_all();
+    let _unpacked = crate::bundle::stop_unpacking();
+    let _screen = crate::send::release_terminal();
+    crate::control::restore_keys();
+    let mut errors = std::io::stderr().lock();
+    let _ = writeln!(errors);
+    if let Some(note) = INTERRUPT_NOTE.try_lock().ok().and_then(|note| note.clone()) {
+        let _ = writeln!(errors, "{note}");
+    }
+    std::process::exit(130);
 }
 
 pub fn say_when_interrupted(note: Option<String>) {
@@ -539,6 +542,13 @@ pub mod camera {
     pub fn find_iphones(listing: &str) -> Vec<(u32, String)> {
         devices(listing)
             .filter(|(_, name)| name.contains("iPhone") && !name.contains("Desk View"))
+            .map(|(index, name)| (index, name.to_string()))
+            .collect()
+    }
+
+    pub fn choices(listing: &str) -> Vec<(u32, String)> {
+        devices(listing)
+            .filter(|(_, name)| !name.starts_with("Capture screen") && !name.contains("Desk View"))
             .map(|(index, name)| (index, name.to_string()))
             .collect()
     }
@@ -695,6 +705,12 @@ mod tests {
         let second = read_pgm(&mut reader).unwrap().unwrap();
         assert_eq!(second.as_raw(), b"\n ");
         assert!(read_pgm(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_menu_offers_cameras_only() {
+        let listing = "[0] FaceTime HD Camera\n[1] iPhone Camera\n[2] iPhone Desk View Camera\n[3] Capture screen 0";
+        assert_eq!(camera::choices(listing), [(0, "FaceTime HD Camera".to_string()), (1, "iPhone Camera".to_string())]);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use anyhow::Result;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use qrcode::EcLevel;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
@@ -12,17 +12,19 @@ use qrx::resend::ResendCode;
 use qrx::send::{self, SendOpts};
 use qrx::sim::{self, SimOpts};
 use qrx::source::{self, SourceSpec};
-use qrx::{render, verify};
+use qrx::{guide, render, verify};
 
 #[derive(Parser)]
-#[command(name = "qrx", version, about = "Screen-to-screen file transfer over animated QR codes")]
+#[command(name = "qrx", version, about = "Screen-to-screen file transfer over animated QR codes", after_help = "Run qrx with no command to be guided step by step.")]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(about = "Choose step by step what to send or receive; the same as qrx with no command")]
+    Start,
     #[command(about = "Show files and folders as QR frames in this terminal")]
     Send(SendArgs),
     #[command(about = "Read QR frames from a camera, images or a video and write the files")]
@@ -39,9 +41,9 @@ enum Command {
 struct SelftestArgs {
     #[arg(required = true, help = "Files and folders to send and read back")]
     paths: Vec<PathBuf>,
-    #[arg(long, default_value_t = 10.0, help = "Frames per second")]
+    #[arg(long, default_value_t = send::DEFAULT_FPS, help = "Frames per second")]
     fps: f64,
-    #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version 3..40, or `auto` to fit the terminal")]
+    #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version 3..40, or `auto`: the largest that fits the terminal, up to 15")]
     qr_version: QrVersion,
     #[arg(long, default_value = "L", value_parser = render::parse_ec, help = "Error-correction level: L, M, Q or H")]
     ec: EcLevel,
@@ -63,9 +65,9 @@ struct SelftestArgs {
 struct SendArgs {
     #[arg(required = true, help = "Files and folders to send, or `-` for stdin")]
     paths: Vec<PathBuf>,
-    #[arg(long, default_value_t = 10.0, help = "Frames per second")]
+    #[arg(long, default_value_t = send::DEFAULT_FPS, help = "Frames per second")]
     fps: f64,
-    #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version 3..40, or `auto` to fit the terminal")]
+    #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version 3..40, or `auto`: the largest that fits the terminal, up to 15")]
     qr_version: QrVersion,
     #[arg(long, default_value = "L", value_parser = render::parse_ec, help = "Error-correction level: L, M, Q or H")]
     ec: EcLevel,
@@ -79,7 +81,7 @@ struct SendArgs {
     px: u32,
     #[arg(long, default_value = "stdin.bin", help = "File name for stdin data on the receiving side")]
     name: String,
-    #[arg(long, value_name = "CODE", help = "Send only the missing part of an unfinished transfer: the code that `recv --resume` prints")]
+    #[arg(long, value_name = "CODE", help = "Send only the missing part of an unfinished transfer: the code that `recv` prints")]
     resend: Option<ResendCode>,
     #[arg(long, hide = true)]
     max_frames: Option<u64>,
@@ -89,8 +91,8 @@ struct SendArgs {
 struct RecvArgs {
     #[arg(short, long, default_value = "qrx-out", help = "Folder to unpack into")]
     out: PathBuf,
-    #[arg(long, default_value = "camera", help = "camera[:N], iphone, images:<dir> or video:<file>")]
-    source: SourceSpec,
+    #[arg(long, help = "camera[:N], iphone, images:<dir> or video:<file> [default: the camera, or a menu if there are several]")]
+    source: Option<SourceSpec>,
     #[arg(long, help = "List cameras and exit")]
     list_cameras: bool,
     #[arg(long, value_name = "SEC", help = "Give up after this many seconds, counting the time to open the source")]
@@ -99,8 +101,10 @@ struct RecvArgs {
     max_size: u64,
     #[arg(long, help = "Replace files and folders of the same name in the output folder")]
     force: bool,
-    #[arg(long, help = "Keep the packets of an unfinished transfer in the output folder, and continue from them on the next run")]
+    #[arg(long, hide = true, overrides_with = "no_resume")]
     resume: bool,
+    #[arg(long, overrides_with = "resume", help = "Keep no packets of an unfinished transfer; without this, the next run continues from them")]
+    no_resume: bool,
     #[arg(long, help = "Print the result as JSON")]
     json: bool,
 }
@@ -187,7 +191,7 @@ fn report(json: bool, value: &impl serde::Serialize, text: impl FnOnce() -> Stri
 
 fn wants_json(command: &Command) -> bool {
     match command {
-        Command::Send(_) => false,
+        Command::Start | Command::Send(_) => false,
         Command::Recv(args) => args.json,
         Command::Sim(args) => args.json,
         Command::Verify(args) => args.json,
@@ -195,8 +199,9 @@ fn wants_json(command: &Command) -> bool {
     }
 }
 
-fn run(cli: Cli) -> Result<u8> {
-    match cli.command {
+fn run(command: Command) -> Result<u8> {
+    match command {
+        Command::Start => guide::run(),
         Command::Send(args) => {
             let done = send::run(&SendOpts {
                 inputs: args.paths,
@@ -249,7 +254,7 @@ fn run(cli: Cli) -> Result<u8> {
                 json: args.json,
                 max_bytes: args.max_size,
                 force: args.force,
-                resume: args.resume,
+                resume: args.resume || !args.no_resume,
             })?;
             report(args.json, &result, || result.render())?;
             Ok(result.exit_code)
@@ -305,8 +310,12 @@ fn main() -> ExitCode {
             return ExitCode::from(u8::from(error.use_stderr()));
         }
     };
-    let json = wants_json(&cli.command);
-    match run(cli) {
+    let Some(command) = cli.command.or_else(|| guide::possible().then_some(Command::Start)) else {
+        let _ = write!(std::io::stderr(), "{}", Cli::command().render_help());
+        return ExitCode::from(1);
+    };
+    let json = wants_json(&command);
+    match run(command) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             let error = format!("{error:#}");
