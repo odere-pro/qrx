@@ -1,6 +1,8 @@
 # Live test guide
 
-How to run a real transfer and check the result. Five ways, from least to most equipment:
+How to run a real transfer and check the result. If you have two laptops, start with the [first camera check](#first-camera-check).
+
+There are five ways, from least to most equipment:
 
 | Option | Needs | Uses a camera |
 |---|---|---|
@@ -57,6 +59,59 @@ stty size
 | 40 | 181 | 92 | 2 928 |
 
 The commands below use `V=15`, a safe start for a camera, which needs 81 x 42. A default 80 x 24 window fits only version 6. If you cannot enlarge the window, leave `V=` out: the sender then picks the largest version that fits, up to 15.
+
+On a new clone, run `make samples` once. Git does not store the empty folder in `samples/project`, and `verify` needs it.
+
+## First camera check
+
+This check shows if the camera of each laptop can read the screen of the other one. Two-way transfers need both directions, so do this check first. Earlier runs on a second machine decoded nothing.
+
+1. Build the same branch on both machines with `make build`.
+2. Put the laptops face to face. The code must fill most of the camera picture.
+3. On the sending machine, open a window of at least 61 x 32 characters and run:
+
+   ```bash
+   target/release/qrx send samples/docs --qr-version 10 --fps 5
+   ```
+
+4. On the receiving machine, run this command. If a menu appears, choose the laptop camera.
+
+   ```bash
+   target/release/qrx recv -o ~/qrx-test-1 --save-picture ~/qrx-test-1.png
+   ```
+
+5. If macOS asks for the **Camera** permission, allow it. Then restart the terminal app and run the command again.
+6. Wait for the `received` line, or stop with `q` after 30 seconds.
+7. Compare the result:
+
+   ```bash
+   target/release/qrx verify samples/docs ~/qrx-test-1/docs
+   ```
+
+8. Change the roles of the two machines and repeat steps 3 to 7.
+9. If version 10 works in both directions, repeat all runs with `--qr-version 15` and a window of 81 x 42.
+
+Use a new number in `qrx-test-1` for each run. The receiver never replaces files or a picture from an earlier run.
+
+| Run | `frames` | `decoded` | Result |
+|---|---|---|---|
+| Version 10, first direction | | | |
+| Version 10, roles changed | | | |
+| Version 15, first direction | | | |
+| Version 15, roles changed | | | |
+
+If `decoded` stays at 0, open the saved picture:
+
+| In the picture | What to do |
+|---|---|
+| The code is a white area with no detail | Lower the brightness of the sending screen. |
+| The code is not sharp | Move the laptops apart or closer until it is sharp. |
+| The code is small or cut off | Move or turn the laptops until the code fills most of the picture. |
+| A bright reflection covers the code | Change the angle of the screen or the light in the room. |
+| The code is sharp and complete | Keep the picture. The problem is then in the decoder. |
+
+> [!warning]
+> Check the picture before you share it. It shows everything in front of the camera.
 
 ## Pick a sample
 
@@ -179,7 +234,7 @@ The same works for a phone video of the screen: record, move the file to the com
 
 ## C. One Mac with an iPhone as the camera
 
-Continuity Camera makes the iPhone a camera of the Mac, so a single Mac can film its own screen.
+Continuity Camera makes the iPhone a camera of the Mac, so a single Mac can film its own screen. The two-way version will not have this option.
 
 1. Put the iPhone on a stand facing the Mac's screen, about 30–40 cm away, with the sender's window filling most of the picture.
 
@@ -399,7 +454,7 @@ target/release/qrx send samples/docs --qr-version 6 --frames-out out/frames
 target/release/qrx selftest samples/docs --source images:out/frames
 ```
 
-The frame sequence in memory, across every sample, QR version and channel fault:
+The frame sequence in memory, across every sample, QR version and channel fault, and two linked engines that send in both directions:
 
 ```bash
 make synthetic

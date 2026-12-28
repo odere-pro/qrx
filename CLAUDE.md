@@ -24,6 +24,16 @@ Pipeline: files -> tar -> zstd -> RaptorQ packets -> QR frames -> camera, screen
 `recv`, `selftest`, `sim` and `verify` accept `--json`.
 Exit codes of `recv` and `selftest`: `0` success, `1` error or differences, `2` incomplete, `3` timeout, `130` stopped by the user.
 
+## Skills
+
+| Skill | Use it when |
+| --- | --- |
+| `use-qrx` | A person wants to send or receive files, or asks about a command or its output |
+| `qrx-camera-check` | A person tests with a real camera, or `decoded` stays at 0 |
+| `qrx-develop` | You change the code, or need the state, the decisions or the next steps |
+
+If a change affects a command, an option or a message, update the skills in the same change.
+
 ## Rules
 
 - Write no comments in Rust code. CLI help text goes in `help = "..."` attributes in `src/main.rs`.
@@ -48,7 +58,6 @@ Exit codes of `recv` and `selftest`: `0` success, `1` error or differences, `2` 
 | Path                                   | Content                                         |
 | -------------------------------------- | ----------------------------------------------- |
 | [README.md](README.md)                 | Options, frame layout, file map, limits         |
-| [HANDOVER.md](HANDOVER.md)             | Current state, design decisions, open questions |
 | [docs/live-test.md](docs/live-test.md) | Screen and camera tests, troubleshooting        |
 | `src/bundle.rs`                        | Packing and safe unpacking                      |
 | `src/protocol.rs`, `src/fountain.rs`   | Frame format, packet stream and reassembly      |

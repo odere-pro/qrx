@@ -31,7 +31,7 @@ help:
 	@echo "make build              build the release binary ($(QRX))"
 	@echo "make install            build, then copy qrx to $(PREFIX)/bin (PREFIX=<dir> to change)"
 	@echo "make test               unit tests"
-	@echo "make synthetic          in-memory tests: pack, frame sequence, read back, compare"
+	@echo "make synthetic          in-memory tests: frame sequences, and two linked engines"
 	@echo "make e2e                end-to-end tests: every sample through clean, lossy and camera channels"
 	@echo "make check              test + synthetic + e2e"
 	@echo "make samples            regenerate samples/"

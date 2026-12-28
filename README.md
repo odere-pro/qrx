@@ -7,6 +7,9 @@ sender:    files, folders -> tar -> zstd -> RaptorQ packets -> QR frames in the 
 receiver:  camera / images / video -> QR decode -> RaptorQ -> SHA-256 check -> unpack
 ```
 
+> [!note]
+> The tests use stored frames and a simulated camera. No transfer through a real camera is confirmed yet. [docs/live-test.md](docs/live-test.md#first-camera-check) has the first check.
+
 ## Speed
 
 This does not beat WiFi. One QR frame holds 0.1–2.9 KB and a camera reads 10–30 frames a second.
@@ -27,8 +30,24 @@ WiFi moves 10–100+ MB/s. Both `send` and `recv` print the rate they actually a
 - `ffmpeg` on `PATH` on the receiving machine, for camera and video input. Not needed for sending.
 - macOS or Linux.
 
+On macOS, install them with:
+
 ```bash
-make build
+xcode-select --install
+```
+
+```bash
+brew install rust cmake ffmpeg
+```
+
+Then get the project and build it. The first build compiles the QR decoder from C++ source, so it takes longer than later builds.
+
+```bash
+git clone https://github.com/odere-pro/qrx.git
+```
+
+```bash
+cd qrx && make build
 ```
 
 The binary is `target/release/qrx`. To run it as `qrx` from any folder, install it:
@@ -250,6 +269,39 @@ The receiver does not trust the sender:
 
 Exit codes: `0` pass, `1` differences or an error, `2` stopped or incomplete, `3` timeout. Reading the screen is set up for macOS only.
 
+## Two-way transfers, in development
+
+A later version will link two terminals that face each other. Each terminal will show two codes at once and read the two codes of the other one:
+
+- The **data code** carries the file list, the choice of files and the file contents.
+- The **system code** carries the state, the progress, the missing packets, a pause and a stop.
+
+The engine for this is built and tested in memory. No command uses it yet, so `send` and `recv` still work in one direction.
+
+| What changes | How |
+|---|---|
+| The app tells the two codes apart | Each code has its type in the first byte. The position on the screen has no effect. |
+| Only the necessary files are sent | The sender shows a list with a SHA-256 for each file. The receiver skips the files that it has, and chooses from the others. |
+| Only the missing part is sent again | The receiver reports the missing packets and the damaged files by itself. No resend code is necessary. |
+| Both sides have the same state | A pause or a stop on one side reaches the other side. |
+| "Finished" is certain | The sender is told when the files are checked and saved. |
+
+Both machines will then need a camera. `send`, `recv`, `selftest` and the iPhone camera will be removed. The [`qrx-develop` skill](.claude/skills/qrx-develop/SKILL.md) has the state of the work and the next steps.
+
+## Use with an AI agent
+
+Open this folder in Claude Code and say what you want in your own words. The project has three skills, and the agent loads the correct one by itself:
+
+| Skill | Ask for example | What it does |
+|---|---|---|
+| `use-qrx` | "Send my notes folder to the other laptop" | Gives the commands for both machines, explains the result, and continues a stopped transfer |
+| `qrx-camera-check` | "The receiver shows decoded 0" | Guides the first camera test and finds the cause from the output or the saved picture |
+| `qrx-develop` | "What is next in qrx?" | Has the state, the decisions and the next steps for a code change |
+
+`/transfer <path>` sends a path through a simulated camera, and `/check` runs the linter and all tests.
+
+You start each live transfer yourself in a terminal, because it needs a visible window and a macOS permission.
+
 ## Checking results without a camera
 
 These work the same for a person and for a script: no terminal UI, non-zero exit on failure, JSON on request.
@@ -289,7 +341,9 @@ Unit tests: frame format, bundle packing and unsafe-path rejection, fountain cod
 make synthetic
 ```
 
-Synthetic end-to-end tests, all in memory: pack data, produce the frame sequence, pass it through a faulty channel, read it back, unpack, compare. They cover every sample file on its own, every QR version with every error-correction level through real QR images, payloads from empty to 8 MB, 40 random folder trees with awkward names, and channels that lose up to 80% of frames, repeat, reorder and damage them. About 4 seconds.
+Synthetic end-to-end tests, all in memory: pack data, produce the frame sequence, pass it through a faulty channel, read it back, unpack, compare. They cover every sample file on its own, every QR version with every error-correction level through real QR images, payloads from empty to 8 MB, 40 random folder trees with awkward names, and channels that lose up to 80% of frames, repeat, reorder and damage them.
+
+The same command runs `tests/link.rs`. There, two complete engines exchange folders in both directions. The channel loses up to 80% of the codes and damages up to 50%. The tests also cover a pause, a stop, a restart, a blind camera, a third screen and hostile lists.
 
 ```bash
 make e2e
@@ -301,7 +355,7 @@ End-to-end tests drive the real binary: `send --frames-out` → `sim` → `recv`
 make check
 ```
 
-Runs all three.
+Runs all three, in about 1 minute.
 
 ## Samples
 
@@ -309,7 +363,7 @@ Runs all three.
 
 ## Live test
 
-[docs/live-test.md](docs/live-test.md) is the step-by-step guide. It covers five setups: a one-command self-test, screen capture on one machine, a screen recording file, an iPhone as the Mac's camera, and two machines. It also explains the output, how to measure speed, and what to do when something does not decode.
+[docs/live-test.md](docs/live-test.md) is the step-by-step guide. It starts with a check of both laptop cameras. Then it covers five setups: a self-test, screen capture, a screen recording file, an iPhone as the camera, and two machines. It also explains the output, how to measure speed, and what to do when something does not decode.
 
 The quickest check needs one Mac and one terminal. It draws the code, reads it back from the screen, and compares:
 
@@ -356,6 +410,33 @@ It prints the transfer rate and `PASS` or `FAIL`.
 | 21… | symbol |
 | last 4 | CRC-32 of the rest |
 
+The two-way engine uses version 2, which has two types of frame. No command shows them yet.
+
+| Bytes | Data frame |
+|---|---|
+| 0 | `0xD2` |
+| 1–4 | session number of the side that shows the code |
+| 5 | type of the object: idle, list, answer or batch; a batch also has its round and a mark for the last one |
+| 6–9 | object id, the first 4 bytes of its SHA-256 |
+| 10–21 | RaptorQ transmission info |
+| 22–25 | RaptorQ block number and symbol id |
+| 26… | symbol |
+| last 4 | CRC-32 of the rest |
+
+| Bytes | System frame, 43 bytes |
+|---|---|
+| 0 | `0xE2` |
+| 1–4, 5–8 | session number of this side, and of the other side or 0 |
+| 9 | state of the transfer |
+| 10 | marks: paused, leaving, saw the other side leave |
+| 11–12 | number of the last pause or continue, so the newer one wins |
+| 13–16 | data frames read |
+| 17 | result for the object in view: receiving, complete, damaged, saved or refused; `0xFF` if there is none |
+| 18–38 | type and id of that object, packets held, packets needed, largest gap in one block, next repair packet |
+| 39–42 | CRC-32 of the rest |
+
+The engine checks the CRC before it uses the type. It ignores its own codes, codes of a third screen and codes from other apps.
+
 RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged frame before it reaches the decoder.
 
 **Display.** Each character cell shows two modules using ` `, `▀`, `▄`, `█` in fixed black on white, so the terminal theme has no effect. Each frame is one write inside a synchronized update to avoid tearing.
@@ -372,6 +453,9 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `src/render.rs` | QR matrix to terminal half-blocks or image |
 | `src/guide.rs`, `src/picker.rs` | guided mode, path prompts and menus |
 | `src/control.rs` | states of a transfer, and the keys that pause and stop |
+| `src/link.rs` | two-way engine: both directions, pause, stop, repeats; not in use yet |
+| `src/offer.rs` | two-way file list, comparison with a folder, choice and batches |
+| `src/inbox.rs` | two-way saving, file by file |
 | `src/send.rs` | live sender and frame dump |
 | `src/source.rs` | frame sources: camera, image folder, video |
 | `src/decode.rs` | QR decoding |
@@ -384,14 +468,16 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `src/verify.rs` | tree comparison |
 | `examples/gen-samples.rs` | builds `samples/` |
 | `tests/synthetic.rs` | in-memory frame-sequence tests |
+| `tests/link.rs` | two-way tests with two engines and a faulty channel |
 | `tests/e2e.rs` | end-to-end tests through the binary |
 | `docs/live-test.md` | live test guide |
-| `HANDOVER.md` | project state, first steps on a new machine, open questions |
 | `CLAUDE.md` | instructions Claude Code loads by itself |
+| `.claude/skills/` | skills for an AI agent, see [Use with an AI agent](#use-with-an-ai-agent) |
 | `.claude/commands/` | `/check` runs the linter and all tests; `/transfer <path>` sends a path through a simulated camera |
 
 ## Limits
 
 - One transfer at a time, up to 4 GB and 1,048,576 packets; the receiver accepts 256 MB unless `--max-size` raises it. In practice the channel speed sets the limit.
+- Nothing is encrypted. Any person or camera that sees the code can read the files.
 - Camera input is a single stream; the receiver looks at every frame it is given.
 - Not tested on Windows.
