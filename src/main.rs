@@ -46,7 +46,7 @@ struct SelftestArgs {
     ec: EcLevel,
     #[arg(long, help = "Send the bundle without zstd compression")]
     no_compress: bool,
-    #[arg(long, help = "What reads the frames: camera:N, images:<dir> or video:<file> [default: the main screen]")]
+    #[arg(long, help = "What reads the frames: camera:N, iphone, images:<dir> or video:<file> [default: the main screen]")]
     source: Option<SourceSpec>,
     #[arg(long, value_name = "SEC", help = "Give up after this many seconds [default: four passes plus 30]")]
     timeout: Option<f64>,
@@ -86,7 +86,7 @@ struct SendArgs {
 struct RecvArgs {
     #[arg(short, long, default_value = "qrx-out", help = "Folder to unpack into")]
     out: PathBuf,
-    #[arg(long, default_value = "camera", help = "camera[:N], images:<dir> or video:<file>")]
+    #[arg(long, default_value = "camera", help = "camera[:N], iphone, images:<dir> or video:<file>")]
     source: SourceSpec,
     #[arg(long, help = "List cameras and exit")]
     list_cameras: bool,
@@ -96,6 +96,8 @@ struct RecvArgs {
     max_size: u64,
     #[arg(long, help = "Replace files and folders of the same name in the output folder")]
     force: bool,
+    #[arg(long, help = "Keep the packets of an unfinished transfer in the output folder, and continue from them on the next run")]
+    resume: bool,
     #[arg(long, help = "Print the result as JSON")]
     json: bool,
 }
@@ -242,6 +244,7 @@ fn run(cli: Cli) -> Result<u8> {
                 json: args.json,
                 max_bytes: args.max_size,
                 force: args.force,
+                resume: args.resume,
             })?;
             report(args.json, &result, || result.render())?;
             Ok(result.exit_code)

@@ -150,10 +150,17 @@ pub fn run(opts: &SelfTestOpts) -> Result<SelfTestResult> {
         Some(spec) => spec.clone(),
         None => SourceSpec::Camera(source::camera::screen()?),
     };
-    if let SourceSpec::Camera(index) = &spec
-        && !opts.json
-    {
-        eprintln!("opening capture device {index}; if macOS asks for screen recording or camera access, allow it");
+    let say = |line: &str| {
+        if !opts.json {
+            eprintln!("{line}");
+        }
+    };
+    match &spec {
+        SourceSpec::Camera(index) => {
+            say(&format!("opening capture device {index}; if macOS asks for screen recording or camera access, allow it"))
+        }
+        SourceSpec::Iphone => say("looking for an iPhone camera; if macOS asks for camera access, allow it"),
+        _ => {}
     }
     let mut result = SelfTestResult {
         ok: false,
@@ -177,7 +184,7 @@ pub fn run(opts: &SelfTestOpts) -> Result<SelfTestResult> {
         exit_code: 2,
     };
     let deadline = recv::deadline_after(Instant::now(), timeout);
-    let mut frames = match source::open(&spec, Some(deadline)) {
+    let mut frames = match source::open(&spec, Some(deadline), &say) {
         Ok(frames) => frames,
         Err(error) if Instant::now() >= deadline => {
             result.error = Some(format!("timeout after {timeout} s: {error:#}"));
@@ -194,8 +201,8 @@ pub fn run(opts: &SelfTestOpts) -> Result<SelfTestResult> {
     let reader = {
         let (seen, stop, finished) = (seen.clone(), stop.clone(), finished.clone());
         std::thread::spawn(move || {
-            let result = recv::collect(frames.as_mut(), Some(deadline), protocol::MAX_BUNDLE_BYTES, &|_| Ok(()), &mut |stats| {
-                *seen.lock().unwrap() = stats.clone();
+            let result = recv::collect(frames.as_mut(), Some(deadline), protocol::MAX_BUNDLE_BYTES, &|_| Ok(()), &mut |receiver| {
+                *seen.lock().unwrap() = receiver.stats.clone();
                 !stop.load(Ordering::SeqCst)
             });
             finished.store(true, Ordering::SeqCst);
@@ -338,6 +345,7 @@ mod tests {
             codes_rejected: 0,
             packets_unique: 96,
             packets_needed: 96,
+            packets_resumed: 0,
             refused: None,
         };
         let text = result(None, stats, 0).render();

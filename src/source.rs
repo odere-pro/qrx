@@ -5,12 +5,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
+
+use crate::bundle::printable;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceSpec {
     Camera(u32),
+    Iphone,
     Images(PathBuf),
     Video(PathBuf),
 }
@@ -22,6 +25,9 @@ impl FromStr for SourceSpec {
         if s == "camera" {
             return Ok(SourceSpec::Camera(0));
         }
+        if s == "iphone" {
+            return Ok(SourceSpec::Iphone);
+        }
         if let Some(index) = s.strip_prefix("camera:") {
             return index.parse().map(SourceSpec::Camera).map_err(|_| format!("bad camera index {index:?}"));
         }
@@ -31,7 +37,7 @@ impl FromStr for SourceSpec {
         if let Some(file) = s.strip_prefix("video:") {
             return Ok(SourceSpec::Video(PathBuf::from(file)));
         }
-        Err(format!("source must be camera[:N], images:<dir> or video:<file>, got {s:?}"))
+        Err(format!("source must be camera[:N], iphone, images:<dir> or video:<file>, got {s:?}"))
     }
 }
 
@@ -39,6 +45,7 @@ impl std::fmt::Display for SourceSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SourceSpec::Camera(index) => write!(f, "camera:{index}"),
+            SourceSpec::Iphone => write!(f, "iphone"),
             SourceSpec::Images(dir) => write!(f, "images:{}", dir.display()),
             SourceSpec::Video(file) => write!(f, "video:{}", file.display()),
         }
@@ -55,11 +62,50 @@ pub trait FrameSource: Send {
     }
 }
 
-pub fn open(spec: &SourceSpec, deadline: Option<Instant>) -> Result<Box<dyn FrameSource>> {
+fn first_that_opens<T>(
+    cameras: &[(u32, String)],
+    say: &dyn Fn(&str),
+    open: &mut dyn FnMut(u32) -> Result<T>,
+) -> Result<T> {
+    let mut last_error = None;
+    for (index, name) in cameras {
+        let name = printable(name);
+        say(&format!("using camera {index}, {name}"));
+        match open(*index) {
+            Ok(opened) => return Ok(opened),
+            Err(error) => {
+                say(&format!("camera {index}, {name}, gave no picture"));
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no camera to open")))
+}
+
+fn open_iphone(deadline: Option<Instant>, say: &dyn Fn(&str)) -> Result<FfmpegSource> {
+    let listing = camera::list()?;
+    let cameras = camera::find_iphones(&listing);
+    if cameras.is_empty() {
+        bail!(
+            "no iPhone camera found. Unlock the iPhone, keep it near this Mac, and turn on Continuity Camera under \
+             Settings > General > AirPlay & Continuity. These devices are available:\n{}",
+            listing.lines().map(printable).collect::<Vec<_>>().join("\n")
+        );
+    }
+    first_that_opens(&cameras, say, &mut |index| {
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            bail!("no time left to open camera {index}");
+        }
+        FfmpegSource::camera(index, deadline)
+    })
+}
+
+pub fn open(spec: &SourceSpec, deadline: Option<Instant>, say: &dyn Fn(&str)) -> Result<Box<dyn FrameSource>> {
     Ok(match spec {
         SourceSpec::Images(dir) => Box::new(ImageDirSource::open(dir)?),
         SourceSpec::Video(file) => Box::new(FfmpegSource::video(file)?),
         SourceSpec::Camera(index) => Box::new(FfmpegSource::camera(*index, deadline)?),
+        SourceSpec::Iphone => Box::new(open_iphone(deadline, say)?),
     })
 }
 
@@ -367,6 +413,7 @@ impl Drop for FfmpegSource {
 
 static CHILDREN: Mutex<Vec<Weak<Mutex<Child>>>> = Mutex::new(Vec::new());
 static INTERRUPT_HANDLER: Once = Once::new();
+static INTERRUPT_NOTE: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn handle_interrupts() {
     INTERRUPT_HANDLER.call_once(|| {
@@ -374,10 +421,18 @@ pub fn handle_interrupts() {
             stop_all();
             let _unpacked = crate::bundle::stop_unpacking();
             let _screen = crate::send::release_terminal();
-            let _ = writeln!(std::io::stderr());
+            let mut errors = std::io::stderr().lock();
+            let _ = writeln!(errors);
+            if let Some(note) = INTERRUPT_NOTE.try_lock().ok().and_then(|note| note.clone()) {
+                let _ = writeln!(errors, "{note}");
+            }
             std::process::exit(130);
         });
     });
+}
+
+pub fn say_when_interrupted(note: Option<String>) {
+    *INTERRUPT_NOTE.lock().unwrap_or_else(PoisonError::into_inner) = note;
 }
 
 fn kill_on_interrupt(child: &Arc<Mutex<Child>>) {
@@ -470,11 +525,22 @@ pub mod camera {
     use anyhow::Result;
     use std::process::{Command, Stdio};
 
-    pub fn find_screen(listing: &str) -> Option<u32> {
-        listing.lines().find_map(|line| {
+    fn devices(listing: &str) -> impl Iterator<Item = (u32, &str)> {
+        listing.lines().filter_map(|line| {
             let (index, name) = line.trim().strip_prefix('[')?.split_once(']')?;
-            name.trim().starts_with("Capture screen").then(|| index.trim().parse().ok())?
+            Some((index.trim().parse().ok()?, name.trim()))
         })
+    }
+
+    pub fn find_screen(listing: &str) -> Option<u32> {
+        devices(listing).find(|(_, name)| name.starts_with("Capture screen")).map(|(index, _)| index)
+    }
+
+    pub fn find_iphones(listing: &str) -> Vec<(u32, String)> {
+        devices(listing)
+            .filter(|(_, name)| name.contains("iPhone") && !name.contains("Desk View"))
+            .map(|(index, name)| (index, name.to_string()))
+            .collect()
     }
 
     pub fn screen() -> Result<u32> {
@@ -580,7 +646,32 @@ mod tests {
     }
 
     #[test]
+    fn finds_iphone_cameras_but_not_desk_views() {
+        let listing = "[0] FaceTime HD Camera\n[1] iPhone Camera\n[2] iPhone (Test) Camera\n[3] iPhone Desk View Camera\n\
+                       [4] iPhone (Test) Desk View Camera\n[5] Capture screen 0";
+        assert_eq!(camera::find_iphones(listing), [(1, "iPhone Camera".into()), (2, "iPhone (Test) Camera".into())]);
+        assert!(camera::find_iphones("[0] FaceTime HD Camera\n[x] iPhone Camera").is_empty());
+        assert!(camera::find_iphones("").is_empty());
+    }
+
+    #[test]
+    fn the_next_iphone_is_tried_when_one_gives_no_picture() {
+        let cameras = [(1, "iPhone Camera".to_string()), (2, "iPhone (Test) Camera".to_string())];
+        let said = std::cell::RefCell::new(Vec::new());
+        let say = |line: &str| said.borrow_mut().push(line.to_string());
+        let opened = first_that_opens(&cameras, &say, &mut |index| if index == 2 { Ok(index) } else { bail!("dark") });
+        assert_eq!(opened.unwrap(), 2);
+        assert_eq!(
+            said.take(),
+            ["using camera 1, iPhone Camera", "camera 1, iPhone Camera, gave no picture", "using camera 2, iPhone (Test) Camera"]
+        );
+        let none: Result<u32> = first_that_opens(&cameras, &say, &mut |index| bail!("camera {index} is dark"));
+        assert_eq!(none.unwrap_err().to_string(), "camera 2 is dark");
+    }
+
+    #[test]
     fn source_spec_parses() {
+        assert_eq!("iphone".parse::<SourceSpec>().unwrap(), SourceSpec::Iphone);
         assert_eq!("camera".parse::<SourceSpec>().unwrap(), SourceSpec::Camera(0));
         assert_eq!("camera:2".parse::<SourceSpec>().unwrap(), SourceSpec::Camera(2));
         assert_eq!("images:/tmp/f".parse::<SourceSpec>().unwrap(), SourceSpec::Images("/tmp/f".into()));

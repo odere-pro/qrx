@@ -10,7 +10,7 @@ use std::sync::{PoisonError, RwLock, RwLockWriteGuard};
 use std::time::Duration;
 use tar::{Archive, Builder, EntryType, Header};
 
-use crate::protocol::MAX_BUNDLE_BYTES;
+use crate::protocol::{FileSpan, MAX_BUNDLE_BYTES};
 use crate::send::human_bytes;
 
 const MAX_PATH_BYTES: usize = 4096;
@@ -44,6 +44,13 @@ pub struct Bundle {
     pub tar: Vec<u8>,
     pub entries: u64,
     pub roots: Vec<String>,
+    pub files: Vec<FileSpan>,
+}
+
+#[derive(Default)]
+struct Packed {
+    entries: u64,
+    files: Vec<FileSpan>,
 }
 
 pub fn printable(text: &str) -> String {
@@ -151,16 +158,16 @@ pub fn pack(inputs: &[PathBuf]) -> Result<Bundle> {
     }
 
     let mut builder = Builder::new(Vec::new());
-    let mut entries = 0u64;
+    let mut packed = Packed::default();
     let mut roots = Vec::new();
     for (source, name) in &sources {
-        add_path(&mut builder, source, Path::new(name), &mut entries)?;
+        add_path(&mut builder, source, Path::new(name), &mut packed)?;
         roots.push(name.to_string_lossy().into_owned());
     }
 
     let tar = builder.into_inner().context("failed to finish bundle")?;
     check_total(tar.len() as u64)?;
-    Ok(Bundle { tar, entries, roots })
+    Ok(Bundle { tar, entries: packed.entries, roots, files: packed.files })
 }
 
 fn check_total(bytes: u64) -> Result<()> {
@@ -193,9 +200,10 @@ pub fn pack_bytes(name: &str, data: &[u8]) -> Result<Bundle> {
     }
     let mut builder = Builder::new(Vec::new());
     builder.append_data(&mut header(EntryType::Regular, data.len() as u64, 0o644), name, data)?;
+    let file = FileSpan { name: name.to_string(), size: data.len() as u64, end: builder.get_ref().len() as u64 };
     let tar = builder.into_inner()?;
     check_total(tar.len() as u64)?;
-    Ok(Bundle { tar, entries: 1, roots: vec![name.to_string()] })
+    Ok(Bundle { tar, entries: 1, roots: vec![name.to_string()], files: vec![file] })
 }
 
 pub(crate) fn top_level_name(input: &Path) -> Result<OsString> {
@@ -221,7 +229,7 @@ fn append_link(builder: &mut Builder<Vec<u8>>, name: &Path, target: &OsStr) -> i
     builder.append_data(&mut link, name, io::empty())
 }
 
-fn add_path(builder: &mut Builder<Vec<u8>>, src: &Path, name: &Path, entries: &mut u64) -> Result<()> {
+fn add_path(builder: &mut Builder<Vec<u8>>, src: &Path, name: &Path, packed: &mut Packed) -> Result<()> {
     if has_control(name) {
         bail!("cannot send {}: its name has control characters in it", show(name));
     }
@@ -234,22 +242,27 @@ fn add_path(builder: &mut Builder<Vec<u8>>, src: &Path, name: &Path, entries: &m
 
     if file_type.is_dir() {
         builder.append_data(&mut header(EntryType::Directory, 0, mode_of(&meta)), name, io::empty()).with_context(failed)?;
-        *entries += 1;
+        packed.entries += 1;
         let mut inside = children(src).with_context(|| format!("cannot list {}", src.display()))?;
         inside.sort();
         for child in inside {
-            add_path(builder, &child, &name.join(child.file_name().unwrap_or_default()), entries)?;
+            add_path(builder, &child, &name.join(child.file_name().unwrap_or_default()), packed)?;
         }
     } else if file_type.is_symlink() {
         let target = fs::read_link(src).with_context(failed)?;
         append_link(builder, name, target.as_os_str()).with_context(failed)?;
-        *entries += 1;
+        packed.entries += 1;
     } else if file_type.is_file() {
         let data = fs::read(src).with_context(failed)?;
         builder
             .append_data(&mut header(EntryType::Regular, data.len() as u64, mode_of(&meta)), name, data.as_slice())
             .with_context(failed)?;
-        *entries += 1;
+        packed.entries += 1;
+        packed.files.push(FileSpan {
+            name: name.to_string_lossy().into_owned(),
+            size: data.len() as u64,
+            end: builder.get_ref().len() as u64,
+        });
     } else {
         eprintln!("qrx: skipping {} (not a file, folder or link)", src.display());
     }
@@ -625,6 +638,20 @@ mod tests {
     fn write(path: &Path, data: &[u8]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, data).unwrap();
+    }
+
+    #[test]
+    fn files_are_listed_with_where_they_end() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("top/inner")).unwrap();
+        fs::write(dir.path().join("top/a.txt"), vec![1u8; 700]).unwrap();
+        fs::write(dir.path().join("top/inner/b.txt"), "b").unwrap();
+        std::os::unix::fs::symlink("a.txt", dir.path().join("top/link")).unwrap();
+        let bundle = pack(&[dir.path().join("top")]).unwrap();
+        let listed: Vec<_> = bundle.files.iter().map(|file| (file.name.as_str(), file.size, file.end)).collect();
+        assert_eq!(listed, [("top/a.txt", 700, 2048), ("top/inner/b.txt", 1, 3584)]);
+        assert_eq!(bundle.tar[1024..1724], [1u8; 700]);
+        assert_eq!(pack_bytes("in.bin", &[9; 10]).unwrap().files, [FileSpan { name: "in.bin".into(), size: 10, end: 1024 }]);
     }
 
     #[test]
