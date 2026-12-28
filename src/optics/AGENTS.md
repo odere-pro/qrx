@@ -1,0 +1,26 @@
+---
+description: "Draws QR codes, reads them from pictures and opens the camera, screen, image and video sources."
+tags: [agents, optics]
+timestamp: 2026-12-28T19:23:27Z
+---
+
+# optics
+
+**Bottom line:** Draws QR codes, reads them from pictures and opens the camera, screen, image and video sources.
+
+## Why
+
+All pictures come through one trait, `FrameSource`. The receiver thus runs the same code for a camera, a screen, a video and a folder of images.
+
+## How
+
+| File | What it holds |
+|---|---|
+| `render.rs` | Draws a QR matrix as terminal half-blocks or as an image, and picks a version that fits |
+| `decode.rs` | Finds and reads QR codes with zxing-cpp, and says what the camera sees |
+| `source.rs` | The picture sources, the `ffmpeg` child process, the interrupt handler and `KeepingPicture` for `--save-picture` |
+| `mod.rs` | The module list of the folder |
+
+- **Colours:** the code is fixed black on white with a quiet zone of `QUIET` modules. The terminal theme has no effect.
+- **ffmpeg:** one child process gives camera, screen and video pictures. It ignores Ctrl-C while it waits for a permission, so the interrupt handler stops it.
+- **First picture:** a live source has `FIRST_FRAME_TIMEOUT` to give its first picture.

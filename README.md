@@ -447,31 +447,33 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 
 | Path | Role |
 |---|---|
-| `src/protocol.rs` | frame format, payload envelope |
-| `src/bundle.rs` | pack paths to tar, safe unpack |
-| `src/fountain.rs` | RaptorQ packet stream and assembler |
-| `src/render.rs` | QR matrix to terminal half-blocks or image |
-| `src/guide.rs`, `src/picker.rs` | guided mode, path prompts and menus |
-| `src/control.rs` | states of a transfer, and the keys that pause and stop |
-| `src/link.rs` | two-way engine: both directions, pause, stop, repeats; not in use yet |
-| `src/offer.rs` | two-way file list, comparison with a folder, choice and batches |
-| `src/inbox.rs` | two-way saving, file by file |
-| `src/send.rs` | live sender and frame dump |
-| `src/source.rs` | frame sources: camera, image folder, video |
-| `src/decode.rs` | QR decoding |
-| `src/recv.rs` | receive state machine and loop |
-| `src/progress.rs` | progress bar and file status in the terminal, for sender and receiver |
-| `src/resend.rs` | resend code: what the receiver still needs |
-| `src/resume.rs` | private file with the packets of an unfinished transfer |
-| `src/selftest.rs` | one-terminal self-test: send, read back, compare |
-| `src/sim.rs` | channel simulator |
-| `src/verify.rs` | tree comparison |
+| `src/payload/protocol.rs` | frame format, payload envelope |
+| `src/payload/bundle.rs` | pack paths to tar, safe unpack |
+| `src/payload/fountain.rs` | RaptorQ packet stream and assembler |
+| `src/optics/render.rs` | QR matrix to terminal half-blocks or image |
+| `src/terminal/guide.rs`, `src/terminal/picker.rs` | guided mode, path prompts and menus |
+| `src/terminal/control.rs` | states of a transfer, and the keys that pause and stop |
+| `src/two_way/link.rs` | two-way engine: both directions, pause, stop, repeats; not in use yet |
+| `src/two_way/offer.rs` | two-way file list, comparison with a folder, choice and batches |
+| `src/two_way/inbox.rs` | two-way saving, file by file |
+| `src/sender/send.rs` | live sender and frame dump |
+| `src/optics/source.rs` | frame sources: camera, image folder, video |
+| `src/optics/decode.rs` | QR decoding |
+| `src/receiver/recv.rs` | receive state machine and loop |
+| `src/terminal/progress.rs` | progress bar and file status in the terminal, for sender and receiver |
+| `src/receiver/resend.rs` | resend code: what the receiver still needs |
+| `src/receiver/resume.rs` | private file with the packets of an unfinished transfer |
+| `src/checks/selftest.rs` | one-terminal self-test: send, read back, compare |
+| `src/checks/sim.rs` | channel simulator |
+| `src/checks/verify.rs` | tree comparison |
 | `examples/gen-samples.rs` | builds `samples/` |
 | `tests/synthetic.rs` | in-memory frame-sequence tests |
 | `tests/link.rs` | two-way tests with two engines and a faulty channel |
 | `tests/e2e.rs` | end-to-end tests through the binary |
 | `docs/live-test.md` | live test guide |
-| `CLAUDE.md` | instructions Claude Code loads by itself |
+| `AGENTS.md` | rules for coding agents; each folder in `src/` has its own, with a `TODO.md` |
+| `CLAUDE.md` | pointer that loads `AGENTS.md` in Claude Code |
+| `devkit.toml` | settings of the documentation lints |
 | `.claude/skills/` | skills for an AI agent, see [Use with an AI agent](#use-with-an-ai-agent) |
 | `.claude/commands/` | `/check` runs the linter and all tests; `/transfer <path>` sends a path through a simulated camera |
 
