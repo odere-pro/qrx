@@ -26,3 +26,4 @@ All pictures come through one trait, `FrameSource`. The receiver thus runs the s
 - **ffmpeg:** one child process gives camera, screen and video pictures. It ignores Ctrl-C while it waits for a permission, so the interrupt handler stops it.
 - **First picture:** a live source has `FIRST_FRAME_TIMEOUT` to give its first picture.
 - **Closing:** `Eyes` stops only its own source once that is open. While it still opens, `Eyes` stops every `ffmpeg` process of the program.
+- **Line spacing:** a code that is up to 1.6 times taller than wide is still read. The app thus gives no warning about it.
