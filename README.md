@@ -77,6 +77,22 @@ Each path given to `send` arrives under its own base name: `send samples/project
 | `--frames-out <dir>` | – | Write frames as PNG files and exit, instead of drawing. The folder must hold no images yet. |
 | `--overhead <x>` | 1.3 | With `--frames-out`: frames written, as a multiple of the minimum. |
 | `--px <n>` | 4 | With `--frames-out`: pixels per QR module. |
+| `--resend <code>` | – | Send only the missing part of an unfinished transfer. The receiver prints the code. See [Resend](#resend). |
+
+In a terminal, the sender draws its progress under the code:
+
+```
+[############------------------]  40% | 1 of 3 files shown | about 8 s left | q quits
+v15-L 488 B/frame x 8 fps = 3.8 KB/s | 46.3 KB in 98 frames (~12 s) | frame 40
+     shown  docs/notes.txt (1.2 KB)
+       52%  docs/report.docx (8.4 KB)
+   waiting  docs/table.xlsx (6.1 KB)
+```
+
+- "Shown" means that every packet of that file was on the screen once. The sender cannot know what the receiver read.
+- After all files were shown, the sender continues with repair frames. Each one replaces any lost frame.
+- The file list needs free rows under the code. In a small window, only the first line stays.
+- When you stop the sender, it says if every file was shown in full, and names the files that were not.
 
 ### recv
 
@@ -126,6 +142,33 @@ With `--resume`, the receiver stores each new packet in a hidden file, `.qrx-res
 - Any change to the files or to their order starts a new transfer.
 - The receiver deletes the file after a success or a failed hash check. The file of a transfer that you give up stays until you delete it.
 - The receiver does not follow a link at that path. It gives a warning and continues without `--resume`.
+
+#### Resend
+
+While the sender runs, lost and damaged frames need no action. The receiver drops a damaged frame, and the repair frames of the sender replace it.
+
+If the transfer stops before it is complete, the receiver lists the files that are not complete. With `--resume`, it also prints a resend code:
+
+```
+0 of 2 files complete; still missing or in part:
+       52%  archives/backup.tar.gz (5.6 KB)
+       52%  archives/release.zip (40.9 KB)
+to send only the missing part, add this to the same send command: --resend 3bc35862-832-27-0
+```
+
+1. On the receiving machine, run the same `recv --resume` command again.
+2. On the sending machine, run the same `send` command with the code:
+
+   ```bash
+   qrx send archives --resend 3bc35862-832-27-0
+   ```
+
+The sender then shows only new repair frames, 27 in this example and not all 57. It continues with more repair frames until you stop it.
+
+- The code holds the transfer id, the packet size, the number of missing packets and the next unused repair packet.
+- The sender takes the QR version from the code. The window must be large enough for that version.
+- The sender refuses the code if a file, the order of the paths or an option changed. In that case, send everything again.
+- With `--json`, the result has the code in `resend` and the state of each file in `files`: `received`, `partial` or `missing`.
 
 If a complete transfer fails its hash check and the source is a camera, the receiver collects it again. After 3 damaged transfers it stops with an error.
 
@@ -276,7 +319,8 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `src/source.rs` | frame sources: camera, image folder, video |
 | `src/decode.rs` | QR decoding |
 | `src/recv.rs` | receive state machine and loop |
-| `src/progress.rs` | progress bar and file status in the terminal |
+| `src/progress.rs` | progress bar and file status in the terminal, for sender and receiver |
+| `src/resend.rs` | resend code: what the receiver still needs |
 | `src/resume.rs` | private file with the packets of an unfinished transfer |
 | `src/selftest.rs` | one-terminal self-test: send, read back, compare |
 | `src/sim.rs` | channel simulator |

@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 use crate::bundle;
 use crate::fountain::PacketStream;
+use crate::progress::{self, FileProgress, Showing};
 use crate::protocol::{self, FRAME_OVERHEAD, Frame, MAX_BUNDLE_BYTES, OTI_LEN};
 use crate::render::{self, QUIET, QrMatrix};
+use crate::resend::ResendCode;
 use crate::source;
 
 pub const DEFAULT_DUMP_VERSION: u8 = 20;
@@ -32,6 +34,7 @@ pub struct SendOpts {
     pub overhead: f64,
     pub px: u32,
     pub max_frames: Option<u64>,
+    pub resend: Option<ResendCode>,
 }
 
 pub struct Prepared {
@@ -70,6 +73,23 @@ pub fn symbol_size_for(version: u8, ec: EcLevel) -> Result<u16> {
     Ok(symbol as u16)
 }
 
+fn version_for(code: &ResendCode, requested: Option<u8>, ec: EcLevel) -> Result<u8> {
+    let matching = |&version: &u8| symbol_size_for(version, ec).is_ok_and(|size| size == code.symbol_size);
+    let version = (3..=40).find(matching).with_context(|| {
+        format!(
+            "no QR version at level {} has packets of {} bytes; use the --ec of the first run",
+            render::ec_name(ec),
+            code.symbol_size
+        )
+    })?;
+    match requested {
+        Some(other) if other != version => {
+            bail!("the resend code belongs to QR version {version}, not {other}; leave --qr-version out")
+        }
+        _ => Ok(version),
+    }
+}
+
 pub struct FrameMaker {
     stream: PacketStream,
     transfer_id: u32,
@@ -89,8 +109,29 @@ impl FrameMaker {
         Ok(FrameMaker { stream, transfer_id, oti, version, ec })
     }
 
+    fn for_opts(opts: &SendOpts, payload: &[u8], version: u8) -> Result<Self> {
+        let mut maker = Self::new(payload, version, opts.ec)?;
+        if let Some(code) = &opts.resend {
+            if code.transfer_id != maker.transfer_id {
+                bail!(
+                    "the resend code belongs to another transfer: a file, the order of the paths or an option changed; \
+                     send everything again without --resend"
+                );
+            }
+            if code.missing as u64 > maker.frames_needed() {
+                bail!("the resend code asks for more packets than the transfer has; copy it again from the receiver");
+            }
+            maker.stream.only_repairs(code.missing, code.next_repair);
+        }
+        Ok(maker)
+    }
+
     pub fn frames_needed(&self) -> u64 {
-        self.stream.source_packets()
+        self.stream.planned()
+    }
+
+    fn files(&self, meta: &protocol::Meta, body: u64, payload_len: u64) -> Vec<FileProgress> {
+        progress::per_file(meta, body, payload_len, &|bytes| self.stream.shown_in(bytes))
     }
 
     pub fn frames_for(&self, overhead: f64) -> u64 {
@@ -134,6 +175,9 @@ pub fn check_fps(fps: f64) -> Result<()> {
 
 pub fn run(opts: &SendOpts) -> Result<String> {
     check_fps(opts.fps)?;
+    if let Some(code) = &opts.resend {
+        version_for(code, opts.qr_version, opts.ec)?;
+    }
     match &opts.frames_out {
         Some(dir) => {
             if !(1.0..=100.0).contains(&opts.overhead) {
@@ -154,8 +198,11 @@ pub fn run(opts: &SendOpts) -> Result<String> {
 }
 
 fn dump_frames(opts: &SendOpts, prepared: &Prepared, dir: &Path) -> Result<String> {
-    let version = opts.qr_version.unwrap_or(DEFAULT_DUMP_VERSION);
-    let mut maker = FrameMaker::new(&prepared.payload, version, opts.ec)?;
+    let version = match &opts.resend {
+        Some(code) => version_for(code, opts.qr_version, opts.ec)?,
+        None => opts.qr_version.unwrap_or(DEFAULT_DUMP_VERSION),
+    };
+    let mut maker = FrameMaker::for_opts(opts, &prepared.payload, version)?;
     let needed = maker.frames_needed();
     let count = opts.max_frames.unwrap_or_else(|| maker.frames_for(opts.overhead));
 
@@ -254,6 +301,7 @@ pub struct LiveSummary {
     pub frames_shown: u64,
     pub seconds: f64,
     pub quit: bool,
+    pub showing: Showing,
 }
 
 pub fn live_version(opts: &SendOpts) -> Result<(u8, u16, u16)> {
@@ -261,7 +309,13 @@ pub fn live_version(opts: &SendOpts) -> Result<(u8, u16, u16)> {
         bail!("stdout is not a terminal; use --frames-out <dir> to write frames as images");
     }
     let (cols, rows) = terminal::size().context("cannot read the terminal size")?;
-    Ok((choose_live_version(opts.qr_version, opts.ec, cols as usize, rows as usize)?, cols, rows))
+    let (width, height) = (cols as usize, rows as usize);
+    let version = match &opts.resend {
+        Some(code) => choose_live_version(Some(version_for(code, opts.qr_version, opts.ec)?), opts.ec, width, height)
+            .context("a resend needs the QR version of the first run")?,
+        None => choose_live_version(opts.qr_version, opts.ec, width, height)?,
+    };
+    Ok((version, cols, rows))
 }
 
 fn live(opts: &SendOpts, prepared: &Prepared) -> Result<()> {
@@ -275,6 +329,7 @@ fn live(opts: &SendOpts, prepared: &Prepared) -> Result<()> {
         sent * done.symbol_size as f64 / 1024.0 / secs,
         sent / needed as f64,
     );
+    eprintln!("{}", done.showing.verdict());
     Ok(())
 }
 
@@ -284,9 +339,19 @@ pub fn live_loop(
     after_frame: &mut dyn FnMut(u64) -> Tick,
 ) -> Result<LiveSummary> {
     let (version, cols, rows) = live_version(opts)?;
-    let mut maker = FrameMaker::new(&prepared.payload, version, opts.ec)?;
+    let mut maker = FrameMaker::for_opts(opts, &prepared.payload, version)?;
     let needed = maker.frames_needed();
     let symbol = maker.symbol_size() as f64;
+    let body = protocol::body_start(&prepared.payload).unwrap_or(0) as u64;
+    let meta = protocol::peek(&prepared.payload).filter(|_| opts.resend.is_none());
+    let showing = |maker: &FrameMaker, frames: u64| Showing {
+        shown: maker.stream.shown(),
+        planned: needed,
+        frames,
+        fps: opts.fps,
+        resend: opts.resend.is_some(),
+        files: meta.as_ref().map(|meta| maker.files(meta, body, prepared.payload.len() as u64)).unwrap_or_default(),
+    };
 
     let qr_cols = render::terminal_cols(version, QUIET) as u16;
     let qr_rows = render::terminal_rows(version, QUIET) as u16;
@@ -342,14 +407,13 @@ pub fn live_loop(
                     queue!(out, MoveTo(left, row as u16))?;
                     out.write_all(line.as_bytes())?;
                 }
-                let status = format!(
-                    "{}{static_status} | frame {sent} ({:.1}x) | q quits",
-                    note.as_ref().map(|n| format!("{n} | ")).unwrap_or_default(),
-                    sent as f64 / needed as f64
-                );
-                let status: String = status.chars().take(cols as usize).collect();
-                queue!(out, MoveTo(0, qr_rows), Clear(ClearType::CurrentLine))?;
-                out.write_all(status.as_bytes())?;
+                let details = format!("{static_status} | frame {sent}");
+                let lines = showing(&maker, sent).lines(note.as_deref(), &details, cols as usize, (rows - qr_rows) as usize);
+                queue!(out, MoveTo(0, qr_rows), Clear(ClearType::FromCursorDown))?;
+                for (row, line) in lines.iter().enumerate() {
+                    queue!(out, MoveTo(0, qr_rows + row as u16))?;
+                    out.write_all(line.as_bytes())?;
+                }
             }
             queue!(out, EndSynchronizedUpdate)?;
             out.flush()?;
@@ -376,6 +440,7 @@ pub fn live_loop(
         frames_shown: sent,
         seconds: started.elapsed().as_secs_f64(),
         quit,
+        showing: showing(&maker, sent),
     })
 }
 
@@ -442,5 +507,16 @@ mod tests {
         assert_eq!(human_bytes(12), "12 B");
         assert_eq!(human_bytes(2048), "2.0 KB");
         assert_eq!(human_bytes(3 * 1024 * 1024), "3.00 MB");
+    }
+
+    #[test]
+    fn a_resend_uses_the_version_of_the_first_run() {
+        let code: ResendCode = "00f321c4-832-45-16".parse().unwrap();
+        assert_eq!(version_for(&code, None, EcLevel::L).unwrap(), 20);
+        assert_eq!(version_for(&code, Some(20), EcLevel::L).unwrap(), 20);
+        let error = version_for(&code, Some(15), EcLevel::L).unwrap_err().to_string();
+        assert!(error.contains("version 20, not 15"), "{error}");
+        let error = version_for(&ResendCode { symbol_size: 833, ..code }, None, EcLevel::L).unwrap_err().to_string();
+        assert!(error.contains("--ec"), "{error}");
     }
 }

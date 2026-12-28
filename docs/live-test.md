@@ -248,21 +248,33 @@ These features need the new version on one or both machines:
 | `--resume` while the sender keeps running | new | any |
 | `--resume` after the sender restarts | new | new |
 | Status of each file | new | new |
+| Resend code (`recv --resume`, then `send --resend`) | new | new |
 
 ## Reading the output
 
-The sender's status line, under the code:
+The sender's status lines, under the code:
 
 ```
-v15-L 488 B/frame x 8 fps = 3.8 KB/s | 9.7 KB in 21 frames (~3 s) | frame 63 (3.0x) | q quits
+[###########-------------------]  38% | 2 of 6 files shown | about 2 s left | q quits
+v15-L 488 B/frame x 8 fps = 3.8 KB/s | 9.7 KB in 21 frames (~3 s) | frame 8
 ```
+
+After one pass, the first line changes:
+
+```
+6 files shown | repair frames follow (3.0x) | q quits
+```
+
+A list of the files follows if the window has free rows under the code.
 
 | Part | Meaning |
 |---|---|
+| `2 of 6 files shown` | files that were on the screen in full; the sender cannot know what the receiver read |
+| `repair frames follow (3.0x)` | every file was shown; frames shown so far, as a multiple of the minimum |
 | `v15-L` | QR version and error-correction level in use |
 | `488 B/frame x 8 fps = 3.8 KB/s` | data per frame, frame rate, and the rate on screen |
 | `9.7 KB in 21 frames (~3 s)` | payload size, frames a receiver needs at minimum, time for one pass |
-| `frame 63 (3.0x)` | frames shown so far, as a multiple of the minimum |
+| `frame 8` | frames shown so far |
 
 The receiver while running:
 
@@ -357,6 +369,8 @@ target/release/qrx recv -o out/live --force --json --timeout 300 > result.json
 | Receiver never finishes on a large transfer | too few frames getting through | Check `decoded` is rising. Leave the sender running; it repeats forever. Use `--resume` to continue in a later run. |
 | `the transfer arrived damaged` | The packets did not give the right hash | Wait. The receiver collects the transfer again, up to 3 times in total. |
 | `FAIL` from `verify` | the two machines have different samples | Run `make samples` on both. A transfer with a wrong hash is never written, so `FAIL` means the reference differs. |
+| `the resend code belongs to another transfer` | A file, the order of the paths or an option such as `--no-compress` is not the same as in the first run | Send everything again without `--resend`. |
+| `a resend needs the QR version of the first run` | The window is smaller than in the first run | Enlarge the window or shrink the font. |
 | `incomplete: source ended` (video file) | recording too short | Record for longer: at least twice the pass time in the sender's status line. |
 | `FAILED: docs already exists in out/live` | An earlier run left its files in the output folder | Remove the folder, pick another with `-o`, or pass `--force` to replace them |
 | `... already holds N images` | `--frames-out` or `sim` would mix new frames with old ones | Delete that folder, or name another one |

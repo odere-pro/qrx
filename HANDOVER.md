@@ -8,7 +8,7 @@ For: the developer continuing on another machine, and any coding agent working w
 | Area                     | State                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------- |
 | Build                    | Release and debug builds pass; `cargo clippy --all-targets` reports nothing                  |
-| Tests                    | 275 pass: 173 unit, 12 synthetic, 90 end-to-end                                              |
+| Tests                    | 288 pass: 182 unit, 12 synthetic, 94 end-to-end                                              |
 | Checked without hardware | Whole pipeline through stored frames, a simulated camera, a video file and a pseudo-terminal |
 | Not checked              | Reading a real screen, reading a real camera, real transfer speed                            |
 | Version control          | Git, branch `main`, public on GitHub; each commit builds and passes its own tests |
@@ -140,7 +140,7 @@ On 2026-12-28 the user ran `target/release/qrx recv -o ~/qrx-received --source c
 - The first run was only a test. The sender was active in the later runs.
 - That build did not say what the camera saw. The current build does, so repeat the run and record that line.
 
-## Receiver features added on 2026-12-28
+## Features added on 2026-12-28
 
 | Feature | How it works |
 | --- | --- |
@@ -150,6 +150,8 @@ On 2026-12-28 the user ran `target/release/qrx recv -o ~/qrx-received --source c
 | File status | The metadata has a file list with end offsets. The frame layout and the protocol version did not change |
 | `--resume` | `src/resume.rs` stores the raw frames. The next run sends them through the normal frame parser |
 | Second try | A camera transfer that fails its hash check is collected again, up to 3 times in total |
+| Sender progress | The sender counts the packets that it showed for each file. It cannot know what the receiver read |
+| Resend code | `src/resend.rs`. The receiver says how many packets are missing. `send --resend` shows only new repair packets. The frame layout did not change |
 
 Tests with stored pictures and a stand-in for `ffmpeg` cover these features. No real camera has tested them.
 
@@ -285,15 +287,17 @@ Known and left as they are:
 | Fixed black on white, 2-module quiet zone                               | Independent of the terminal theme; the decoder reads it in tests                                                                                        |
 | Validate every path before unpacking; write only after the hash matches | A damaged or hostile payload never reaches the disk                                                                                                     |
 | `--resume` stores raw packets before the hash check, and is off by default | A stopped transfer can continue. The packets stay in one private file, and received files still wait for the hash |
+| A person carries the resend code from the receiver to the sender | The channel is one-way. A return channel needs a camera on the sending machine |
+| A resend shows new repair packets, not the lost packets | Any new packet replaces any lost one, so the code stays short and needs no list of packets |
 | Transfer id from the payload hash | A restarted sender continues the same transfer |
 
 ## Test harness
 
 | Command                                                 | Covers                                                                                                                                      | Size                 |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| `make test`                                             | Unit tests in every module                                                                                                                  | 173 tests, about 2 s |
+| `make test`                                             | Unit tests in every module                                                                                                                  | 182 tests, about 2 s |
 | `make synthetic`                                        | In memory: pack, frame sequence, faulty channel, read back, compare                                                                         | 12 tests, 6 to 20 s  |
-| `make e2e`                                              | The real binary: 17 scenarios through clean, lossy and camera channels, plus video, pseudo-terminal, interrupt, refusal and self-test cases | 90 tests, 20 to 60 s |
+| `make e2e`                                              | The real binary: 17 scenarios through clean, lossy and camera channels, plus video, pseudo-terminal, interrupt, refusal and self-test cases | 94 tests, 20 to 60 s |
 | `make check`                                            | All three                                                                                                                                   | About 1 minute       |
 | `make demo S=<sample> PROFILE=<clean, lossy or camera>` | One sample through send, simulated channel, receive, verify                                                                                 | Seconds              |
 

@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use qrx::protocol::MAX_BUNDLE_BYTES;
 use qrx::recv::{self, RecvOpts};
 use qrx::selftest::{self, SelfTestOpts};
+use qrx::resend::ResendCode;
 use qrx::send::{self, SendOpts};
 use qrx::sim::{self, SimOpts};
 use qrx::source::{self, SourceSpec};
@@ -78,6 +79,8 @@ struct SendArgs {
     px: u32,
     #[arg(long, default_value = "stdin.bin", help = "File name for stdin data on the receiving side")]
     name: String,
+    #[arg(long, value_name = "CODE", help = "Send only the missing part of an unfinished transfer: the code that `recv --resume` prints")]
+    resend: Option<ResendCode>,
     #[arg(long, hide = true)]
     max_frames: Option<u64>,
 }
@@ -206,6 +209,7 @@ fn run(cli: Cli) -> Result<u8> {
                 overhead: args.overhead,
                 px: args.px,
                 max_frames: args.max_frames,
+                resend: args.resend,
             })?;
             emit(&done)?;
             Ok(0)
@@ -223,6 +227,7 @@ fn run(cli: Cli) -> Result<u8> {
                     overhead: 1.0,
                     px: 4,
                     max_frames: args.max_frames,
+                    resend: None,
                 },
                 source: args.source,
                 timeout: args.timeout,

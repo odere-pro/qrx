@@ -427,6 +427,7 @@ mod tests {
             overhead: 1.3,
             px: 4,
             max_frames: None,
+            resend: None,
         };
         let opts = |send| SelfTestOpts { send, source: None, timeout: None, keep: None, json: true };
         let err = run(&opts(send(vec![PathBuf::from("-")], 10.0))).unwrap_err().to_string();

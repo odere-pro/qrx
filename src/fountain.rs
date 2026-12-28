@@ -11,7 +11,7 @@ use crate::protocol::{MAX_HEAD_BYTES, OTI_LEN, PACKET_ID_LEN, head_len};
 pub const DEFAULT_BLOCK_SYMBOLS: u32 = 8192;
 const MAX_BLOCK_SYMBOLS: u64 = 56403;
 pub const MAX_PACKETS: u64 = 1 << 20;
-const REPAIR_ID_WRAP: u32 = 1 << 23;
+pub const REPAIR_ID_WRAP: u32 = 1 << 23;
 const REPAIR_BATCH: u32 = 16;
 const HEAD_EVERY: u64 = 64;
 const SPARE_PACKETS: u32 = 64;
@@ -27,6 +27,11 @@ fn block_symbol_counts(transfer_len: u64, symbol_size: u16, blocks: u8) -> Vec<u
 
 fn head_packets(head_bytes: usize, symbol_size: usize, first_block: usize) -> usize {
     head_bytes.div_ceil(symbol_size).min(first_block)
+}
+
+fn symbols_covering(bytes: &Range<u64>, len: u64, symbol: u64) -> Option<Range<u64>> {
+    let end = bytes.end.min(len);
+    (bytes.start < end).then(|| bytes.start / symbol..end.div_ceil(symbol))
 }
 
 struct BlockCursor {
@@ -45,8 +50,10 @@ pub struct PacketStream {
     rng: StdRng,
     source_packets: u64,
     symbol_size: u16,
+    payload_len: u64,
     head: u64,
     produced: u64,
+    missing: Option<u32>,
 }
 
 impl PacketStream {
@@ -95,9 +102,20 @@ impl PacketStream {
             rng,
             source_packets,
             symbol_size,
+            payload_len: payload.len() as u64,
             head,
             produced: 0,
+            missing: None,
         })
+    }
+
+    pub fn only_repairs(&mut self, missing: u32, next_repair: u32) {
+        self.missing = Some(missing);
+        for block in &mut self.blocks {
+            block.emitted = block.source.len() as u64;
+            block.repair_buf.clear();
+            block.next_repair = next_repair % REPAIR_ID_WRAP;
+        }
     }
 
     pub fn oti(&self) -> [u8; OTI_LEN] {
@@ -108,7 +126,34 @@ impl PacketStream {
         self.source_packets
     }
 
+    pub fn planned(&self) -> u64 {
+        self.missing.map_or(self.source_packets, |missing| missing as u64 * self.blocks.len() as u64)
+    }
+
+    pub fn shown(&self) -> u64 {
+        match self.missing {
+            Some(_) => (self.produced - self.produced.saturating_sub(1) / HEAD_EVERY).min(self.planned()),
+            None => self.blocks.iter().map(|block| block.emitted.min(block.source.len() as u64)).sum(),
+        }
+    }
+
+    pub fn shown_in(&self, bytes: Range<u64>) -> (u64, u64) {
+        let Some(symbols) = symbols_covering(&bytes, self.payload_len, self.symbol_size as u64) else { return (0, 0) };
+        let mut first = 0;
+        let mut shown = 0;
+        for block in &self.blocks {
+            let emitted = first + block.emitted.min(block.source.len() as u64);
+            shown += emitted.min(symbols.end).saturating_sub(symbols.start.max(first));
+            first += block.source.len() as u64;
+        }
+        (shown, symbols.end - symbols.start)
+    }
+
     pub fn frames_for(&self, overhead: f64) -> u64 {
+        if let Some(missing) = self.missing {
+            let distinct = ((missing as f64 * overhead).ceil() as u64 + 2) * self.blocks.len() as u64;
+            return distinct + (distinct - 2) / (HEAD_EVERY - 1);
+        }
         let longest = self.blocks.iter().map(|block| block.source.len() as u64).max().unwrap_or(0);
         let every_source_packet = longest * self.blocks.len() as u64;
         let distinct = ((self.source_packets as f64 * overhead).ceil() as u64 + 2).max(every_source_packet);
@@ -166,6 +211,7 @@ pub struct Assembler {
     symbol_size: usize,
     block_needed: Vec<u32>,
     block_seen: Vec<u32>,
+    next_repair: u32,
     seen: HashSet<u32>,
     held: Vec<bool>,
     head: Vec<Option<Vec<u8>>>,
@@ -206,6 +252,7 @@ impl Assembler {
             decoder: Decoder::new(config),
             symbol_size: symbol as usize,
             block_seen: vec![0; block_needed.len()],
+            next_repair: 0,
             head: vec![None; head],
             block_needed,
             seen: HashSet::new(),
@@ -236,6 +283,8 @@ impl Assembler {
         if symbol < self.block_needed[block] {
             let before: usize = self.block_needed[..block].iter().map(|&count| count as usize).sum();
             self.held[before + symbol as usize] = true;
+        } else {
+            self.next_repair = self.next_repair.max(symbol - self.block_needed[block] + 1);
         }
         if let Some(slot) = self.head.get_mut(key as usize) {
             *slot = Some(packet[PACKET_ID_LEN..].to_vec());
@@ -259,13 +308,18 @@ impl Assembler {
         self.block_seen.iter().zip(&self.block_needed).map(|(&s, &n)| s.min(n) as u64).sum()
     }
 
+    pub fn most_missing(&self) -> u32 {
+        let missing = self.block_seen.iter().zip(&self.block_needed).map(|(&seen, &needed)| needed.saturating_sub(seen));
+        missing.max().unwrap_or(0).max(1)
+    }
+
+    pub fn next_repair(&self) -> u32 {
+        self.next_repair % REPAIR_ID_WRAP
+    }
+
     pub fn held_in(&self, bytes: Range<u64>) -> (u64, u64) {
-        let end = bytes.end.min(self.transfer_len);
-        if bytes.start >= end {
-            return (0, 0);
-        }
-        let symbol = self.symbol_size as u64;
-        let covering = &self.held[(bytes.start / symbol) as usize..end.div_ceil(symbol) as usize];
+        let Some(symbols) = symbols_covering(&bytes, self.transfer_len, self.symbol_size as u64) else { return (0, 0) };
+        let covering = &self.held[symbols.start as usize..symbols.end as usize];
         (covering.iter().filter(|&&held| held).count() as u64, covering.len() as u64)
     }
 
@@ -627,5 +681,51 @@ mod tests {
         let payload = vec![1u8; 5 * 1024 * 1024];
         let err = PacketStream::new(&payload, 1).err().unwrap().to_string();
         assert!(err.contains("use a larger QR version"), "{err}");
+    }
+
+    #[test]
+    fn repairs_alone_fill_the_gaps_of_every_block() {
+        let data = payload(60_000, 5);
+        let mut first = PacketStream::with_block_symbols(&data, 200, 100).unwrap();
+        assert!(first.block_count() > 1);
+        let mut assembler = Assembler::new(first.oti(), LIMIT).unwrap();
+        for number in 0..first.source_packets() + 40 {
+            let packet = first.next_packet();
+            if number % 3 != 0 {
+                assembler.push(&packet).unwrap();
+            }
+        }
+        assert!(!assembler.is_complete() && assembler.next_repair() > 0);
+
+        let mut second = PacketStream::with_block_symbols(&data, 200, 100).unwrap();
+        second.only_repairs(assembler.most_missing(), assembler.next_repair());
+        assert_eq!(second.shown(), 0);
+        let frames = second.frames_for(1.0);
+        assert!(frames < second.source_packets(), "{frames}");
+        let (done, _) = receive(&mut assembler, (0..frames).map(|_| second.next_packet()));
+        assert_eq!(done.unwrap(), data);
+        assert!((0..second.planned()).all(|_| !second.next_packet().is_empty()));
+        assert_eq!(second.shown(), second.planned());
+    }
+
+    #[test]
+    fn what_was_shown_is_counted_per_byte_range() {
+        let data = payload(10_000, 6);
+        let mut stream = PacketStream::with_block_symbols(&data, 100, 50).unwrap();
+        assert_eq!(stream.block_count(), 2);
+        assert_eq!((stream.shown(), stream.shown_in(0..10_000)), (0, (0, 100)));
+        for _ in 0..40 {
+            stream.next_packet();
+        }
+        assert_eq!((stream.shown(), stream.shown_in(0..10_000)), (40, (40, 100)));
+        assert_eq!(stream.shown_in(0..2_000), (20, 20));
+        assert_eq!(stream.shown_in(1_950..2_050), (1, 2));
+        assert_eq!(stream.shown_in(5_000..7_050), (20, 21));
+        assert_eq!(stream.shown_in(2_000..5_000), (0, 30));
+        assert_eq!(stream.shown_in(500..500), (0, 0));
+        for _ in 0..200 {
+            stream.next_packet();
+        }
+        assert_eq!((stream.shown(), stream.shown_in(0..99_999)), (100, (100, 100)));
     }
 }
