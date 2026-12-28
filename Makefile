@@ -9,7 +9,7 @@ PROFILE ?= camera
 # Live sender: QR version (auto or 3..40) and frames per second.
 V       ?= auto
 FPS     ?= 10
-# Live receiver: camera, camera:N, or video:<file>.
+# Live receiver: camera, camera:N, iphone, or video:<file>.
 SRC     ?= camera
 # Self-test reader: empty for the main screen, or camera:N.
 SCREEN  ?=

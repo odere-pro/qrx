@@ -1,26 +1,78 @@
 use image::GrayImage;
 use zxingcpp::{BarcodeFormat, ImageFormat, ImageView};
 
+use crate::protocol::{Frame, FrameError};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Sight {
+    #[default]
+    Nothing,
+    Unreadable,
+    Foreign,
+    OtherVersion(u8),
+    Frame,
+}
+
+impl Sight {
+    fn of(code: &[u8]) -> Self {
+        match Frame::parse(code) {
+            Ok(_) => Sight::Frame,
+            Err(FrameError::UnsupportedVersion(version)) => Sight::OtherVersion(version),
+            Err(FrameError::BadMagic) => Sight::Foreign,
+            Err(FrameError::TooShort | FrameError::BadChecksum) => Sight::Unreadable,
+        }
+    }
+
+    pub fn describe(self) -> String {
+        match self {
+            Sight::Nothing => "no QR code in view".to_string(),
+            Sight::Unreadable => {
+                "a QR code is in view but cannot be read; move closer, focus, or send with a lower --qr-version".to_string()
+            }
+            Sight::Foreign => "a QR code is in view, but it is not from qrx".to_string(),
+            Sight::OtherVersion(version) => {
+                format!("the QR code in view uses qrx frame version {version}, which this build does not understand")
+            }
+            Sight::Frame => "the codes in view were already read".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reading {
+    pub codes: Vec<Vec<u8>>,
+    pub sight: Sight,
+}
+
 pub trait QrDecoder {
-    fn decode(&self, image: &GrayImage) -> Vec<Vec<u8>>;
+    fn read(&self, image: &GrayImage) -> Reading;
+
+    fn decode(&self, image: &GrayImage) -> Vec<Vec<u8>> {
+        self.read(image).codes
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ZxingDecoder;
 
 impl QrDecoder for ZxingDecoder {
-    fn decode(&self, image: &GrayImage) -> Vec<Vec<u8>> {
+    fn read(&self, image: &GrayImage) -> Reading {
         if image.width() == 0 || image.height() == 0 {
-            return Vec::new();
+            return Reading::default();
         }
         let Ok(view) = ImageView::from_slice(image.as_raw(), image.width(), image.height(), ImageFormat::Lum) else {
-            return Vec::new();
+            return Reading::default();
         };
-        let reader = zxingcpp::read().formats([BarcodeFormat::QRCode]).try_invert(false).try_rotate(false);
-        match reader.from(view) {
-            Ok(codes) => codes.iter().filter(|c| c.is_valid()).map(|c| c.bytes()).collect(),
-            Err(_) => Vec::new(),
-        }
+        let reader = zxingcpp::read()
+            .formats([BarcodeFormat::QRCode])
+            .try_invert(false)
+            .try_rotate(false)
+            .return_errors(true);
+        let found = reader.from(view).unwrap_or_default();
+        let codes: Vec<Vec<u8>> = found.iter().filter(|code| code.is_valid()).map(|code| code.bytes()).collect();
+        let unreadable = if found.len() > codes.len() { Sight::Unreadable } else { Sight::Nothing };
+        let sight = codes.iter().map(|code| Sight::of(code)).fold(unreadable, Sight::max);
+        Reading { codes, sight }
     }
 }
 
@@ -78,6 +130,32 @@ mod tests {
         let mut scene = GrayImage::from_pixel(code.width() + 240, code.height() + 160, Luma([24]));
         imageops::overlay(&mut scene, &code, 150, 60);
         assert_eq!(decode_one(&scene).expect("decodes"), data);
+    }
+
+    #[test]
+    fn tells_what_is_in_view() {
+        let sight = |data: &[u8]| ZxingDecoder.read(&to_image(&encode_qr(data, 10, EcLevel::L).unwrap(), 4, QUIET)).sight;
+        let frame = Frame { transfer_id: 1, oti: [0; 12], packet: vec![5; 40] }.encode();
+        let mut newer = frame.clone();
+        newer[0] += 1;
+        assert_eq!(sight(&frame), Sight::Frame);
+        assert_eq!(sight(&newer), Sight::OtherVersion(2));
+        assert_eq!(sight(b"https://example.com/menu"), Sight::Foreign);
+        assert_eq!(ZxingDecoder.read(&GrayImage::from_pixel(200, 200, Luma([200]))), Reading::default());
+    }
+
+    #[test]
+    fn a_code_that_cannot_be_read_is_noticed() {
+        let data: Vec<u8> = (0..200).map(|i| (i * 11 % 256) as u8).collect();
+        let mut image = to_image(&encode_qr(&data, 10, EcLevel::L).unwrap(), 6, QUIET);
+        let (width, height) = image.dimensions();
+        for y in height / 3..height * 2 / 3 {
+            for x in width / 3..width * 2 / 3 {
+                image.put_pixel(x, y, Luma([if (x / 6 * 7 + y / 6 * 3) % 5 < 2 { 0 } else { 255 }]));
+            }
+        }
+        let reading = ZxingDecoder.read(&image);
+        assert_eq!((reading.codes.len(), reading.sight), (0, Sight::Unreadable));
     }
 
     #[test]

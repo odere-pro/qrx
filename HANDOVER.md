@@ -1,6 +1,6 @@
 # qrx handover
 
-State of the qrx project on 2026-12-23, and what to do first on the next machine.
+State of the qrx project on 2026-12-28, and what to do first on the next machine.
 For: the developer continuing on another machine, and any coding agent working with them
 
 ## Status at handover
@@ -8,10 +8,10 @@ For: the developer continuing on another machine, and any coding agent working w
 | Area                     | State                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------- |
 | Build                    | Release and debug builds pass; `cargo clippy --all-targets` reports nothing                  |
-| Tests                    | 227 pass: 134 unit, 12 synthetic, 81 end-to-end                                              |
+| Tests                    | 275 pass: 173 unit, 12 synthetic, 90 end-to-end                                              |
 | Checked without hardware | Whole pipeline through stored frames, a simulated camera, a video file and a pseudo-terminal |
 | Not checked              | Reading a real screen, reading a real camera, real transfer speed                            |
-| Version control          | Git, branch `main`, no remote yet; each commit builds and passes its own tests               |
+| Version control          | Git, branch `main`, public on GitHub; each commit builds and passes its own tests |
 | Code review              | Done twice, on 2026-12-22 and 2026-12-23; every reported finding is fixed                    |
 | Built on                 | macOS 27.2.1 arm64, rustc 1.92.0, CMake 4.2.1, ffmpeg 9.1                                    |
 
@@ -131,10 +131,50 @@ ffmpeg was started without a frame-rate mode, so it would fill the time between 
 This comes from reading ffmpeg's code path, not from a live run.
 The receiver now passes `-fps_mode passthrough` (`-vsync passthrough` before ffmpeg 5.1), so every picture arrives once.
 
+## Live attempts on the second machine
+
+On 2026-12-28 the user ran `target/release/qrx recv -o ~/qrx-received --source camera:0` three times.
+
+- The camera gave about 29 pictures each second at 1920x1080.
+- `decoded` stayed at 0 in each run, and the cause is not known.
+- The first run was only a test. The sender was active in the later runs.
+- That build did not say what the camera saw. The current build does, so repeat the run and record that line.
+
+## Receiver features added on 2026-12-28
+
+| Feature | How it works |
+| --- | --- |
+| Progress | `src/progress.rs` draws a bar, the speed, the time left and the file list. A second thread redraws it when the camera gives no picture |
+| What the camera sees | zxing-cpp returns codes that it finds but cannot read. A code that it does not find at all counts as no code |
+| `--source iphone` | The camera list gives the names. The receiver opens the matches in order until one gives a picture |
+| File status | The metadata has a file list with end offsets. The frame layout and the protocol version did not change |
+| `--resume` | `src/resume.rs` stores the raw frames. The next run sends them through the normal frame parser |
+| Second try | A camera transfer that fails its hash check is collected again, up to 3 times in total |
+
+Tests with stored pictures and a stand-in for `ffmpeg` cover these features. No real camera has tested them.
+
+The build of 2026-12-23 and the current build read each other's frames; this was checked by hand with the `lossy` profile. An older receiver learns the size and names of a transfer only at the end if the metadata is larger than 512 bytes.
+
+Payload size in bytes, before and after the file list:
+
+| Sample | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| `project` | 1,863 | 2,559 | +37.4% |
+| `pdfs` | 4,985 | 5,054 | +1.4% |
+| `docs` | 9,904 | 9,580 | -3.3% |
+| `archives` | 47,323 | 47,409 | +0.2% |
+| `images` | 89,624 | 89,674 | +0.1% |
+| `edge/random-256k.bin` | 262,839 | 262,877 | +0.0% |
+| all | 416,066 | 417,383 | +0.3% |
+
+The increase for `project` is one more frame at version 20. Its list names 16 small files.
+
 ## Open questions
 
 | Question                                                                      | How to answer it                                           |
 | ----------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Why did the camera of the second machine decode nothing?                      | Repeat the run and read what the camera sees               |
+| Does `--source iphone` get a sharp picture of a screen?                       | Option C or D in [docs/live-test.md](docs/live-test.md)    |
 | Does the screen device deliver frames on macOS 27 once permission is granted? | Step 4 above, from a regular terminal app                  |
 | At which QR version and frame rate does a real camera stop reading?           | Speed grid in [docs/live-test.md](docs/live-test.md)       |
 | What is the real transfer speed?                                              | `speed` line of the self-test, `KB/s` line of the receiver |
@@ -244,14 +284,16 @@ Known and left as they are:
 | 15 s limit on the first frame, and an interrupt handler                 | A capture device waiting for permission blocks forever, and ffmpeg ignores Ctrl-C in that state                                                         |
 | Fixed black on white, 2-module quiet zone                               | Independent of the terminal theme; the decoder reads it in tests                                                                                        |
 | Validate every path before unpacking; write only after the hash matches | A damaged or hostile payload never reaches the disk                                                                                                     |
+| `--resume` stores raw packets before the hash check, and is off by default | A stopped transfer can continue. The packets stay in one private file, and received files still wait for the hash |
+| Transfer id from the payload hash | A restarted sender continues the same transfer |
 
 ## Test harness
 
 | Command                                                 | Covers                                                                                                                                      | Size                 |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| `make test`                                             | Unit tests in every module                                                                                                                  | 134 tests, under 1 s |
+| `make test`                                             | Unit tests in every module                                                                                                                  | 173 tests, about 2 s |
 | `make synthetic`                                        | In memory: pack, frame sequence, faulty channel, read back, compare                                                                         | 12 tests, 6 to 20 s  |
-| `make e2e`                                              | The real binary: 17 scenarios through clean, lossy and camera channels, plus video, pseudo-terminal, interrupt, refusal and self-test cases | 81 tests, 20 to 60 s |
+| `make e2e`                                              | The real binary: 17 scenarios through clean, lossy and camera channels, plus video, pseudo-terminal, interrupt, refusal and self-test cases | 90 tests, 20 to 60 s |
 | `make check`                                            | All three                                                                                                                                   | About 1 minute       |
 | `make demo S=<sample> PROFILE=<clean, lossy or camera>` | One sample through send, simulated channel, receive, verify                                                                                 | Seconds              |
 
@@ -282,5 +324,4 @@ A test that lacks its tool prints `SKIPPED` and passes; no test skipped on the f
 1. Run the first steps above and record the results.
 1. Fill the speed grid in [docs/live-test.md](docs/live-test.md).
 1. If the screen device never delivers frames, replace it; a small ScreenCaptureKit helper or repeated `screencapture` calls are the two candidates.
-1. Add a git remote and push.
 1. Speed ideas not started: several codes per frame, and tuning version against frame rate per camera.

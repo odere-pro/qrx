@@ -1,10 +1,12 @@
 pub mod bundle;
 pub mod decode;
 pub mod fountain;
+pub mod progress;
 pub mod protocol;
 pub mod recv;
 pub mod selftest;
 pub mod render;
+pub mod resume;
 pub mod send;
 pub mod sim;
 pub mod source;

@@ -183,13 +183,13 @@ Continuity Camera makes the iPhone a camera of the Mac, so a single Mac can film
 
 1. Put the iPhone on a stand facing the Mac's screen, about 30–40 cm away, with the sender's window filling most of the picture.
 
-2. Find the iPhone's device number:
+2. Check that the Mac sees the iPhone:
 
    ```bash
    target/release/qrx recv --list-cameras
    ```
 
-   Look for `iPhone Camera`, for example `[1]`.
+   Look for a name with `iPhone` in it, for example `[1] iPhone Camera`. You do not need the number.
 
 3. Start the sender in one terminal window:
 
@@ -200,7 +200,7 @@ Continuity Camera makes the iPhone a camera of the Mac, so a single Mac can film
 4. Start the receiver in another:
 
    ```bash
-   make live-recv S=docs SRC=camera:1
+   make live-recv S=docs SRC=iphone
    ```
 
 5. The first time, macOS asks to allow **Camera** for the terminal app. Allow it, restart the terminal app, and repeat.
@@ -223,7 +223,7 @@ Both machines need this repository built, so the receiver can compare against it
    make live-recv S=docs
    ```
 
-   Add `SRC=camera:N` to use a camera other than the default; `target/release/qrx recv --list-cameras` shows the numbers.
+   Add `SRC=iphone` to use an iPhone, or `SRC=camera:N` to use another camera. `target/release/qrx recv --list-cameras` shows the numbers.
 
 4. The receiver stops by itself and prints `PASS`. Stop the sender with `q`.
 
@@ -234,8 +234,20 @@ target/release/qrx send ~/work/my-folder notes.pdf
 ```
 
 ```bash
-target/release/qrx recv -o received/
+target/release/qrx recv -o received/ --source iphone --resume
 ```
+
+With `--resume`, a run that you stop with Ctrl-C continues when you run the same command again. Do not use `make live-recv` for this. It deletes its output folder first.
+
+These features need the new version on one or both machines:
+
+| Feature | Receiver | Sender |
+|---|---|---|
+| Bar, speed, time left, what the camera sees | new | any |
+| `--source iphone` | new | any |
+| `--resume` while the sender keeps running | new | any |
+| `--resume` after the sender restarts | new | new |
+| Status of each file | new | new |
 
 ## Reading the output
 
@@ -255,11 +267,16 @@ v15-L 488 B/frame x 8 fps = 3.8 KB/s | 9.7 KB in 21 frames (~3 s) | frame 63 (3.
 The receiver while running:
 
 ```
-frames 62 | decoded 55 | packets 14/21 (66%) | 2 s
+[####################----------]  66% | 3.3 KB/s | about 3 s left
+frames 62 | decoded 55 | packets 14/21 | 2 s
+4 of 6 files received; gaps fill in when the transfer completes
 ```
+
+A list of the files follows, with `waiting`, a percentage or `received` for each one.
 
 | Part | Meaning |
 |---|---|
+| `3.3 KB/s`, `about 3 s left` | speed of new packets over the last 10 seconds, and the time left at that speed |
 | `frames` | pictures taken from the camera |
 | `decoded` | pictures in which a valid qrx frame was read |
 | `packets 14/21` | distinct useful packets held, of those needed |
@@ -324,14 +341,21 @@ target/release/qrx recv -o out/live --force --json --timeout 300 > result.json
 | `cannot open camera N` | wrong number, or no permission | Run `recv --list-cameras`. Allow Camera (or Screen & System Audio Recording) for the terminal app in System Settings > Privacy & Security, then restart the terminal app. |
 | Receiver prints nothing after `opening camera N` | macOS has not answered the device request yet | Wait: it gives up after 15 seconds with advice. Ctrl-C stops it at once and stops its `ffmpeg` too. |
 | `ffmpeg is not installed` | ffmpeg missing on the receiver | `brew install ffmpeg` |
-| `frames` rises, `decoded` stays 0 | code not readable | Lower `V` by 5. Move closer so the code fills the picture. Check focus and glare. Set terminal line spacing to 1.0. |
+| `no QR code in view` | The camera does not find a code, or the picture is too blurred to show one | Check that the right camera is in use. Point it at the code and fill the picture with it. |
+| `a QR code is in view but cannot be read` | code too dense, too small or out of focus | Lower `V` by 5. Move closer so the code fills the picture. Check focus and glare. Set terminal line spacing to 1.0. |
+| `a QR code is in view, but it is not from qrx` | The camera sees another code | Remove the other code from the picture. |
+| `uses qrx frame version N` | The two machines have different versions | Update and rebuild qrx on both machines. |
+| `no new packet for N s` | The picture was lost, or the sender repeats packets that are already here | Read the rest of the line. After a resume, wait for the sender to pass the packets that you have. |
+| `no iPhone camera found` | The Mac does not see the iPhone | Unlock the iPhone and keep it near the Mac. Turn on Continuity Camera in the settings of the iPhone. |
+| `going on without --resume` | The packet file is a link, is open to other users, or is in use | Read the reason in the message. Delete that file or use another output folder. |
 | `decoded` rises, `packets` stuck | receiver is seeing an old or different transfer | Restart the receiver. It also follows a restarted sender by itself after 15 new frames. |
 | `decoded` much lower than `frames` | frames change faster than the camera can read | Lower `FPS`, or lower `V`. |
 | Stripes or gaps through the code | terminal line spacing above 1.0 | Set it to 1.0 in the terminal's settings. |
 | Self-test: `no code yet in N pictures` and N keeps rising | the terminal is not on the captured display, or is covered | Move the terminal to the main display and keep it uncovered, or pass `SCREEN=camera:N` for the display it is on. Enlarge the font if the code is tiny. |
 | `QR version N needs a WxH terminal` | window too small | The message names the largest version that fits. Use it, leave `V=` out, or enlarge the window or shrink the font. |
 | `terminal too small` after resizing | window shrank during a transfer | Enlarge it again; the transfer continues. |
-| Receiver never finishes on a large transfer | too few frames getting through | Check `decoded` is rising. Leave the sender running; it repeats forever. |
+| Receiver never finishes on a large transfer | too few frames getting through | Check `decoded` is rising. Leave the sender running; it repeats forever. Use `--resume` to continue in a later run. |
+| `the transfer arrived damaged` | The packets did not give the right hash | Wait. The receiver collects the transfer again, up to 3 times in total. |
 | `FAIL` from `verify` | the two machines have different samples | Run `make samples` on both. A transfer with a wrong hash is never written, so `FAIL` means the reference differs. |
 | `incomplete: source ended` (video file) | recording too short | Record for longer: at least twice the pass time in the sender's status line. |
 | `FAILED: docs already exists in out/live` | An earlier run left its files in the output folder | Remove the folder, pick another with `-o`, or pass `--force` to replace them |

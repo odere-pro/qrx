@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
+use std::io::Write;
 
 use crate::bundle::printable;
 
@@ -82,11 +83,50 @@ impl Frame {
 const PAYLOAD_MAGIC: &[u8; 4] = b"QRX1";
 pub const MAX_BUNDLE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
-const ENVELOPE_ROOM: u64 = 6 + u16::MAX as u64;
+const ENVELOPE_ROOM: u64 = ENVELOPE_START as u64 + u16::MAX as u64;
 pub const HEAD_BYTES: usize = 512;
+pub const MAX_HEAD_BYTES: usize = 4096;
+const ENVELOPE_START: usize = 6;
+const LEVEL: i32 = 19;
+const FLUSH_EVERY: u64 = 8 * 1024;
 
 pub fn transfer_limit(max_bytes: u64) -> u64 {
     max_bytes.min(MAX_BUNDLE_BYTES) + ENVELOPE_ROOM
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "(String, u64, u64)", into = "(String, u64, u64)")]
+pub struct FileSpan {
+    pub name: String,
+    pub size: u64,
+    pub end: u64,
+}
+
+impl From<(String, u64, u64)> for FileSpan {
+    fn from((name, size, end): (String, u64, u64)) -> Self {
+        FileSpan { name, size, end }
+    }
+}
+
+impl From<FileSpan> for (String, u64, u64) {
+    fn from(file: FileSpan) -> Self {
+        (file.name, file.size, file.end)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Damaged(String);
+
+impl fmt::Display for Damaged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Damaged {}
+
+fn damaged(error: anyhow::Error) -> anyhow::Error {
+    Damaged(format!("{error:#}")).into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +137,8 @@ pub struct Meta {
     pub compressed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileSpan>,
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -108,9 +150,32 @@ pub fn wrap(tar: &[u8], entries: u64, compress: bool) -> Result<Vec<u8>> {
 }
 
 pub fn wrap_named(tar: &[u8], entries: u64, roots: &[String], compress: bool) -> Result<Vec<u8>> {
+    wrap_listed(tar, entries, roots, &[], compress)
+}
+
+fn squeeze(tar: &[u8], files: &[FileSpan]) -> std::io::Result<(Vec<u8>, Vec<FileSpan>)> {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), LEVEL)?;
+    encoder.set_pledged_src_size(Some(tar.len() as u64))?;
+    let mut placed = files.to_vec();
+    let (mut written, mut first_unplaced) = (0u64, 0);
+    for (index, file) in files.iter().enumerate() {
+        if file.end - written < FLUSH_EVERY && index + 1 < files.len() {
+            continue;
+        }
+        encoder.write_all(&tar[written as usize..file.end as usize])?;
+        encoder.flush()?;
+        written = file.end;
+        let end = encoder.get_ref().len() as u64;
+        placed[first_unplaced..=index].iter_mut().for_each(|file| file.end = end);
+        first_unplaced = index + 1;
+    }
+    encoder.write_all(&tar[written as usize..])?;
+    Ok((encoder.finish()?, placed))
+}
+
+pub fn wrap_listed(tar: &[u8], entries: u64, roots: &[String], files: &[FileSpan], compress: bool) -> Result<Vec<u8>> {
     let packed = if compress {
-        let z = zstd::bulk::compress(tar, 19).context("zstd compression failed")?;
-        (z.len() < tar.len()).then_some(z)
+        Some(squeeze(tar, files).context("zstd compression failed")?).filter(|(z, _)| z.len() < tar.len())
     } else {
         None
     };
@@ -120,16 +185,21 @@ pub fn wrap_named(tar: &[u8], entries: u64, roots: &[String], compress: bool) ->
         sha256: sha256_hex(tar),
         compressed: packed.is_some(),
         roots: roots.to_vec(),
+        files: packed.as_ref().map_or(files, |(_, placed)| placed).to_vec(),
     };
     let mut meta_json = serde_json::to_vec(&meta)?;
-    if meta_json.len() > HEAD_BYTES - 6 {
+    if !meta.files.is_empty() && meta_json.len() > MAX_HEAD_BYTES - ENVELOPE_START {
+        meta.files.clear();
+        meta_json = serde_json::to_vec(&meta)?;
+    }
+    if meta.files.is_empty() && meta_json.len() > HEAD_BYTES - ENVELOPE_START {
         meta.roots.clear();
         meta_json = serde_json::to_vec(&meta)?;
     }
     let meta_len = u16::try_from(meta_json.len()).context("metadata too large")?;
-    let body = packed.as_deref().unwrap_or(tar);
+    let body = packed.as_ref().map_or(tar, |(z, _)| z);
 
-    let mut out = Vec::with_capacity(6 + meta_json.len() + body.len());
+    let mut out = Vec::with_capacity(ENVELOPE_START + meta_json.len() + body.len());
     out.extend_from_slice(PAYLOAD_MAGIC);
     out.extend_from_slice(&meta_len.to_be_bytes());
     out.extend_from_slice(&meta_json);
@@ -137,17 +207,27 @@ pub fn wrap_named(tar: &[u8], entries: u64, roots: &[String], compress: bool) ->
     Ok(out)
 }
 
+pub fn body_start(head: &[u8]) -> Option<usize> {
+    let known = head.len() >= ENVELOPE_START && &head[..4] == PAYLOAD_MAGIC;
+    known.then(|| ENVELOPE_START + u16::from_be_bytes([head[4], head[5]]) as usize)
+}
+
+pub fn head_len(payload: &[u8]) -> usize {
+    body_start(payload).unwrap_or(HEAD_BYTES).min(MAX_HEAD_BYTES)
+}
+
+pub fn transfer_id(payload: &[u8]) -> u32 {
+    let hash = Sha256::digest(payload);
+    u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]])
+}
+
 fn split(payload: &[u8]) -> Result<(Meta, &[u8])> {
-    if payload.len() < 6 || &payload[..4] != PAYLOAD_MAGIC {
-        bail!("payload is not a qrx bundle");
-    }
-    let meta_len = u16::from_be_bytes([payload[4], payload[5]]) as usize;
-    let rest = &payload[6..];
-    if rest.len() < meta_len {
+    let Some(start) = body_start(payload) else { bail!("payload is not a qrx bundle") };
+    if payload.len() < start {
         bail!("payload metadata is truncated");
     }
-    let (meta_json, body) = rest.split_at(meta_len);
-    Ok((serde_json::from_slice(meta_json).context("payload metadata is corrupt")?, body))
+    let meta = serde_json::from_slice(&payload[ENVELOPE_START..start]).context("payload metadata is corrupt")?;
+    Ok((meta, &payload[start..]))
 }
 
 pub fn peek(head: &[u8]) -> Option<Meta> {
@@ -162,9 +242,7 @@ pub fn check_size(meta: &Meta, max_bytes: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn unwrap(payload: &[u8], max_bytes: u64) -> Result<(Meta, Vec<u8>)> {
-    let (meta, body) = split(payload)?;
-    check_size(&meta, max_bytes)?;
+fn restore(meta: &Meta, body: &[u8]) -> Result<Vec<u8>> {
     let tar = if meta.compressed {
         zstd::bulk::decompress(body, meta.size as usize).context("zstd decompression failed")?
     } else {
@@ -177,6 +255,13 @@ pub fn unwrap(payload: &[u8], max_bytes: u64) -> Result<(Meta, Vec<u8>)> {
     if actual != meta.sha256 {
         bail!("SHA-256 mismatch: expected {}, got {}", printable(&meta.sha256), actual);
     }
+    Ok(tar)
+}
+
+pub fn unwrap(payload: &[u8], max_bytes: u64) -> Result<(Meta, Vec<u8>)> {
+    let (meta, body) = split(payload).map_err(damaged)?;
+    check_size(&meta, max_bytes)?;
+    let tar = restore(&meta, body).map_err(damaged)?;
     Ok((meta, tar))
 }
 
@@ -293,7 +378,7 @@ mod tests {
     #[test]
     fn body_larger_than_it_claims_is_rejected() {
         let body = zstd::bulk::compress(&vec![0u8; 1024 * 1024], 3).unwrap();
-        let meta = Meta { entries: 1, size: 10, sha256: sha256_hex(&[0u8; 10]), compressed: true, roots: vec![] };
+        let meta = Meta { entries: 1, size: 10, sha256: sha256_hex(&[0u8; 10]), compressed: true, roots: vec![], files: vec![] };
         let meta_json = serde_json::to_vec(&meta).unwrap();
         let mut payload = PAYLOAD_MAGIC.to_vec();
         payload.extend_from_slice(&(meta_json.len() as u16).to_be_bytes());
@@ -320,9 +405,97 @@ mod tests {
         assert_eq!(unwrap(&payload, MAX_BUNDLE_BYTES).unwrap().1, tar);
     }
 
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .take(len)
+        .collect()
+    }
+
+    fn spans(sizes: &[u64]) -> Vec<FileSpan> {
+        let mut end = 0;
+        let place = |(index, &size): (usize, &u64)| {
+            end += size;
+            FileSpan { name: format!("f{index}"), size, end }
+        };
+        sizes.iter().enumerate().map(place).collect()
+    }
+
+    #[test]
+    fn each_file_is_complete_at_its_end_offset() {
+        use std::io::Read;
+
+        let mut tar = noise(20_000);
+        tar.extend(vec![0u8; 1000]);
+        tar.extend(noise(300));
+        tar.extend(vec![7u8; 30_000]);
+        let files = spans(&[20_000, 1000, 300, 29_000]);
+        let payload = wrap_listed(&tar, 4, &[], &files, true).unwrap();
+        let (meta, out) = unwrap(&payload, MAX_BUNDLE_BYTES).unwrap();
+        assert_eq!((out == tar, meta.compressed, meta.files.len()), (true, true, 4));
+        assert_eq!(meta.files[1].end, meta.files[3].end, "small files share an end");
+        assert!(meta.files[0].end < meta.files[1].end);
+
+        let body = &payload[body_start(&payload).unwrap()..];
+        for (placed, file) in meta.files.iter().zip(&files) {
+            let mut prefix = vec![0u8; file.end as usize];
+            zstd::stream::read::Decoder::new(&body[..placed.end as usize]).unwrap().read_exact(&mut prefix).unwrap();
+            assert_eq!(prefix, tar[..file.end as usize], "{}", file.name);
+        }
+
+        let raw = wrap_listed(&tar, 4, &[], &files, false).unwrap();
+        assert_eq!(unwrap(&raw, MAX_BUNDLE_BYTES).unwrap().0.files, files);
+    }
+
+    #[test]
+    fn a_file_list_that_does_not_fit_is_left_out() {
+        let tar = vec![7u8; 5000];
+        let roots = ["docs".to_string()];
+        let payload = wrap_listed(&tar, 300, &roots, &spans(&[10; 300]), true).unwrap();
+        let meta = peek(&payload[..head_len(&payload)]).unwrap();
+        assert_eq!((meta.files.len(), &meta.roots[..]), (0, &roots[..]));
+
+        let payload = wrap_listed(&tar, 100, &roots, &spans(&[10; 100]), true).unwrap();
+        assert!(head_len(&payload) > HEAD_BYTES && head_len(&payload) <= MAX_HEAD_BYTES);
+        assert_eq!(peek(&payload[..head_len(&payload)]).unwrap().files.len(), 100);
+    }
+
+    #[test]
+    fn older_and_newer_payloads_are_understood() {
+        let older = br#"{"entries":1,"size":3,"sha256":"x","compressed":false,"roots":["a"]}"#;
+        assert_eq!(serde_json::from_slice::<Meta>(older).unwrap().files, []);
+        let newer = br#"{"entries":1,"size":3,"sha256":"x","compressed":false,"files":[["a",3,1024]],"later":7}"#;
+        let files = serde_json::from_slice::<Meta>(newer).unwrap().files;
+        assert_eq!(files, [FileSpan { name: "a".into(), size: 3, end: 1024 }]);
+    }
+
+    #[test]
+    fn damage_is_told_apart_from_a_refusal() {
+        let tar = vec![7u8; 5000];
+        let mut payload = wrap(&tar, 1, true).unwrap();
+        assert!(!unwrap(&payload, 100).unwrap_err().is::<Damaged>());
+        let last = payload.len() - 1;
+        payload[last] ^= 0xFF;
+        assert!(unwrap(&payload, MAX_BUNDLE_BYTES).unwrap_err().is::<Damaged>());
+        assert!(unwrap(b"nope", MAX_BUNDLE_BYTES).unwrap_err().is::<Damaged>());
+        payload[8] = 0;
+        assert!(unwrap(&payload, MAX_BUNDLE_BYTES).unwrap_err().is::<Damaged>());
+    }
+
+    #[test]
+    fn the_transfer_id_follows_the_content() {
+        assert_eq!(transfer_id(b"abc"), 0xBA78_16BF);
+        assert_ne!(transfer_id(b"abc"), transfer_id(b"abd"));
+    }
+
     #[test]
     fn hash_from_the_sender_is_escaped_in_errors() {
-        let meta = Meta { entries: 1, size: 3, sha256: "\u{1b}[2J\u{9b}31m".into(), compressed: false, roots: vec![] };
+        let meta = Meta { entries: 1, size: 3, sha256: "\u{1b}[2J\u{9b}31m".into(), compressed: false, roots: vec![], files: vec![] };
         let meta_json = serde_json::to_vec(&meta).unwrap();
         let mut payload = PAYLOAD_MAGIC.to_vec();
         payload.extend_from_slice(&(meta_json.len() as u16).to_be_bytes());

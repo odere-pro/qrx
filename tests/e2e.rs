@@ -948,3 +948,268 @@ fn a_closed_pipe_is_not_a_crash() {
         assert_eq!(fs::read_to_string(&errors).unwrap(), "", "{command}");
     }
 }
+
+struct FakeCamera {
+    work: TempDir,
+    path: String,
+}
+
+impl FakeCamera {
+    const SCRIPT: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+case "$*" in
+  -version*) echo 'ffmpeg version 9.1' ;;
+  *list_devices*) cat "$here/listing" >&2; exit 1 ;;
+  *'-i 2:none'*) cat "$here/pictures"; [ -e "$here/hold" ] && exec sleep 60; exit 0 ;;
+  *) echo 'device is busy' >&2; exit 1 ;;
+esac
+"#;
+
+    fn new(cameras: &[&str]) -> Option<Self> {
+        if !cfg!(target_os = "macos") {
+            eprintln!("SKIPPED: camera names are read on macOS only");
+            return None;
+        }
+        let work = TempDir::new().unwrap();
+        let path = on_path("ffmpeg", Self::SCRIPT, work.path());
+        let mut listing = "[AVFoundation indev @ 0x1] AVFoundation video devices:\n".to_string();
+        for (index, name) in cameras.iter().enumerate() {
+            listing += &format!("[AVFoundation indev @ 0x1] [{index}] {name}\n");
+        }
+        listing += "[AVFoundation indev @ 0x1] AVFoundation audio devices:\n[AVFoundation indev @ 0x1] [0] iPhone Microphone\n";
+        fs::write(work.path().join("listing"), listing).unwrap();
+        Some(FakeCamera { work, path })
+    }
+
+    fn films(&self, pictures: &[image::GrayImage], then_hold: bool) {
+        let mut stream = Vec::new();
+        for picture in pictures {
+            stream.extend(format!("P5\n{} {}\n255\n", picture.width(), picture.height()).into_bytes());
+            stream.extend_from_slice(picture.as_raw());
+        }
+        fs::write(self.work.path().join("pictures"), stream).unwrap();
+        let hold = self.work.path().join("hold");
+        if then_hold { fs::write(hold, "").unwrap() } else { drop(fs::remove_file(hold)) }
+    }
+
+    fn recv(&self, out: &Path, source: &str, extra: &[&str]) -> Command {
+        let mut command = qrx();
+        command.env("PATH", &self.path).args(["recv", "--source", source, "-o"]).arg(out).args(extra);
+        command
+    }
+}
+
+const IPHONES: [&str; 5] =
+    ["FaceTime HD Camera", "iPhone Camera", "iPhone (Test) Camera", "iPhone Desk View Camera", "Capture screen 0"];
+
+fn payload_of(input: &Path) -> Vec<u8> {
+    let bundle = qrx::bundle::pack(&[input.to_path_buf()]).unwrap();
+    qrx::protocol::wrap_listed(&bundle.tar, bundle.entries, &bundle.roots, &bundle.files, true).unwrap()
+}
+
+fn pictures_of(payload: &[u8], frames: std::ops::Range<u64>) -> Vec<image::GrayImage> {
+    let mut maker = qrx::send::FrameMaker::new(payload, 20, qrcode::EcLevel::L).unwrap();
+    (0..frames.end)
+        .map(|_| maker.next_qr().unwrap())
+        .skip(frames.start as usize)
+        .map(|qr| qrx::render::to_image(&qr, 3, qrx::render::QUIET))
+        .collect()
+}
+
+fn names_in(folder: &Path) -> Vec<String> {
+    fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect()
+}
+
+#[test]
+fn the_iphone_is_found_by_name() {
+    let Some(camera) = FakeCamera::new(&IPHONES) else { return };
+    let sample = samples().join("docs/notes.txt");
+    camera.films(&pictures_of(&payload_of(&sample), 0..5), false);
+    let out = camera.work.path().join("out");
+    let output = run(&mut camera.recv(&out, "iphone", &[]));
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("using camera 1, iPhone Camera\n"), "{said}");
+    assert!(said.contains("camera 1, iPhone Camera, gave no picture"), "{said}");
+    assert!(said.contains("using camera 2, iPhone (Test) Camera\n") && !said.contains("Desk View"), "{said}");
+    assert_eq!(fs::read(out.join("notes.txt")).unwrap(), fs::read(&sample).unwrap());
+}
+
+#[test]
+fn a_missing_iphone_is_explained() {
+    let Some(camera) = FakeCamera::new(&["FaceTime HD Camera", "iPhone Desk View Camera"]) else { return };
+    let output = camera.recv(&camera.work.path().join("out"), "iphone", &["--json"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error = json(&output)["error"].as_str().unwrap().to_string();
+    assert!(error.contains("no iPhone camera found") && error.contains("[0] FaceTime HD Camera"), "{error}");
+}
+
+fn drawn_by(command: &Command) -> Option<(i32, String)> {
+    let quote = |text: &std::ffi::OsStr| format!("'{}'", text.to_string_lossy());
+    let variables = command.get_envs().map(|(key, value)| format!("{}={}", key.to_string_lossy(), quote(value.unwrap())));
+    let words = std::iter::once(command.get_program()).chain(command.get_args()).map(quote);
+    let line: Vec<String> = std::iter::once("env".to_string()).chain(variables).chain(words).collect();
+    in_terminal(&line.join(" "), 90, 30)
+}
+
+#[test]
+fn progress_shows_the_bar_and_every_file() {
+    let work = TempDir::new().unwrap();
+    let (frames, out) = (work.path().join("frames"), work.path().join("out"));
+    run(qrx().arg("send").arg(samples().join("docs")).arg("--frames-out").arg(&frames));
+    let mut command = qrx();
+    command.args(["recv", "--source"]).arg(format!("images:{}", frames.display())).arg("-o").arg(&out);
+    let Some((code, drawn)) = drawn_by(&command) else {
+        eprintln!("SKIPPED progress_shows_the_bar_and_every_file: no usable `script` command for a pseudo-terminal");
+        return;
+    };
+    assert_eq!(code, 0, "{drawn}");
+    for expected in ["[##############################] 100%", "KB/s", "6 of 6 files received", "received  docs/notes.txt (", "received docs ("] {
+        assert!(drawn.contains(expected), "no {expected:?} in {drawn}");
+    }
+}
+
+#[test]
+fn a_transfer_without_a_file_list_still_arrives() {
+    let work = TempDir::new().unwrap();
+    let sample = samples().join("docs");
+    let bundle = qrx::bundle::pack(std::slice::from_ref(&sample)).unwrap();
+    let older = qrx::protocol::wrap_named(&bundle.tar, bundle.entries, &bundle.roots, true).unwrap();
+    let (frames, out) = (work.path().join("frames"), work.path().join("out"));
+    fs::create_dir(&frames).unwrap();
+    for (index, picture) in pictures_of(&older, 0..20).iter().enumerate() {
+        picture.save(frames.join(format!("frame-{index:06}.png"))).unwrap();
+    }
+    let mut command = qrx();
+    command.args(["recv", "--source"]).arg(format!("images:{}", frames.display())).arg("-o").arg(&out);
+    match drawn_by(&command) {
+        Some((code, drawn)) => {
+            assert_eq!(code, 0, "{drawn}");
+            assert!(drawn.contains("100%") && !drawn.contains("files received"), "{drawn}");
+        }
+        None => drop(run(&mut command)),
+    }
+    run(qrx().arg("verify").arg(&sample).arg(out.join("docs")));
+}
+
+#[test]
+fn says_what_the_camera_sees_when_nothing_decodes() {
+    let Some(camera) = FakeCamera::new(&IPHONES) else { return };
+    let blank = image::GrayImage::from_pixel(300, 300, image::Luma([200]));
+    let menu = qrx::render::encode_qr(b"https://example.com/menu", 10, qrcode::EcLevel::L).unwrap();
+    let menu = qrx::render::to_image(&menu, 4, qrx::render::QUIET);
+    let out = camera.work.path().join("out");
+    for (picture, words) in [(blank, "no QR code in view"), (menu, "it is not from qrx")] {
+        camera.films(&[picture.clone(), picture], true);
+        let output = camera.recv(&out, "camera:2", &["--json", "--timeout", "1"]).output().unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert!(json(&output)["error"].as_str().unwrap().contains(words), "{}", json(&output));
+        if let Some((code, drawn)) = drawn_by(&camera.recv(&out, "camera:2", &["--timeout", "1"])) {
+            assert_eq!(code, 3, "{drawn}");
+            assert!(drawn.contains("waiting for the first frame") && drawn.contains(words), "{drawn}");
+        }
+    }
+}
+
+fn stop_after(camera: &FakeCamera, out: &Path, extra: &[&str], ready: &dyn Fn() -> bool) -> (Option<i32>, String) {
+    let receiver = camera.recv(out, "camera:2", extra).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut waited = 0;
+    while !ready() && waited < 200 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        waited += 1;
+    }
+    assert!(Command::new("kill").args(["-INT", &receiver.id().to_string()]).status().unwrap().success());
+    let output = receiver.wait_with_output();
+    let output = output.unwrap();
+    assert!(waited < 200, "never got that far: {}", String::from_utf8_lossy(&output.stderr));
+    (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+#[test]
+fn a_stopped_transfer_continues_on_the_next_run() {
+    let Some(camera) = FakeCamera::new(&IPHONES) else { return };
+    let sample = samples().join("archives");
+    let payload = payload_of(&sample);
+    let needed = (payload.len() as u64).div_ceil(832);
+    let out = camera.work.path().join("out");
+    camera.films(&pictures_of(&payload, 0..30), true);
+
+    let record = 2 + 832 + qrx::protocol::FRAME_OVERHEAD as u64;
+    let kept = || fs::read_dir(&out).ok()?.next()?.ok()?.metadata().ok();
+    let ready = || kept().is_some_and(|meta| meta.len() == 30 * record);
+    let (code, said) = stop_after(&camera, &out, &["--resume"], &ready);
+    assert_eq!(code, Some(130), "{said}");
+    assert!(said.contains("run the same command again to continue"), "{said}");
+    assert_eq!(kept().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(names_in(&out).len(), 1, "only the kept packets may be there");
+
+    camera.films(&pictures_of(&payload, 30..needed + 1), false);
+    let report = json(&run(&mut camera.recv(&out, "camera:2", &["--resume", "--json"])));
+    assert_eq!(report["packets_resumed"], 30, "{report}");
+    assert!(report["frames_seen"].as_u64().unwrap() <= needed + 1 - 30, "{report}");
+    assert_eq!(names_in(&out), ["archives"]);
+    run(qrx().arg("verify").arg(&sample).arg(out.join("archives")));
+}
+
+#[test]
+fn a_stopped_transfer_leaves_nothing_without_resume() {
+    let Some(camera) = FakeCamera::new(&IPHONES) else { return };
+    let out = camera.work.path().join("out");
+    camera.films(&pictures_of(&payload_of(&samples().join("archives")), 0..30), false);
+    let output = camera.recv(&out, "camera:2", &[]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("30 of 57 packets; with --resume,") && said.contains("nothing written"), "{said}");
+    assert!(!out.exists());
+
+    let kept = camera.recv(&out, "camera:2", &["--resume"]).output().unwrap();
+    assert_eq!(kept.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&kept.stdout);
+    assert!(said.contains("run the same command again") && said.contains("no files written; packets kept in"), "{said}");
+    assert_eq!(names_in(&out).len(), 1);
+}
+
+#[test]
+fn a_link_at_the_resume_path_is_not_followed() {
+    let Some(camera) = FakeCamera::new(&IPHONES) else { return };
+    let sample = samples().join("docs");
+    let payload = payload_of(&sample);
+    let oti = qrx::send::FrameMaker::new(&payload, 20, qrcode::EcLevel::L).unwrap().next_frame_bytes()[5..17].try_into().unwrap();
+    let name = qrx::resume::file_name(qrx::protocol::transfer_id(&payload), &oti);
+    let out = camera.work.path().join("out");
+    let victim = camera.work.path().join("victim");
+    fs::create_dir(&out).unwrap();
+    fs::write(&victim, "precious").unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&victim, out.join(&name)).unwrap();
+
+    camera.films(&pictures_of(&payload, 0..5), false);
+    let stopped = camera.recv(&out, "camera:2", &["--resume"]).output().unwrap();
+    assert_eq!(stopped.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&stopped.stderr).contains("going on without --resume"));
+    camera.films(&pictures_of(&payload, 0..20), false);
+    run(&mut camera.recv(&out, "camera:2", &["--resume"]));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+    assert!(fs::symlink_metadata(out.join(&name)).unwrap().file_type().is_symlink());
+    run(qrx().arg("verify").arg(&sample).arg(out.join("docs")));
+}
+
+#[test]
+fn a_damaged_resume_file_costs_only_the_damaged_packets() {
+    let Some(camera) = FakeCamera::new(&IPHONES) else { return };
+    let sample = samples().join("archives");
+    let payload = payload_of(&sample);
+    let out = camera.work.path().join("out");
+    camera.films(&pictures_of(&payload, 0..30), false);
+    assert_eq!(camera.recv(&out, "camera:2", &["--resume"]).output().unwrap().status.code(), Some(2));
+    let kept = out.join(&names_in(&out)[0]);
+    let mut bytes = fs::read(&kept).unwrap();
+    bytes[500] ^= 0xFF;
+    bytes.truncate(bytes.len() - 7);
+    fs::write(&kept, bytes).unwrap();
+
+    camera.films(&pictures_of(&payload, 0..60), false);
+    let report = json(&run(&mut camera.recv(&out, "camera:2", &["--resume", "--json"])));
+    assert_eq!(report["packets_resumed"], 28, "{report}");
+    assert_eq!(names_in(&out), ["archives"]);
+    run(qrx().arg("verify").arg(&sample).arg(out.join("archives")));
+}

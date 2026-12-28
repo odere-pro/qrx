@@ -55,6 +55,12 @@ On the receiving machine, point the camera at the sender's terminal:
 qrx recv -o received/
 ```
 
+To use an iPhone as the camera of a Mac, name it as the source:
+
+```bash
+qrx recv -o received/ --source iphone
+```
+
 The receiver can start at any time and in any order of frames. It stops by itself once the data is complete, checks the SHA-256, and unpacks. The sender has no way to know, so stop it with `q`.
 
 Each path given to `send` arrives under its own base name: `send samples/project a/b.png` gives `received/project/…` and `received/b.png`. Dot files, dot folders, empty folders, permissions (read, write and execute bits) and non-ASCII names are kept. A link inside a folder is sent as a link; a link given on the command line is followed. Owner and timestamps are not sent. Names with control characters are refused.
@@ -77,14 +83,51 @@ Each path given to `send` arrives under its own base name: `send samples/project
 | Option | Default | Meaning |
 |---|---|---|
 | `-o, --out <dir>` | qrx-out | Folder to unpack into. |
-| `--source <src>` | camera | `camera`, `camera:N`, `images:<dir>` or `video:<file>`. |
+| `--source <src>` | camera | `camera`, `camera:N`, `iphone`, `images:<dir>` or `video:<file>`. |
 | `--list-cameras` | – | List capture devices and exit. |
 | `--timeout <sec>` | none | Give up after this long, even when the source never opens or has gone silent. |
 | `--max-size <size>` | 256M | Largest transfer to accept, unpacked: bytes, or a number with K, M or G, up to 4G. |
 | `--force` | off | Replace files and folders of the same name in the output folder. |
+| `--resume` | off | Keep the packets of an unfinished transfer in the output folder, and continue from them on the next run. |
 | `--json` | off | Print the result as JSON, errors included. |
 
-Exit codes: `0` received and verified, `1` error (a wrong option included), `2` source ended before the transfer was complete, `3` timeout, `130` interrupted with Ctrl-C. Nothing is written unless the transfer is complete and its hash matches.
+Exit codes: `0` received and verified, `1` error (a wrong option included), `2` source ended before the transfer was complete, `3` timeout, `130` interrupted with Ctrl-C. Files are written only when the transfer is complete and its hash matches. Without `--resume`, a run that fails leaves nothing behind.
+
+`--source iphone` reads the camera list on macOS. It takes the first camera with "iPhone" in its name and skips the "Desk View" cameras. If that camera gives no picture, the receiver tries the next one. It prints the camera that it uses.
+
+#### Progress
+
+In a terminal, the receiver draws its progress in place. With `--json`, or when the error output is not a terminal, it draws nothing.
+
+```
+[##################------------]  62% | 3.4 KB/s | about 11 s left
+frames 212 | decoded 180 | packets 75/120 | 25 s
+2 of 4 files received; gaps fill in when the transfer completes
+  received  images/diagram.svg (1.4 KB)
+  received  images/logo.png (11.9 KB)
+       68%  images/photo.jpg (86.9 KB)
+   waiting  images/spinner.gif (4.5 KB)
+```
+
+- The speed and the time left come from the new packets of the last 10 seconds.
+- When no new packet arrives for 3 seconds, a line says so and says what the camera sees.
+- Before the first frame, that line says if there is no QR code, or why the code in view is not usable.
+- "Received" means that every packet of that file is here. The files reach the disk together, after the hash check.
+- Extra packets repair lost ones, but they do not belong to one file. After a loss, a file can stay below 100% until the whole transfer completes.
+- Small files that lie next to each other share one percentage.
+- An older sender sends no file list. The receiver then shows only the overall bar.
+
+#### Resume
+
+With `--resume`, the receiver stores each new packet in a hidden file, `.qrx-resume-…`, in the output folder. Only your user can open that file. If the run stops, run the same command again to continue.
+
+- The same files at the same QR version continue the same transfer, also after the sender restarts. This needs a sender built from this version or later.
+- A different QR version changes the packet size. The receiver then starts from zero.
+- Any change to the files or to their order starts a new transfer.
+- The receiver deletes the file after a success or a failed hash check. The file of a transfer that you give up stays until you delete it.
+- The receiver does not follow a link at that path. It gives a warning and continues without `--resume`.
+
+If a complete transfer fails its hash check and the source is a camera, the receiver collects it again. After 3 damaged transfers it stops with an error.
 
 The receiver does not trust the sender:
 
@@ -101,7 +144,7 @@ The receiver does not trust the sender:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--source <src>` | the main screen | What reads the frames: `camera:N`, `images:<dir>` or `video:<file>`. |
+| `--source <src>` | the main screen | What reads the frames: `camera:N`, `iphone`, `images:<dir>` or `video:<file>`. |
 | `--fps`, `--qr-version`, `--ec`, `--no-compress` | as for `send` | Sender settings. |
 | `--timeout <sec>` | four passes plus 30 | Give up after this long, opening the source included. |
 | `--keep <dir>` | – | Keep the files read back. Refuses names that already exist there. |
@@ -200,16 +243,16 @@ It prints the transfer rate and `PASS` or `FAIL`.
 
 ## How it works
 
-**Bundle.** Inputs are packed into a tar stream with fixed owner and time fields, then compressed with zstd unless that would make it larger. The payload is `"QRX1" | u16 length | JSON metadata (entries, size, SHA-256, and the top-level names if they fit in 512 bytes) | body`. Named pipes and sockets are skipped, and inputs over 4 GB are refused before they are read.
+**Bundle.** Inputs are packed into a tar stream with fixed owner and time fields, then compressed with zstd unless that would make it larger. The payload is `"QRX1" | u16 length | JSON metadata | body`. The metadata holds the entries, the size, the SHA-256, the top-level names and a file list. The list gives the name, the size and the end offset in the body of each file. It is left out when the metadata is larger than 4 KB. Without the list, the names must fit in 512 bytes. To get the offsets, the compressor ends a block at a file end after every 8 KB or more of input. Named pipes and sockets are skipped, and inputs over 4 GB are refused before they are read.
 
-**Fountain code.** The payload is cut into symbols and encoded with RaptorQ (RFC 6330). The sender shows the source symbols, then repair symbols without end. Any set of slightly more packets than the source count recovers the payload, so missed, repeated and reordered frames do not matter and no back-channel is needed. Payloads over about 6.5 MB at v20 are split into blocks; each round shows one packet of every block in a fresh random order, so a camera that misses frames at a regular beat cannot starve one block. Every 64th frame repeats the start of the payload, so a receiver that joins late soon knows the size and names.
+**Fountain code.** The payload is cut into symbols and encoded with RaptorQ (RFC 6330). The sender shows the source symbols, then repair symbols without end. Any set of slightly more packets than the source count recovers the payload, so missed, repeated and reordered frames do not matter and no back-channel is needed. Payloads over about 6.5 MB at v20 are split into blocks; each round shows one packet of every block in a fresh random order, so a camera that misses frames at a regular beat cannot starve one block. Every 64th frame repeats a part of the metadata, so a receiver that joins late learns the size and names. A long file list needs more of these repeats.
 
 **Frame.** The bytes inside one QR code:
 
 | Bytes | Field |
 |---|---|
 | 0 | magic (high nibble `0xD`) and protocol version (low nibble) |
-| 1–4 | transfer id |
+| 1–4 | transfer id, the first 4 bytes of the SHA-256 of the payload |
 | 5–16 | RaptorQ transmission info, so a receiver can join mid-stream |
 | 17–20 | RaptorQ block number and symbol id |
 | 21… | symbol |
@@ -233,6 +276,8 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `src/source.rs` | frame sources: camera, image folder, video |
 | `src/decode.rs` | QR decoding |
 | `src/recv.rs` | receive state machine and loop |
+| `src/progress.rs` | progress bar and file status in the terminal |
+| `src/resume.rs` | private file with the packets of an unfinished transfer |
 | `src/selftest.rs` | one-terminal self-test: send, read back, compare |
 | `src/sim.rs` | channel simulator |
 | `src/verify.rs` | tree comparison |

@@ -7,7 +7,6 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 use qrcode::EcLevel;
-use rand::RngExt;
 use std::io::{self, BufWriter, IsTerminal, Read, StdoutLock, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,7 +53,7 @@ pub fn prepare(opts: &SendOpts) -> Result<Prepared> {
     } else {
         bundle::pack(&opts.inputs)?
     };
-    let payload = protocol::wrap_named(&bundle.tar, bundle.entries, &bundle.roots, opts.compress)?;
+    let payload = protocol::wrap_listed(&bundle.tar, bundle.entries, &bundle.roots, &bundle.files, opts.compress)?;
     Ok(Prepared { payload, bundle_bytes: bundle.tar.len() as u64, entries: bundle.entries, roots: bundle.roots })
 }
 
@@ -81,7 +80,7 @@ pub struct FrameMaker {
 
 impl FrameMaker {
     pub fn new(payload: &[u8], version: u8, ec: EcLevel) -> Result<Self> {
-        Self::with_transfer_id(payload, version, ec, rand::rng().random())
+        Self::with_transfer_id(payload, version, ec, protocol::transfer_id(payload))
     }
 
     pub fn with_transfer_id(payload: &[u8], version: u8, ec: EcLevel, transfer_id: u32) -> Result<Self> {
@@ -406,6 +405,14 @@ mod tests {
             }
             maker.next_qr().unwrap();
         }
+    }
+
+    #[test]
+    fn a_restarted_sender_shows_the_same_transfer() {
+        let first = FrameMaker::new(&[7u8; 5000], 20, EcLevel::L).unwrap().next_frame_bytes();
+        assert_eq!(FrameMaker::new(&[7u8; 5000], 20, EcLevel::L).unwrap().next_frame_bytes(), first);
+        assert_ne!(FrameMaker::new(&[8u8; 5000], 20, EcLevel::L).unwrap().next_frame_bytes()[1..5], first[1..5]);
+        assert_ne!(FrameMaker::new(&[7u8; 5000], 15, EcLevel::L).unwrap().next_frame_bytes()[5..17], first[5..17]);
     }
 
     #[test]
