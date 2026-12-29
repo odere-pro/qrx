@@ -224,6 +224,20 @@ fn a_transfer_without_progress_says_so_once_until_it_moves_again() {
 }
 
 #[test]
+fn files_that_are_ready_fill_every_place_with_a_code_before_the_link() {
+    let out = tempdir().unwrap();
+    let mut side = session(1, out.path(), true);
+    assert!(!side.has_files_to_send());
+    assert_eq!(side.many_codes(6).0.len(), 6, "each place shows the waiting code");
+    let (_keep, path) = folder("docs", &[("a.txt", 300)]);
+    side.offer(offer(&path)).unwrap();
+    assert!(side.has_files_to_send(), "the files wait for the other laptop");
+    let (data, _) = side.many_codes(6);
+    assert!(data.len() == 6 && data.iter().all(|code| *code == data[0]), "no file data leaves before the link");
+    assert_eq!(side.codes().0, Some(data[0].clone()));
+}
+
+#[test]
 fn nothing_is_sent_before_the_person_has_chosen() {
     let (_x, root) = folder("d", &[("new", 3000), ("same", 3000), ("old", 3000), ("unwanted", 3000)]);
     let mut room = Room::new(false);
