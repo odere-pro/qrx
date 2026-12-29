@@ -408,6 +408,18 @@ fn black_and_white_codes_are_shown_on_request() {
 }
 
 #[test]
+fn a_size_limit_refuses_a_larger_set_of_files() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    fs::write(work.path().join("big.bin"), vec![7u8; 3000]).unwrap();
+    let mut laptop = desk.laptop_in(work, true, (COLS, ROWS), &["big.bin", "--max-size", "1K"]);
+    laptop.sees("nothing is sent: the files hold 2.9 KB, over the limit of 1.0 KB");
+    laptop.press("q");
+    let (code, text) = laptop.end();
+    assert_eq!(code, 1, "{text}");
+}
+
+#[test]
 fn a_window_that_is_too_small_says_what_it_needs() {
     let Some(desk) = Desk::new() else { return };
     let mut laptop = desk.laptop(true, (80, 24), &[]);

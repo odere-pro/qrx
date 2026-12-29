@@ -46,8 +46,8 @@ struct LinkArgs {
     no_colour: bool,
     #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version of the data code, 3..40, or `auto`: what gives the most data in this window, up to 20")]
     qr_version: QrVersion,
-    #[arg(long, value_name = "SIZE", default_value = "256M", value_parser = parse_size, help = "Largest set of files to send or accept: bytes, or a number with K, M or G, up to 4G")]
-    max_size: u64,
+    #[arg(long, value_name = "SIZE", value_parser = parse_total, help = "Largest set of files to send or accept: bytes, or a number with K, M, G or T. Without it, there is no limit")]
+    max_size: Option<u64>,
     #[arg(long, value_name = "FILE", help = "Keep one camera picture as this .png file, to see why no code is read; it shows everything in view")]
     save_picture: Option<PathBuf>,
     #[arg(long, hide = true)]
@@ -207,21 +207,29 @@ fn parse_fps(s: &str) -> Result<Fps, String> {
     s.parse().map(|fps| Fps(Some(fps))).map_err(|_| format!("pictures per second must be `auto` or a number, got {s:?}"))
 }
 
-fn parse_size(s: &str) -> Result<u64, String> {
+fn parse_bytes(s: &str) -> Option<u64> {
     let text = s.trim();
     let split = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
     let (digits, unit) = text.split_at(split);
-    let scale: Option<u64> = match unit.to_ascii_uppercase().as_str() {
-        "" | "B" => Some(1),
-        "K" | "KB" => Some(1 << 10),
-        "M" | "MB" => Some(1 << 20),
-        "G" | "GB" => Some(1 << 30),
-        _ => None,
+    let scale: u64 = match unit.to_ascii_uppercase().as_str() {
+        "" | "B" => 1,
+        "K" | "KB" => 1 << 10,
+        "M" | "MB" => 1 << 20,
+        "G" | "GB" => 1 << 30,
+        "T" | "TB" => 1 << 40,
+        _ => return None,
     };
-    scale
-        .and_then(|scale| digits.parse::<u64>().ok()?.checked_mul(scale))
-        .filter(|bytes| (1..=MAX_BUNDLE_BYTES).contains(bytes))
+    digits.parse::<u64>().ok()?.checked_mul(scale).filter(|bytes| *bytes > 0)
+}
+
+fn parse_size(s: &str) -> Result<u64, String> {
+    parse_bytes(s)
+        .filter(|bytes| *bytes <= MAX_BUNDLE_BYTES)
         .ok_or_else(|| format!("size must be 1 byte to 4G, written like 500K, 64M or 1G, got {s:?}"))
+}
+
+fn parse_total(s: &str) -> Result<u64, String> {
+    parse_bytes(s).ok_or_else(|| format!("size must be at least 1 byte, written like 500K, 64M, 8G or 1T, got {s:?}"))
 }
 
 fn emit(text: &str) -> Result<()> {
@@ -260,7 +268,7 @@ fn run(command: Command) -> Result<u8> {
                 qr_version: args.qr_version.0,
                 most_codes: args.codes.into(),
                 colour: !args.no_colour,
-                max_bytes: args.max_size,
+                max_bytes: args.max_size.unwrap_or(u64::MAX),
                 picture: args.save_picture,
                 test_screen: args.test_screen,
             })?;

@@ -663,6 +663,17 @@ fn transfers_over_the_size_limit_are_refused() {
 }
 
 #[test]
+fn the_app_has_no_size_limit_unless_one_is_given() {
+    for (value, is_refused) in [("0", true), ("lots", true), ("1.5G", true), ("8G", false), ("1T", false)] {
+        let output = qrx().args(["start", "--max-size", value]).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(said.contains("size must be at least 1 byte"), is_refused, "--max-size {value:?}: {said}");
+    }
+    let help = String::from_utf8_lossy(&qrx().args(["start", "--help"]).output().unwrap().stdout).into_owned();
+    assert!(help.contains("Without it, there is no limit") && !help.contains("256M"), "{help}");
+}
+
+#[test]
 fn max_size_must_be_a_sensible_size() {
     for bad in ["0", "5T", "1.5G", "lots", "9G", ""] {
         let output = qrx().args(["recv", "--source", "images:nowhere", "--max-size", bad]).output().unwrap();

@@ -866,8 +866,8 @@ impl Session {
         self.link.progress()
     }
 
-    pub fn is_sending(&self) -> bool {
-        self.was_linked && self.sending.as_ref().is_some_and(|pane| !pane.is_over)
+    pub fn has_files_to_send(&self) -> bool {
+        self.sending.as_ref().is_some_and(|pane| !pane.is_over)
     }
 }
 

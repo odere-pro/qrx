@@ -68,7 +68,7 @@ Put the laptops face to face, so that each camera sees the other screen. Run the
 qrx
 ```
 
-Each screen shows a small code on the left and a large code beside it. While a side sends, it fills its window with more large codes, each with three codes in red, green and blue. A large **data code** carries the file list, the choice and the files. The small **system code** carries the state, the progress, the missing packets, a pause and a stop. No file is sent before both sides read each other.
+Each screen shows a small code on the left and a large code beside it. A side that has files to send fills its window with more large codes. Before the link, each place shows the same waiting code. During the transfer, each place holds three codes in red, green and blue. A large **data code** carries the file list, the choice and the files. The small **system code** carries the state, the progress, the missing packets, a pause and a stop. No file is sent before both sides read each other.
 
 1. Wait for `● connected` in the bar at the bottom.
 2. Press `s` on one side. Type the paths, or drag the files into the window. Tab completes a name.
@@ -160,7 +160,7 @@ qrx report.pdf notes/
 | `--codes N` | `16` | Most data codes on the screen at once while this side sends. |
 | `--no-colour` | off | Show black and white codes only. |
 | `--qr-version V` | `auto` | Version of the data code. `auto` takes what gives the most data in this window, up to 20. |
-| `--max-size SIZE` | `256M` | Largest set of files to send or accept. |
+| `--max-size SIZE` | no limit | Largest set of files to send or accept, such as `500M` or `8G`. |
 | `--save-picture FILE` | off | Keep one camera picture, to see why no code is read. |
 
 Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side stopped first, `130` you stopped a transfer.
@@ -181,6 +181,7 @@ Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side
 - **Colour codes:** one place holds three codes, in red, green and blue. Both laptops need this build. A camera that blurs colours reads only the green code. If the other side reads less than 36 % for 8 s, the sender changes to black and white and tries colour again later. Turn off Night Shift and True Tone, because they change the colours.
 - **Pictures per second:** the app starts at 15 and tries the next speed every 4 s. It keeps a speed only if more codes arrive each second. Lost codes cost nothing, because each code repairs any other.
 - **Size of the squares:** one square of a code is as wide as one character. Make the font smaller to get smaller squares and more codes. Make it larger if the other side reads little at 10 pictures/s or less, or if the colour codes are not read.
+- **Size:** the app has no limit for a set of files. It sends them in batches of 256 KB, and a larger file is one batch. One file can hold at most 1,048,576 packets: about 250 MB with version 10 and 720 MB with version 18. The time is the real limit: 1 GB needs more than 2 hours at 130 KB/s.
 - **Scripts:** the app needs a terminal. Without one, `qrx` prints the help text and gives exit code `1`.
 
 ### One-way commands

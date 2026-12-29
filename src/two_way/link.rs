@@ -694,7 +694,7 @@ impl Link {
         let showing = [&mut self.answer, &mut self.object].into_iter().flatten().next().filter(|_| ready);
         match showing {
             Some(showing) => (0..most).map(|_| showing.next_frame(self.own).encode()).collect(),
-            None => vec![self.idle_frame().encode()],
+            None => vec![self.idle_frame().encode(); most.max(1)],
         }
     }
 

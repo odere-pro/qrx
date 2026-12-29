@@ -28,7 +28,8 @@ Each side shows one code for data and one for system messages. The sender then k
 - **Silence:** after `SILENCE` without a system message, the sender shows only idle codes.
 - **Saving:** a batch with a file that was not chosen is refused before a file is written.
 - **Status:** `Link` gives the status of each file. `Session` adds `Changed` and `Unfinished`, and keeps the last list on the screen after the end.
-- **Several codes:** `Link::data_codes` gives the next packets for one picture. `Link::progress` gives what was shown and what the other side has. It gives 0 until the other side reports the object, so a sender notices codes that are never read.
+- **Several codes:** `Link::data_codes` gives the next packets for one picture, or the same waiting code for each place while no file data may leave.
+- **Size limit:** `max_bytes` limits the sum of the file sizes of a list. The app passes `u64::MAX` unless the person gives `--max-size`. One batch is still limited by `MAX_BUNDLE_BYTES` and `MAX_PACKETS`. `Link::progress` gives what was shown and what the other side has. It gives 0 until the other side reports the object, so a sender notices codes that are never read.
 - **Log:** `Session::follow` compares each step with the one before it and writes the log. The words are here, and `board.rs` gives the colours.
 - **Choice:** if the sender restarts with the same list, `Session` gives the same answer again and does not ask.
 - **Kept packets:** `Session` stores the packets of the open batch with `resume::PacketFile`. `Link::restore` gives them back after a restart. A transfer without a failed file removes all kept files that start with `DATA_CODE`.
