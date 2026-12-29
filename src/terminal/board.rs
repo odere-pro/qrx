@@ -27,6 +27,7 @@ const DETAIL_ROWS: usize = 3;
 const BELOW_ROWS: usize = 5;
 const ROWS_FOR_A_LOG: usize = 12;
 const LOG_ROWS: RangeInclusive<usize> = 5..=15;
+const LOG_TIME_COLS: usize = 9;
 const TWO_COLUMNS: usize = 80;
 const MARGIN: usize = 1;
 
@@ -45,6 +46,12 @@ pub struct Layout {
     pub hints: Area,
     pub detail: Option<Area>,
     pub bar: Area,
+}
+
+impl Layout {
+    fn has_a_place_for_the_log(&self) -> bool {
+        self.detail.is_some() || self.hints.rows >= HINT_ROWS + ROWS_FOR_A_LOG
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -104,7 +111,8 @@ impl Grid {
     }
 
     fn largest(cols: usize, rows: usize, version: u8, most: usize, roomy: bool, system: Seat) -> Option<Grid> {
-        let fits = |grid: &Grid| grid.codes() <= most && layout(cols, rows, *grid).is_some_and(|layout| !roomy || layout.detail.is_some());
+        let has_room = |layout: Layout| !roomy || layout.has_a_place_for_the_log();
+        let fits = |grid: &Grid| grid.codes() <= most && layout(cols, rows, *grid).is_some_and(has_room);
         layout(cols, rows, Grid::one(version))?;
         let (cell_cols, cell_rows) = Grid::one(version).code_size();
         let column = |across| (1..=rows / cell_rows).map(move |down| Grid { version, across, down, system });
@@ -686,7 +694,8 @@ fn log_lines(session: &Session, cols: usize, rows: usize) -> Vec<Line> {
     if session.log().is_empty() || rows < 2 {
         return Vec::new();
     }
-    let entries = session.log().last(rows - 1).map(|entry| {
+    let room = cols.saturating_sub(MARGIN);
+    let entries: Vec<Line> = session.log().last(rows - 1).flat_map(|entry| {
         let tone = match entry.mark {
             Mark::Info => Tone::Plain,
             Mark::Good => Tone::Good,
@@ -694,9 +703,12 @@ fn log_lines(session: &Session, cols: usize, rows: usize) -> Vec<Line> {
             Mark::Warn => Tone::Warn,
             Mark::Bad => Tone::Bad,
         };
-        line(keep_start(&format!("{:>7}  {}", clock(entry.at), printable(&entry.text)), cols.saturating_sub(MARGIN)), tone)
-    });
-    std::iter::once(line("Log", Tone::Title)).chain(entries).collect()
+        let parts = wrap(&printable(&entry.text), room.saturating_sub(LOG_TIME_COLS).max(1));
+        let time = std::iter::once(format!("{:>7}  ", clock(entry.at))).chain(std::iter::repeat(" ".repeat(LOG_TIME_COLS)));
+        time.zip(parts).map(|(time, part)| line(keep_start(&format!("{time}{part}"), room), tone)).collect::<Vec<Line>>()
+    }).collect();
+    let newest = entries.len().saturating_sub(rows - 1);
+    std::iter::once(line("Log", Tone::Title)).chain(entries.into_iter().skip(newest)).collect()
 }
 
 fn file_lists<'a>(scene: &Scene<'a>, area: Area) -> (Block, Vec<FileList<'a>>) {
@@ -942,10 +954,11 @@ mod tests {
         let best = |cols, rows| Grid::best(cols, rows, 5..=20, usize::MAX).unwrap();
         assert_eq!(best(104, 32), Grid::one(10));
         assert_eq!(best(127, 55), Grid::one(15));
-        assert_eq!(best(240, 52), Grid { across: 2, ..Grid::one(17) });
+        assert_eq!(best(240, 52), Grid { across: 2, ..Grid::one(19) });
         assert_eq!(Grid::best(240, 52, 5..=20, 1), Some(Grid::one(20)));
-        assert_eq!(Grid::best(240, 52, 19..=19, usize::MAX), Some(Grid::one(19)), "two codes would leave no room for the log");
-        assert_eq!((best(240, 52).bytes(), Grid::one(10).bytes()), (1244, 249));
+        assert_eq!(layout(240, 52, best(240, 52)).unwrap().detail, None, "the log is in the column under the small code");
+        assert_eq!(Grid::best(240, 52, 17..=17, usize::MAX), Some(Grid { across: 2, ..Grid::one(17) }));
+        assert_eq!((best(240, 52).bytes(), Grid::one(10).bytes()), (1540, 249));
         assert_eq!(Grid::best(240, 52, 10..=10, usize::MAX), Some(Grid { across: 3, ..Grid::one(10) }));
         assert_eq!(Grid::best(60, 20, 5..=20, usize::MAX), None);
         for (cols, rows) in [(104, 32), (150, 46), (240, 52), (240, 66), (300, 90), (400, 60)] {
@@ -991,9 +1004,9 @@ mod tests {
         assert_eq!(new(266, 74, 5..=20), in_the_first_cell(11, 4, 2));
         assert_eq!(new(264, 74, 5..=20), old(264, 74, 5..=20), "a fourth column needs 266 columns");
 
-        assert_eq!(old(322, 90, 5..=20), Grid { across: 3, down: 2, ..Grid::one(15) });
-        assert_eq!(new(322, 90, 5..=20), in_the_first_cell(14, 4, 2), "another version wins with the first cell");
-        assert!(new(322, 90, 5..=20).bytes() > old(322, 90, 5..=20).bytes());
+        assert_eq!(old(358, 94, 5..=20), Grid { across: 3, down: 2, ..Grid::one(17) });
+        assert_eq!(new(358, 94, 5..=20), in_the_first_cell(16, 4, 2), "another version wins with the first cell");
+        assert!(new(358, 94, 5..=20).bytes() > old(358, 94, 5..=20).bytes());
 
         assert_eq!(in_the_first_cell(11, 4, 1).bytes(), Grid { across: 3, ..Grid::one(11) }.bytes());
         assert_eq!(new(266, 50, 11..=11), Grid { across: 3, ..Grid::one(11) }, "equal bytes keep the column of the small code");
@@ -1009,14 +1022,45 @@ mod tests {
     fn a_grid_that_leaves_a_place_for_the_log_is_preferred_in_both_arrangements() {
         let tight = |seat| Grid::largest(242, 68, 11, ANY_COUNT, false, seat).unwrap();
         let codes = (tight(Seat::OwnColumn).codes(), tight(Seat::FirstCell).codes());
-        assert_eq!(codes, (6, 5), "without a place for the log, the column wins");
-        let own_column = Grid::best_of(242, 68, 11..=11, ANY_COUNT, OLD).unwrap();
-        assert_eq!(own_column, Grid { across: 2, down: 2, ..Grid::one(11) }, "three columns have a place for the log with one row only");
-        assert_eq!(assert_apart(242, 68, own_column).detail, Some(Area { x: 177, y: 0, cols: 65, rows: 67 }));
-        let grid = Grid::best(242, 68, 11..=11, ANY_COUNT).unwrap();
-        assert_eq!(grid, in_the_first_cell(11, 3, 2));
-        assert_eq!(assert_apart(242, 68, grid).detail, Some(Area { x: 201, y: 0, cols: 41, rows: 67 }), "the log is beside the codes");
-        assert_eq!(Grid::best(242, 68, 5..=20, ANY_COUNT), Some(Grid { across: 2, ..Grid::one(19) }));
+        assert_eq!(codes, (6, 5), "the column wins in this window");
+        let grid = Grid::best(242, 68, 5..=20, ANY_COUNT).unwrap();
+        assert_eq!(grid, Grid { across: 3, down: 2, ..Grid::one(11) });
+        let shared = assert_apart(242, 68, grid);
+        assert_eq!((shared.hints, shared.detail), (Area { x: 0, y: 21, cols: 41, rows: 46 }, None), "the column under the small code");
+        assert!(shared.has_a_place_for_the_log(), "46 rows hold the hints, the files and the log");
+
+        let short = Grid { across: 3, ..Grid::one(11) };
+        assert!(!layout(242, 34, short).unwrap().has_a_place_for_the_log(), "12 rows under the small code are not enough");
+        let grid = Grid::best(242, 34, 11..=11, ANY_COUNT).unwrap();
+        assert_eq!(grid, Grid { across: 2, ..Grid::one(11) }, "two codes leave a place beside them");
+        assert_eq!(assert_apart(242, 34, grid).detail, Some(Area { x: 177, y: 0, cols: 65, rows: 33 }));
+        let rows_of_the_column = |version| layout(200, 60, Grid::one(version)).unwrap().hints.rows;
+        assert_eq!((rows_of_the_column(14), rows_of_the_column(15)), (18, 20), "the hints need 7 rows, the files and the log 12");
+        let has_a_place = |version, rows| layout(smallest_window(version).0, rows, Grid::one(version)).unwrap().has_a_place_for_the_log();
+        assert!(!has_a_place(14, 40) && has_a_place(15, 42) && has_a_place(14, 45), "45 rows leave 5 rows below the code");
+    }
+
+    #[test]
+    fn the_column_under_the_small_code_shows_the_hints_the_files_and_the_log() {
+        let (mut session, camera) = (offering(300), working_camera());
+        session.tell(Mark::Info, "↑ 6 colour codes on the screen, 6.0 KB in each picture");
+        let grid = Grid::best(264, 74, 5..=20, ANY_COUNT).unwrap();
+        assert_eq!(grid, Grid { across: 3, down: 2, ..Grid::one(12) });
+        let layout = assert_apart(264, 74, grid);
+        assert_eq!((layout.hints, layout.detail), (Area { x: 0, y: 21, cols: 41, rows: 50 }, None));
+        let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout), 264, 74);
+        let column: Vec<&str> = shown.lines().take(73).collect();
+        assert!(column[..21].iter().all(|line| line.is_empty()) && column.iter().all(|line| text_width(line) <= 41), "{shown}");
+        for expected in [
+            "Start qrx on the other laptop.",
+            "space pauses | q stops both sides",
+            "h hides the files | up and down scroll",
+            "1-29 of 300 | Ready to send 300 entries",
+            "ready  d/f001 (4 B)",
+            "Log\n   0:00  ↑ 6 colour codes on the screen,\n         6.0 KB in each picture\n",
+        ] {
+            assert!(shown.contains(expected), "{expected:?} in\n{shown}");
+        }
     }
 
     #[test]
@@ -1121,6 +1165,8 @@ mod tests {
             (363, 102, in_the_first_cell(11, 5, 3)),
             (242, 68, in_the_first_cell(11, 3, 2)),
             (264, 74, Grid { across: 3, down: 2, ..Grid::one(11) }),
+            (264, 74, Grid { across: 3, down: 2, ..Grid::one(12) }),
+            (363, 102, Grid { across: 3, down: 2, ..Grid::one(19) }),
         ];
         for (cols, rows, grid) in grids {
             let layout = layout(cols, rows, grid).unwrap();
@@ -1130,7 +1176,8 @@ mod tests {
                 let lines = blocks.iter().filter(is_inside).flat_map(|block| &block.lines);
                 lines.map(|line| line.text.split_whitespace().count()).sum::<usize>()
             };
-            assert!(signs(layout.hints) > 5 && signs(layout.detail.unwrap()) > 5, "{grid:?}: the texts are on the screen");
+            let has_texts = signs(layout.hints) > 5 && layout.detail.is_none_or(|detail| signs(detail) > 5);
+            assert!(has_texts, "{grid:?}: the texts are on the screen");
             for theme in [(20, 230), (245, 20)] {
                 for module_px in [3.5, 2.6] {
                     let (seen, expected) = photo(cols, rows, grid, &blocks, theme, module_px);
@@ -1162,7 +1209,7 @@ mod tests {
         let same_size = assert_apart(140, 60, in_the_first_cell(5, 3, 2));
         assert_eq!((same_size.hints.y, same_size.detail.map(|area| area.y)), (43, Some(50)), "a cell with no free part: {same_size:?}");
         let windows =
-            [(266, 74, 5..=20), (322, 90, 5..=20), (363, 102, 5..=20), (363, 102, 11..=11), (242, 68, 11..=11), (300, 120, 9..=9)];
+            [(266, 74, 5..=20), (266, 74, 11..=11), (363, 102, 11..=11), (304, 78, 5..=20), (350, 90, 5..=20), (372, 94, 5..=20)];
         for (cols, rows, versions) in windows {
             let grid = Grid::best(cols, rows, versions, ANY_COUNT).unwrap();
             assert_eq!(grid.system, Seat::FirstCell, "{cols}x{rows}");
@@ -1184,37 +1231,26 @@ mod tests {
     #[test]
     fn a_full_screen_of_a_16_inch_laptop_gets_these_codes() {
         let windows = [(242, 68), (264, 74), (290, 82), (322, 90), (363, 102)];
-        let shown = |grid: Grid| (grid.version, grid.codes());
+        let before = [(19, 2), (11, 6), (13, 6), (15, 6), (18, 6)];
+        let cell = |grid: Grid| format!("v{} {:>2} x {:>4} B = {}", grid.version, grid.codes(), grid.bytes() / grid.codes(), grid.bytes());
         let mut table = "window  | codes | before                 | after                  | gain    ".to_string();
-        table += &format!("| no place for the log   | versions to 40 (DATA_OVERHEAD {DATA_OVERHEAD})\n");
+        table += &format!("| versions to 40 (DATA_OVERHEAD {DATA_OVERHEAD})\n");
         let mut chosen = Vec::new();
         for most in [16, ANY_COUNT] {
-            for (cols, rows) in windows {
-                let before = Grid::best_of(cols, rows, 5..=20, most, OLD).unwrap();
+            for ((cols, rows), (version, codes)) in windows.into_iter().zip(before) {
+                let before = Grid { across: codes, ..Grid::one(version) };
                 let after = Grid::best(cols, rows, 5..=20, most).unwrap();
-                let tight = |version| [Seat::OwnColumn, Seat::FirstCell].map(|seat| Grid::largest(cols, rows, version, most, false, seat));
-                let tight = (5..=20).flat_map(tight).flatten().max_by_key(Grid::bytes).unwrap();
                 let large = Grid::best(cols, rows, 5..=40, most).unwrap();
-                let cell = |grid: Grid| format!("v{} {:>2} x {:>4} B", grid.version, grid.codes(), grid.bytes() / grid.codes());
-                table += &format!(
-                    "{cols}x{rows:<3} | {:>5} | {} = {} | {} = {} | {:>+5.1} % | {} = {} | {} = {}\n",
-                    if most == 16 { "16" } else { "any" },
-                    cell(before),
-                    before.bytes(),
-                    cell(after),
-                    after.bytes(),
-                    100.0 * after.bytes() as f64 / before.bytes() as f64 - 100.0,
-                    cell(tight),
-                    tight.bytes(),
-                    cell(large),
-                    large.bytes(),
-                );
-                assert!(after.bytes() >= before.bytes(), "{cols}x{rows}");
-                chosen.push((shown(before), shown(after)));
+                let gain = 100.0 * after.bytes() as f64 / before.bytes() as f64 - 100.0;
+                let limit = if most == 16 { "16" } else { "any" };
+                assert!(after.bytes() > before.bytes(), "{cols}x{rows}");
+                chosen.push((after.version, after.codes(), after.system, layout(cols, rows, after).unwrap().detail));
+                let (before, after, large) = (cell(before), cell(after), cell(large));
+                table += &format!("{cols}x{rows:<3} | {limit:>5} | {before} | {after} | {gain:>+5.1} % | {large}\n");
             }
         }
         println!("{table}");
-        let with_16_codes = [((19, 2), (19, 2)), ((11, 6), (11, 6)), ((13, 6), (13, 6)), ((15, 6), (14, 7)), ((18, 6), (17, 7))];
+        let with_16_codes = [(11, 6), (12, 6), (14, 6), (16, 6), (19, 6)].map(|(version, codes)| (version, codes, Seat::OwnColumn, None));
         assert_eq!(chosen[..5], with_16_codes, "\n{table}");
         assert_eq!(chosen[5..], with_16_codes, "the limit of 16 codes changes nothing at these sizes\n{table}");
     }

@@ -178,9 +178,9 @@ A stop signal (interrupt, terminate or a closed terminal window) closes the app 
   | Window of the sender | Codes | Data in each picture, colour | At 15 pictures/s | At 30 pictures/s |
   |---|---|---|---|---|
   | 104 x 32 | 1 | 0.7 KB | 11 KB/s | 22 KB/s |
-  | 240 x 52 | 2 | 3.6 KB | 55 KB/s | 109 KB/s |
+  | 240 x 52 | 2 | 4.5 KB | 68 KB/s | 135 KB/s |
   | 240 x 66, a full screen of 16 inches | 2 | 4.5 KB | 68 KB/s | 135 KB/s |
-  | 300 x 80, a smaller font | 6 | 6.1 KB | 91 KB/s | 182 KB/s |
+  | 300 x 80, a smaller font | 7 | 8.3 KB | 124 KB/s | 248 KB/s |
 
   These numbers are the most that the settings give. With `--no-colour`, each number is one third. Two linked apps without a camera sent 2.86 MB in 30 s. Real cameras did not confirm these numbers. On 2026-12-29, one file of 27.25 MB arrived at 32 KB/s on average. With 6 black and white data codes on the screen, that run gave 40 KB/s on average. The camera read no red and no blue code.
 - **Colour codes:** one place holds three codes, in red, green and blue. Both laptops need this build. A camera that blurs colours reads only the green code. If the other side reads less than 36 % for 8 s, the sender changes to black and white and tries colour again later. It changes after 4 s if the other camera reports that it reads one colour only. The receiver learns the 8 colours from each picture, so True Tone, Night Shift and the colour profile of the screen need no change. No real camera has confirmed this. In two real runs before this reader, the camera read no red and no blue code.

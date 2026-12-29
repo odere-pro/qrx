@@ -455,7 +455,7 @@ fn a_large_window_sends_with_several_codes_at_once() {
     fs::write(work.path().join("large.bin"), &noise).unwrap();
     let mut left = desk.laptop_in(work, true, (240, 52), &["large.bin", "--qr-version", "auto", "--once"]);
     let mut right = desk.laptop(false, (104, 32), &["--once"]);
-    left.sees("↑ 2 colour codes on the screen, 3.6 KB in each picture");
+    left.sees("↑ 2 colour codes on the screen,");
     left.sees("↑ sending 1 entry, 156.2 KB");
     left.sees("60 pictures/s, each with 2 colour codes.");
     let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
@@ -464,8 +464,14 @@ fn a_large_window_sends_with_several_codes_at_once() {
     let (sent, received) = (left.journal(), right.journal());
     let kinds: Vec<&str> = sent.iter().map(|line| line["kind"].as_str().unwrap()).collect();
     assert_eq!((kinds.first(), kinds.last()), (Some(&"start"), Some(&"end")));
+    let at = |line: &Value| line["at"].as_f64().unwrap();
+    let (last_sample, end_line) = (&sent[sent.len() - 2], &sent[sent.len() - 1]);
+    let is_at_the_end = last_sample["kind"] == "sample" && at(end_line) - at(last_sample) < 0.25;
+    assert!(is_at_the_end, "the last sample is written when the app ends: {last_sample}");
     assert_eq!((&sent[0]["grid"]["across"], &sent[0]["window"]), (&serde_json::json!(2), &serde_json::json!([240, 52])));
-    assert!(sent.iter().any(|line| line["kind"] == "log" && line["text"] == "↑ sent large.bin (156.2 KB)"), "{sent:?}");
+    let told = |text: &str| sent.iter().any(|line| line["kind"] == "log" && line["text"] == text);
+    assert!(told("↑ sent large.bin (156.2 KB)") && told("↑ 2 colour codes on the screen, 4.5 KB in each picture"), "{sent:?}");
+    assert_eq!((&sent[0]["grid"]["version"], &sent[0]["grid"]["seat"]), (&serde_json::json!(19), &serde_json::json!("own column")));
     assert!(sent.iter().any(|line| line["kind"] == "sample" && line["show"]["colour"] == true && line["show"]["places"] == 2), "{sent:?}");
     let end = sent.last().unwrap();
     assert_eq!((&end["exit_code"], &end["sent"]["done"]), (&serde_json::json!(0), &serde_json::json!(1)));
@@ -498,7 +504,7 @@ fn black_and_white_codes_are_shown_on_request() {
     fs::write(work.path().join("plain.bin"), &noise).unwrap();
     let mut left = desk.laptop_in(work, true, (240, 52), &["plain.bin", "--qr-version", "auto", "--no-colour", "--once"]);
     let mut right = desk.laptop(false, (104, 32), &["--once"]);
-    left.sees("↑ 2 codes on the screen, 1.2 KB in each picture");
+    left.sees("↑ 2 codes on the screen, 1.5 KB");
     let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
     assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
     assert!(!left_text.contains("colour code"), "{left_text}");
@@ -512,8 +518,9 @@ fn a_size_limit_refuses_a_larger_set_of_files() {
     let work = TempDir::new().unwrap();
     fs::write(work.path().join("big.bin"), vec![7u8; 3000]).unwrap();
     let mut laptop = desk.laptop_in(work, true, (240, 52), &["big.bin", "--max-size", "1K", "--qr-version", "auto", "--no-log"]);
-    laptop.sees("↑ 2 colour codes on the screen, 3.6 KB in each picture");
-    laptop.sees("nothing is sent: the files hold 2.9 KB, over the limit of 1.0 KB");
+    laptop.sees("↑ 2 colour codes on the screen,");
+    laptop.sees("nothing is sent: the files hold 2.9 KB");
+    laptop.sees("over the limit of 1.0 KB");
     laptop.press("q");
     let (code, text) = laptop.end();
     assert_eq!(code, 1, "{text}");

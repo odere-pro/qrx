@@ -40,7 +40,7 @@ Each run of the app leaves a log file in `~/.qrx/logs`. Read the newest one for 
 - All new files are accepted without a question. With `--ask`, a person chooses: new files are ticked. The same files show "already here". Different files show "replace?" and are not ticked.
 - A pause and a stop act on both sides.
 - "in progress" is shown only while the two sides are linked. Before that, the bar says "not connected".
-- The bar at the bottom is one line: the state, the link checks until the two sides are connected, the progress and the time. The hints and the keys are under the system code, or to the right of it in a large first cell. The files are below the codes, beside them or in the rest of the first cell, and every list scrolls. The log is below the files, and `h` gives it their space. Show no fact twice.
+- The bar at the bottom is one line: the state, the link checks until the two sides are connected, the progress and the time. The hints and the keys are under the system code, or to the right of it in a large first cell. The files are below the codes, beside them, in the rest of the first cell or in the column under the system code, and every list scrolls. The log is below the files, and `h` gives it their space. Show no fact twice.
 - To see both screens without a camera, run `QRX_SHOW=1 cargo test --test app`. Then read `qrx-screens.txt` in the temporary folder.
 
 ## Finish a change
