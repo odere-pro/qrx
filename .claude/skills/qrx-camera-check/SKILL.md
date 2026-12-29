@@ -20,7 +20,8 @@ The user runs every step in Terminal or iTerm. You read the output. The full pro
    qrx -o ~/qrx-link-1 --save-picture ~/qrx-link-1.png
    ```
 
-3. Ask for the bar at the bottom of each screen. It shows `● connected`, or the three checks `camera`, `this side reads` and `other side reads`. Ask also for the text under the small code.
+3. After a run on this machine, read the newest file in `~/.qrx/logs` first. Its `sample` lines have the pictures per second, the percentage read, the picture size, and the codes found and read in each colour layer. Its `log` lines have each loss of the link with its time. The log of the other laptop is on that laptop.
+4. Ask for the bar at the bottom of each screen. It shows `● connected`, or the three checks `camera`, `this side reads` and `other side reads`. Ask also for the text under the small code.
 
 | Checks with a tick | Meaning | Next step |
 |---|---|---|
@@ -29,7 +30,7 @@ The user runs every step in Terminal or iTerm. You read the output. The full pro
 | `camera` and `this side reads` | The other camera does not read this screen | Work on the other side: distance, brightness, angle |
 | `● connected` | Both directions work | The user presses `s` and sends a small folder |
 
-4. After a success, send in the other direction. Then ask the user to enlarge the window or to make the font smaller. The text under the small code says how much the other side reads. If the log says `now black and white`, the camera did not separate the colours: turn off Night Shift and True Tone, and make the font larger.
+5. After a success, send in the other direction. Then ask the user to enlarge the window or to make the font smaller. The text under the small code says how much the other side reads. If the log says `now black and white`, the camera did not separate the colours: turn off Night Shift and True Tone, and make the font larger.
 
 ## One-way steps
 

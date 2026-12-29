@@ -24,11 +24,13 @@ pub struct Entry {
 #[derive(Debug, Default)]
 pub struct Log {
     entries: VecDeque<Entry>,
+    told: u64,
 }
 
 impl Log {
     pub fn tell(&mut self, at: Duration, mark: Mark, text: impl Into<String>) {
         self.entries.push_back(Entry { at, mark, text: text.into() });
+        self.told += 1;
         if self.entries.len() > MOST_ENTRIES {
             self.entries.pop_front();
         }
@@ -40,6 +42,10 @@ impl Log {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn told(&self) -> u64 {
+        self.told
     }
 }
 

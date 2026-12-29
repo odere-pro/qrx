@@ -363,6 +363,7 @@ fn in_terminal(command: &str, cols: u32, rows: u32) -> Option<(i32, String)> {
     let typescript = work.path().join("typescript");
     let sized = format!("stty rows {rows} cols {cols}; exec {command}");
     let mut script = Command::new("script");
+    script.env("QRX_LOG_DIR", work.path().join("logs"));
     if cfg!(target_os = "macos") {
         script.arg("-q").arg(&typescript).args(["sh", "-c", &sized]);
     } else {
@@ -539,6 +540,7 @@ fn live_terminal_output_decodes() {
         samples.join("docs/notes.txt").display(),
     );
     let mut script = Command::new("script");
+    script.env("QRX_LOG_DIR", work.path().join("logs"));
     if cfg!(target_os = "macos") {
         script.arg("-q").arg(&typescript).args(["sh", "-c", &send]);
     } else {
@@ -1089,6 +1091,7 @@ fn typed(command: &str, cols: u32, rows: u32, keys: &[(&str, &str)]) -> Option<(
     let typescript = work.path().join("typescript");
     let sized = format!("stty rows {rows} cols {cols}; {command}; code=$?; stty -a | tr ' ' '\\n' | grep icanon; exit $code");
     let mut script = Command::new("script");
+    script.env("QRX_LOG_DIR", work.path().join("logs"));
     script.args(["-q", "-t", "0"]).arg(&typescript).args(["sh", "-c", &sized]);
     let mut child = script.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let mut keyboard = child.stdin.take().unwrap();

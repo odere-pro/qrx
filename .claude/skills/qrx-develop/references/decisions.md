@@ -22,6 +22,7 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 | The app does not change the brightness of the codes. The owner uses the brightness keys of the Mac. macOS gives no manual camera exposure | 2026-12-29 |
 | A sender fills its window with data codes, and the frame rate follows the codes that arrive each second, 5 to 30 pictures/s. The system code stays at the top left, so that the link holds if a part of the screen is out of view | 2026-12-29 |
 | The fastest settings are the default: three codes in one place in red, green and blue, with a change to black and white if less than 36 % is read. The frame layout does not change, and an older receiver still reads the green code | 2026-12-29 |
+| The app keeps a log file for each session in `~/.qrx/logs`, with numbers for each 2 s, so that an agent can read what happened in a real run. The owner asked for it | 2026-12-29 |
 | The receiver accepts all new files without a question. `--ask` gives the choice. An existing file is never replaced without `--ask` | 2026-12-29 |
 | The two-way app is built before a real camera transfer works. Its first screen is the camera check | 2026-12-28 |
 

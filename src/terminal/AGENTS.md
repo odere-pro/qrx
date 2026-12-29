@@ -22,6 +22,7 @@ The sender and the receiver show the same states and take the same keys. One fol
 | `checklist.rs` | The choice of files on the receiving side |
 | `guide.rs` | The prompt for paths and folders |
 | `tempo.rs` | `Tempo`: the pictures per second and the use of colour, from the codes that arrive at the other side |
+| `journal.rs` | `Journal`: the log file of a session, one JSON object on each line |
 | `picker.rs` | The menu, for example for several cameras |
 | `progress.rs` | The progress bar, the file status and what the camera sees |
 | `mod.rs` | The module list of the folder |
@@ -40,5 +41,7 @@ The sender and the receiver show the same states and take the same keys. One fol
 - **Codes:** `board::Grid` gives the count of data codes that fit. The app uses it while this side reads or has files to send, also before the link, so the link check covers the whole screen. It prefers a grid that leaves a place for the log. The version stays the same for a session, because the packet size depends on it.
 - **Speed:** `Tempo` tries the next speed every 4 s and keeps it only if 5 % more codes arrive each second. It does not try a worse speed again for 60 s. A fixed `--fps` stops this.
 - **Colour:** colour is used only while this side sends, never for the answer of the receiver, because only then `Link::progress` can show that it fails. Below 36 % for two windows, `Tempo` turns colour off and tries again after 60 s, then 120 s, and so on. A window in which colour is read sets the wait back to 60 s.
+- **Session log:** `Journal` writes `start`, each new entry of `Log`, a `sample` every 2 s and `end`. `Log::told` counts the entries, so that each one is written one time. The file has the mode 600, because it holds file names. If the file cannot be written, the app tells it one time and continues. `QRX_LOG_DIR` gives the folder in tests, so that no test writes to the home folder.
+- **Camera counts:** `found` and `read` of a sample have four numbers: the gray picture, then red, green and blue. They include the system code, which each layer reads. `found` above `read` means that a code is seen but is not clear.
 - **Small place:** below 12 rows, the place shows the log, and `h` changes to the files.
 - **Bar:** each coloured part is a block of its own, and the blocks fill the line. An icon must have the width 1 in `progress::width`. Add a new icon there.

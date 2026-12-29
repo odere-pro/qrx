@@ -18,6 +18,8 @@ description: Continue the development of qrx with the current state, the decisio
 
 This table can be old. Check `git log` and the code before you repeat it.
 
+Each run of the app leaves a log file in `~/.qrx/logs`. Read the newest one for the real numbers of a transfer before you change the speed rule or the colour reader.
+
 ## Next steps, in this order
 
 1. Get one real two-way transfer in each direction. Use `docs/live-test.md`, section "Two laptops, linked", and the `qrx-camera-check` skill.

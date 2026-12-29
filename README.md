@@ -159,6 +159,8 @@ qrx report.pdf notes/
 | `--fps N` | `auto` | Pictures per second. `auto` starts at 15 and goes from 5 to 30, by what the other side reads. |
 | `--codes N` | `16` | Most data codes on the screen at once while this side sends. |
 | `--no-colour` | off | Show black and white codes only. |
+| `--log-dir DIR` | `~/.qrx/logs` | Folder for the log file of this session. The variable `QRX_LOG_DIR` sets it too. |
+| `--no-log` | off | Keep no log file. |
 | `--qr-version V` | `auto` | Version of the data code. `auto` takes what gives the most data in this window, up to 20. |
 | `--max-size SIZE` | no limit | Largest set of files to send or accept, such as `500M` or `8G`. |
 | `--save-picture FILE` | off | Keep one camera picture, to see why no code is read. |
@@ -182,6 +184,7 @@ Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side
 - **Pictures per second:** the app starts at 15 and tries the next speed every 4 s. It keeps a speed only if more codes arrive each second. Lost codes cost nothing, because each code repairs any other.
 - **Size of the squares:** one square of a code is as wide as one character. Make the font smaller to get smaller squares and more codes. Make it larger if the other side reads little at 10 pictures/s or less, or if the colour codes are not read.
 - **Size:** the app has no limit for a set of files. It sends them in batches of 256 KB, and a larger file is one batch. One file can hold at most 1,048,576 packets: about 250 MB with version 10 and 720 MB with version 18. The time is the real limit: 1 GB needs more than 2 hours at 130 KB/s.
+- **Session log:** each run of the app writes one file, `~/.qrx/logs/qrx-<time>-<process>.jsonl`, and prints its path at the end. Each line is one JSON object: `start` with the settings, `log` with a line of the screen log, `sample` every 2 s, and `end` with the result. A sample has the pictures per second, the percentage that the other side reads, and the camera counts: pictures, picture size, decode time, and the codes found and read in the gray picture and in the red, green and blue layers. The file holds file names and sizes, but no file content, and only you can read it. It grows by less than 1 MB for each hour. Delete old files when you do not need them.
 - **Scripts:** the app needs a terminal. Without one, `qrx` prints the help text and gives exit code `1`.
 
 ### One-way commands

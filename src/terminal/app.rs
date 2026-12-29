@@ -6,8 +6,9 @@ use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForeground
 use crossterm::terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate};
 use qrcode::EcLevel;
 use serde::Serialize;
+use serde_json::json;
 use std::io::{self, BufWriter, Stdout, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use crate::control::{self, Command, State};
 use crate::decode;
 use crate::eyes::{Eyes, Seen};
 use crate::guide::{self, Prompt, Typed, Wanted};
+use crate::journal::{Journal, LAYER_NAMES};
 use crate::link::{FileStatus, SILENCE, symbol_size_for};
 use crate::log::Mark;
 use crate::offer::Offer;
@@ -51,6 +53,7 @@ pub struct AppOpts {
     pub qr_version: Option<u8>,
     pub most_codes: usize,
     pub colour: bool,
+    pub log_dir: Option<PathBuf>,
     pub max_bytes: u64,
     pub picture: Option<PathBuf>,
     pub test_screen: Option<PathBuf>,
@@ -73,6 +76,7 @@ pub struct AppResult {
     pub sent: Option<Transfer>,
     pub received: Option<Transfer>,
     pub notes: Vec<String>,
+    pub log: Option<PathBuf>,
     pub exit_code: u8,
 }
 
@@ -96,8 +100,9 @@ impl Transfer {
 
 impl AppResult {
     pub fn render(&self) -> String {
+        let log = self.log.iter().map(|log| format!("log: {}\n", printable(&log.display().to_string()))).collect::<String>();
         if self.ok && self.sent.is_none() && self.received.is_none() {
-            return "nothing was sent or received\n".to_string();
+            return format!("nothing was sent or received\n{log}");
         }
         let mut text = format!("{}\n", self.state.label());
         if let Some(sent) = &self.sent {
@@ -113,7 +118,7 @@ impl AppResult {
         for note in self.notes.iter().chain(&self.error) {
             text += &format!("  {}\n", printable(note));
         }
-        text
+        text + &log
     }
 }
 
@@ -141,6 +146,7 @@ struct App<'a> {
     grid: Grid,
     layers: usize,
     tempo: Tempo,
+    journal: Journal,
     codes: Option<Codes>,
     codes_changed: bool,
     size: (u16, u16),
@@ -218,6 +224,7 @@ fn stopped_before_start(opts: &AppOpts) -> AppResult {
         sent: None,
         received: None,
         notes: Vec::new(),
+        log: None,
         exit_code: 130,
     }
 }
@@ -241,18 +248,46 @@ pub fn run(opts: &AppOpts) -> Result<AppResult> {
     let ended = app.live();
     app.session.close();
     app.eyes = None;
-    ended.map(|()| app.result())
+    let result = ended.map(|()| app.result());
+    let end = match &result {
+        Ok(result) => serde_json::to_value(result).unwrap_or_default(),
+        Err(error) => json!({ "error": format!("{error:#}") }),
+    };
+    app.keep_journal(app.started.elapsed());
+    app.journal.note(app.started.elapsed(), "end", end);
+    result
 }
 
 impl<'a> App<'a> {
     fn new(opts: &'a AppOpts, spec: SourceSpec, best: Grid) -> Result<App<'a>> {
-        let session = Session::new(Settings {
+        let mut session = Session::new(Settings {
             own: rand::random::<u32>().max(1),
             out: opts.out.clone(),
             symbol_size: symbol_size_for(render::capacity(best.version, DATA_EC)?)?,
             max_bytes: opts.max_bytes,
             accept_new: opts.accept_new,
         });
+        let mut journal = match opts.log_dir.as_deref().map(Journal::open) {
+            Some(Ok(journal)) => journal,
+            Some(Err(error)) => {
+                session.tell(Mark::Warn, format!("no log file is kept: {error}"));
+                Journal::default()
+            }
+            None => Journal::default(),
+        };
+        let (cols, rows) = terminal_size();
+        let start = json!({
+            "qrx": env!("CARGO_PKG_VERSION"),
+            "unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs()),
+            "window": [cols, rows],
+            "grid": { "version": best.version, "across": best.across, "down": best.down },
+            "fps": opts.fps,
+            "colour": opts.colour,
+            "most_codes": opts.most_codes,
+            "paths": opts.paths.len(),
+            "accept_new": opts.accept_new,
+        });
+        journal.note(Duration::ZERO, "start", start);
         Ok(App {
             opts,
             session,
@@ -265,6 +300,7 @@ impl<'a> App<'a> {
             grid: Grid::one(best.version),
             layers: 1,
             tempo: Tempo::new(opts.fps, opts.colour),
+            journal,
             codes: None,
             codes_changed: false,
             size: terminal_size(),
@@ -289,6 +325,7 @@ impl<'a> App<'a> {
             self.take_offer()?;
             self.follow_the_question();
             self.follow_the_transfer(started.elapsed());
+            self.keep_journal(started.elapsed());
             let now = Instant::now();
             if now >= next_code && self.layout().is_some() {
                 self.next_codes()?;
@@ -323,6 +360,7 @@ impl<'a> App<'a> {
                     self.camera.label = Some(label);
                 }
                 Seen::Picture(reading) => {
+                    self.journal.picture(&reading);
                     let is_unclear = reading.codes.is_empty() && reading.sight == decode::Sight::Unreadable;
                     self.session.read(&reading.codes, is_unclear, started.elapsed())?;
                 }
@@ -373,6 +411,29 @@ impl<'a> App<'a> {
                 self.session.tell(Mark::Info, format!("↑ {codes} on the screen, {bytes} in each picture"));
             }
         }
+    }
+
+    fn keep_journal(&mut self, now: Duration) {
+        self.journal.tell(self.session.log());
+        if !self.journal.is_due(now) {
+            return;
+        }
+        let (progress, counts) = (self.session.progress(), self.journal.counts());
+        let sample = json!({
+            "state": self.session.state().label(),
+            "look": format!("{:?}", self.session.look()),
+            "window": [self.size.0, self.size.1],
+            "version": self.grid.version,
+            "places": self.grid.codes(),
+            "colour": self.layers > 1,
+            "fps": self.tempo.fps(),
+            "read_percent": self.tempo.read_percent(),
+            "shown": progress.map(|progress| progress.shown),
+            "held": progress.map(|progress| progress.held),
+            "camera": counts,
+            "layers": LAYER_NAMES,
+        });
+        self.journal.note(now, "sample", sample);
     }
 
     fn follow_the_question(&mut self) {
@@ -602,6 +663,7 @@ impl<'a> App<'a> {
             sent: self.session.sending().map(Transfer::of),
             received: self.session.receiving().map(Transfer::of),
             notes: self.session.notes().to_vec(),
+            log: self.journal.path().map(Path::to_path_buf),
             exit_code,
         }
     }

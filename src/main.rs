@@ -44,6 +44,10 @@ struct LinkArgs {
     codes: u8,
     #[arg(long, help = "Show black and white codes only. Without it, a side that sends shows three codes in one, in red, green and blue")]
     no_colour: bool,
+    #[arg(long, value_name = "DIR", help = "Folder for the log file of this session, with file names, speeds and camera numbers. Default: QRX_LOG_DIR, or .qrx/logs in the home folder")]
+    log_dir: Option<PathBuf>,
+    #[arg(long, help = "Keep no log file")]
+    no_log: bool,
     #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version of the data code, 3..40, or `auto`: what gives the most data in this window, up to 20")]
     qr_version: QrVersion,
     #[arg(long, value_name = "SIZE", value_parser = parse_total, help = "Largest set of files to send or accept: bytes, or a number with K, M, G or T. Without it, there is no limit")]
@@ -200,6 +204,12 @@ fn parse_qr_version(s: &str) -> Result<QrVersion, String> {
     }
 }
 
+fn log_dir(given: Option<PathBuf>, no_log: bool) -> Option<PathBuf> {
+    let from_home = || std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".qrx/logs"));
+    let chosen = given.or_else(|| std::env::var_os("QRX_LOG_DIR").map(PathBuf::from)).or_else(from_home);
+    chosen.filter(|dir| !no_log && !dir.as_os_str().is_empty())
+}
+
 fn parse_fps(s: &str) -> Result<Fps, String> {
     if s.eq_ignore_ascii_case("auto") {
         return Ok(Fps(None));
@@ -268,6 +278,7 @@ fn run(command: Command) -> Result<u8> {
                 qr_version: args.qr_version.0,
                 most_codes: args.codes.into(),
                 colour: !args.no_colour,
+                log_dir: log_dir(args.log_dir, args.no_log),
                 max_bytes: args.max_size.unwrap_or(u64::MAX),
                 picture: args.save_picture,
                 test_screen: args.test_screen,
