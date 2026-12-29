@@ -110,10 +110,18 @@ impl Laptop {
             screen.display(),
         );
         let mut script = Command::new("script");
+        script.env("QRX_LOG_DIR", work.path().join("logs"));
         script.args(["-q", "-t", "0"]).arg(work.path().join("typescript")).args(["sh", "-c", &command]);
         let mut child = script.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let keyboard = child.stdin.take();
         Laptop { work, child, keyboard, screen: RefCell::new(Screen::new(size)) }
+    }
+
+    fn journal(&self) -> Vec<Value> {
+        let folder = self.work.path().join("logs");
+        let files: Vec<PathBuf> = fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(files.len(), 1, "one log file for one session in {}", folder.display());
+        fs::read_to_string(&files[0]).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
     }
 
     fn drawn(&self) -> String {
@@ -390,6 +398,18 @@ fn a_large_window_sends_with_several_codes_at_once() {
     let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
     assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
     assert_eq!(fs::read(right.out().join("large.bin")).unwrap(), noise);
+    let (sent, received) = (left.journal(), right.journal());
+    let kinds: Vec<&str> = sent.iter().map(|line| line["kind"].as_str().unwrap()).collect();
+    assert_eq!((kinds.first(), kinds.last()), (Some(&"start"), Some(&"end")));
+    assert_eq!((&sent[0]["grid"]["across"], &sent[0]["window"]), (&serde_json::json!(2), &serde_json::json!([240, 52])));
+    assert!(sent.iter().any(|line| line["kind"] == "log" && line["text"] == "↑ sent large.bin (156.2 KB)"), "{sent:?}");
+    assert!(sent.iter().any(|line| line["kind"] == "sample" && line["colour"] == true && line["places"] == 2), "{sent:?}");
+    let end = sent.last().unwrap();
+    assert_eq!((&end["exit_code"], &end["sent"]["done"]), (&serde_json::json!(0), &serde_json::json!(1)));
+    let camera = &received.iter().rfind(|line| line["kind"] == "sample").unwrap()["camera"];
+    let read = |layer: usize| camera["read"][layer].as_u64().unwrap();
+    assert!(read(1) > 0 && read(2) > 0 && read(3) > 0 && camera["pictures"].as_u64().unwrap() > 0, "each colour layer is read: {camera}");
+    assert!(left_text.contains("log: ") && left_text.contains(".jsonl"), "{left_text}");
 }
 
 #[test]
@@ -404,6 +424,7 @@ fn black_and_white_codes_are_shown_on_request() {
     let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
     assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
     assert!(!left_text.contains("colour code"), "{left_text}");
+    assert!(left.journal().iter().all(|line| line["kind"] != "sample" || line["colour"] == false));
     assert_eq!(fs::read(right.out().join("plain.bin")).unwrap(), noise);
 }
 
@@ -412,12 +433,13 @@ fn a_size_limit_refuses_a_larger_set_of_files() {
     let Some(desk) = Desk::new() else { return };
     let work = TempDir::new().unwrap();
     fs::write(work.path().join("big.bin"), vec![7u8; 3000]).unwrap();
-    let mut laptop = desk.laptop_in(work, true, (240, 52), &["big.bin", "--max-size", "1K", "--qr-version", "auto"]);
+    let mut laptop = desk.laptop_in(work, true, (240, 52), &["big.bin", "--max-size", "1K", "--qr-version", "auto", "--no-log"]);
     laptop.sees("↑ 2 colour codes on the screen, 3.6 KB in each picture");
     laptop.sees("nothing is sent: the files hold 2.9 KB, over the limit of 1.0 KB");
     laptop.press("q");
     let (code, text) = laptop.end();
     assert_eq!(code, 1, "{text}");
+    assert!(!laptop.work.path().join("logs").exists() && !text.contains("log: "), "--no-log keeps no file: {text}");
 }
 
 #[test]

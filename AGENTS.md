@@ -29,6 +29,7 @@ Pipeline: files -> tar -> zstd -> RaptorQ packets -> QR frames -> camera, screen
 - Do not start `qrx` with a real camera, `make live-send`, `make live-recv` or `make selftest` from an agent shell. They need a visible terminal and the Screen Recording or Camera permission.
 - Ask the user to run them in Terminal or iTerm and to paste the output.
 - Never approve a macOS permission prompt. Only the user may.
+- After a real run, read the newest file in `~/.qrx/logs` before you ask the user for numbers. `src/terminal/AGENTS.md` names its lines. The file holds file names: do not copy them into a document.
 - A real transfer between two laptops ran on 2026-12-29 at 1.2 KB/s. No complete transfer is compared with `verify` yet, and no speed above 1.2 KB/s is confirmed. Do not claim that one works.
 
 ## Commands

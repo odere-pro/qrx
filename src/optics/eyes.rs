@@ -77,7 +77,10 @@ fn look(spec: &SourceSpec, picture: Option<PathBuf>, sender: &Sender<Seen>, stop
     let _ = sender.send(Seen::Opened(frames.label()));
     while !stop.load(Ordering::SeqCst) {
         let Some(picture) = frames.next_picture()? else { anyhow::bail!("{} gives no more pictures", frames.label()) };
-        if sender.send(Seen::Picture(read_picture(&picture))).is_err() {
+        let started = Instant::now();
+        let mut reading = read_picture(&picture);
+        reading.millis = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        if sender.send(Seen::Picture(reading)).is_err() {
             break;
         }
     }

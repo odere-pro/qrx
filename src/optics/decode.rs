@@ -43,6 +43,10 @@ impl Sight {
 pub struct Reading {
     pub codes: Vec<Vec<u8>>,
     pub sight: Sight,
+    pub found: [u32; 4],
+    pub read: [u32; 4],
+    pub size: (u32, u32),
+    pub millis: u32,
 }
 
 pub trait QrDecoder {
@@ -73,7 +77,8 @@ impl QrDecoder for ZxingDecoder {
         let codes: Vec<Vec<u8>> = found.iter().filter(|code| code.is_valid()).map(|code| code.bytes()).collect();
         let unreadable = if found.len() > codes.len() { Sight::Unreadable } else { Sight::Nothing };
         let sight = codes.iter().map(|code| Sight::of(code)).fold(unreadable, Sight::max);
-        Reading { codes, sight }
+        let (found, read) = ([found.len() as u32, 0, 0, 0], [codes.len() as u32, 0, 0, 0]);
+        Reading { codes, sight, found, read, size: image.dimensions(), millis: 0 }
     }
 }
 
@@ -91,11 +96,12 @@ pub fn read_picture(picture: &Picture) -> Reading {
         let channels = [0, 1, 2].map(|index| scope.spawn(move || channel(index)));
         let gray = ZxingDecoder.read(&imageops::grayscale(image));
         let mut readings = vec![gray];
-        readings.extend(channels.into_iter().filter_map(|thread| thread.join().ok()));
+        readings.extend(channels.into_iter().map(|thread| thread.join().unwrap_or_default()));
         readings
     });
-    let mut all = Reading::default();
-    for reading in readings {
+    let mut all = Reading { size: (width, height), ..Reading::default() };
+    for (layer, reading) in readings.into_iter().enumerate() {
+        (all.found[layer], all.read[layer]) = (reading.found[0], reading.read[0]);
         all.sight = all.sight.max(reading.sight);
         for code in reading.codes {
             if !all.codes.contains(&code) {
@@ -161,6 +167,10 @@ mod tests {
             (data.iter().filter(|data| found.contains(data)).count(), found.contains(&b"system".to_vec()), found.len())
         };
         assert_eq!(read(Picture::Colour(screen.clone())), (6, true, 7), "each code is counted one time");
+        let clean = read_picture(&Picture::Colour(screen.clone()));
+        assert_eq!((clean.read, clean.size), ([3; 4], screen.dimensions()), "gray reads the green codes, and each layer its own");
+        let blurred = read_picture(&Picture::Colour(colour_camera(&screen, 0.15, 2.0)));
+        assert!(blurred.read[1] + blurred.read[3] < 6 && blurred.found.iter().all(|found| *found >= 1), "{blurred:?}");
         assert_eq!(read(Picture::Colour(colour_camera(&screen, 0.1, 1.0))), (6, true, 7));
         assert_eq!(read(Picture::Gray(imageops::grayscale(&screen))), (2, true, 3), "a reader without colour still gets the green layer");
         let (layers, small, _) = read(Picture::Colour(colour_camera(&screen, 0.15, 2.0)));
@@ -235,7 +245,7 @@ mod tests {
         assert_eq!(sight(&frame), Sight::Frame);
         assert_eq!(sight(&newer), Sight::OtherVersion(2));
         assert_eq!(sight(b"https://example.com/menu"), Sight::Foreign);
-        assert_eq!(ZxingDecoder.read(&GrayImage::from_pixel(200, 200, Luma([200]))), Reading::default());
+        assert_eq!(ZxingDecoder.read(&GrayImage::from_pixel(200, 200, Luma([200]))), Reading { size: (200, 200), ..Reading::default() });
     }
 
     #[test]

@@ -101,6 +101,8 @@ This is the test of the two-way app. It also shows if each camera can read the o
 | Version 15 at 10 fps, first direction | | |
 | Version 15 at 10 fps, other direction | | |
 
+Each run writes a log file in `~/.qrx/logs` and prints its path at the end. It has the speed, the percentage read and the camera counts for each 2 s.
+
 If only the camera has a tick, stop and run `qrx --save-picture ~/qrx-link.png`. Then read the picture as in the [first camera check](#first-camera-check).
 
 ## First camera check

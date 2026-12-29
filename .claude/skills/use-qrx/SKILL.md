@@ -41,6 +41,7 @@ Use `qrx` if it is installed, or else `target/release/qrx`.
 | Choose the files that arrive, or replace different files | `qrx --ask` on the receiving side |
 | Send faster | A full-screen window and a smaller font on the sending side. The app then shows more colour codes |
 | Send black and white codes only | `qrx --no-colour` |
+| Keep no log file of the session | `qrx --no-log`. Without it, the app writes one file in `~/.qrx/logs` and prints its path at the end |
 | Refuse a set of files over a size | `qrx --max-size 500M`. Without it, there is no limit |
 | Set the speed by hand | `qrx --fps 10 --codes 1` |
 | Send files or folders in one direction | `qrx send <paths>` |

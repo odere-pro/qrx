@@ -3,6 +3,7 @@ pub mod board;
 pub mod checklist;
 pub mod control;
 pub mod guide;
+pub mod journal;
 pub mod picker;
 pub mod progress;
 pub mod tempo;
