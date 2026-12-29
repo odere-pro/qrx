@@ -156,6 +156,7 @@ qrx report.pdf notes/
 | `--ask` | off | Choose the files that arrive. Without it, all new files are saved, and an existing file is never replaced. |
 | `--once` | off | Quit when both sides have nothing left to send. |
 | `--json` | off | With `--once`: print the result as JSON. |
+| `--idle SECONDS` | `600` | Close the app after this time with nothing to do after a transfer. A key starts the time again. `0` keeps the app open. |
 | `--fps N` | `auto` | Pictures per second. `auto` starts at 15 and goes from 5 to 30, by what the other side reads. |
 | `--codes N` | `16` | Most data codes on the screen at once while this side sends. |
 | `--no-colour` | off | Show black and white codes only. |
@@ -165,7 +166,9 @@ qrx report.pdf notes/
 | `--max-size SIZE` | no limit | Largest set of files to send or accept, such as `500M` or `8G`. |
 | `--save-picture FILE` | off | Keep one camera picture, to see why no code is read. |
 
-Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side stopped first, `130` you stopped a transfer.
+Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side stopped first or was not seen for the idle time, `130` you stopped a transfer.
+
+A stop signal (interrupt, terminate or a closed terminal window) closes the app as `q` does: the other side is told, the camera stops and the log is closed.
 
 - **Window:** version 10 needs 104 x 32 characters, and version 15 needs 124 x 42. A smaller window shows the size that it needs. With version 10 and 37 rows or more, the file lists get the full width below the codes.
 - **Brightness:** in a dark room, full brightness is too much for a camera. Lower both screens by 3 to 4 steps with the keys of the keyboard.
@@ -174,19 +177,19 @@ Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side
 
   | Window of the sender | Codes | Data in each picture, colour | At 15 pictures/s | At 30 pictures/s |
   |---|---|---|---|---|
-  | 104 x 32 | 1 | 0.7 KB | 11 KB/s | 21 KB/s |
-  | 240 x 52 | 2 | 3.6 KB | 54 KB/s | 108 KB/s |
-  | 240 x 66, a full screen of 16 inches | 2 | 4.5 KB | 67 KB/s | 134 KB/s |
-  | 300 x 80, a smaller font | 6 | 6.0 KB | 90 KB/s | 180 KB/s |
+  | 104 x 32 | 1 | 0.7 KB | 11 KB/s | 22 KB/s |
+  | 240 x 52 | 2 | 4.5 KB | 68 KB/s | 135 KB/s |
+  | 240 x 66, a full screen of 16 inches | 2 | 4.5 KB | 68 KB/s | 135 KB/s |
+  | 300 x 80, a smaller font | 7 | 8.3 KB | 124 KB/s | 248 KB/s |
 
   These numbers are the most that the settings give. With `--no-colour`, each number is one third. Two linked apps without a camera sent 2.86 MB in 30 s. Real cameras did not confirm these numbers. On 2026-12-29, one file of 27.25 MB arrived at 32 KB/s on average. With 6 black and white data codes on the screen, that run gave 40 KB/s on average. The camera read no red and no blue code.
-- **Colour codes:** one place holds three codes, in red, green and blue. Both laptops need this build. A camera that blurs colours reads only the green code. If the other side reads less than 36 % for 8 s, the sender changes to black and white and tries colour again later. Turn off Night Shift and True Tone, because they change the colours. In the first real run, True Tone was probably on, and the camera read no red and no blue code. This result is not final.
-- **Pictures per second:** a transfer starts at 15, and the app tries the next speed every 4 s, up to 30. It keeps a speed only if more codes arrive each second. Lost codes cost nothing, because each code repairs any other. A side that has no answer to follow shows 5 pictures each second. This is before the link, while the link is lost, while the side waits, and on a side that only receives. A fixed `--fps N` is not affected.
+- **Colour codes:** one place holds three codes, in red, green and blue. Both laptops need this build. A camera that blurs colours reads only the green code. If the other side reads less than 36 % for 8 s, the sender changes to black and white and tries colour again later. It changes after 4 s if the other camera reports that it reads one colour only. The receiver learns the 8 colours from each picture, so True Tone, Night Shift and the colour profile of the screen need no change. No real camera has confirmed this. In two real runs before this reader, the camera read no red and no blue code.
+- **Pictures per second:** a transfer starts at 15, and the app tries the next speed every 4 s, up to 30. It keeps a speed only if more codes arrive each second. It does not try a speed above the picture rate that the other camera reports, plus 10 %. Lost codes cost nothing, because each code repairs any other. A side that has no answer to follow shows 5 pictures each second. This is before the link, while the link is lost, while the side waits, and on a side that only receives. A fixed `--fps N` is not affected.
 - **Small code:** it changes at most 4 times each second. A camera picture that mixes two screen pictures thus still reads it.
-- **Picture clock:** every 2 s, the sender compares the codes that arrived with the codes that it showed. If less than 80 % arrived, its next picture comes a quarter of a picture period later. If the loss comes back within 20 s, the next move is three quarters, which is the other direction, and the sender keeps the direction that held longer. This moves the screen pictures away from the moment when the camera takes its picture. Only a model of a drifting camera has tested this, not a real camera.
-- **Size of the squares:** one square of a code is as wide as one character. Make the font smaller to get smaller squares and more codes. Make it larger if the other side reads little at 10 pictures/s or less, or if the colour codes are not read. While it is linked and reads data codes, the side that receives says under the small code: `One square of the other screen is N camera pixels wide.` With N of 5.0 or more it adds `The font there can be smaller: more codes fit.` With N below 3.5 it adds `If codes are lost, make the font there larger.` The limits 5.0 and 3.5 come from the simulated camera and are not confirmed with a real camera.
+- **Picture clock:** every 1 s, the sender compares the codes that arrived with the codes that it showed. If less than 90 % arrived, its next picture comes a quarter of a picture period later. The clock does not move while the other camera reports that it reads each data code in 90 % of its pictures: the loss then has another cause. If the loss comes back within 20 s, the next move is three quarters, which is the other direction, and the sender keeps the direction that held longer. This moves the screen pictures away from the moment when the camera takes its picture. Only a model of a drifting camera has tested this, not a real camera.
+- **Size of the squares:** one square of a code is as wide as one character. Make the font smaller to get smaller squares and more codes. Make it larger if the other side reads little at 10 pictures/s or less, or if the colour codes are not read. While it is linked and reads data codes, the side that receives says under the small code: `One square of the other screen is N camera pixels wide.` With N of 4.2 or more it adds `The font there can be smaller: more codes fit.` With N below 3.5 it adds `If codes are lost, make the font there larger.` The side that sends gets the same number from the other side and says after the speed: `One square of this screen is N camera pixels wide there.` It adds `The font here can be smaller: more codes fit.` or `If codes are lost, make the font here larger.` with the same limits. A real run read squares of 3.8 pixels without loss. The smallest width that a real camera reads is not known.
 - **Size:** the app has no limit for a set of files. It sends them in batches of 256 KB, and a larger file is one batch. One file can hold at most 1,048,576 packets: about 250 MB with version 10 and 720 MB with version 18. The time is the real limit: 1 GB needs more than 2 hours at 130 KB/s.
-- **Session log:** each run of the app writes one file, `~/.qrx/logs/qrx-<time>-<process>.jsonl`, and prints its path at the end. Each line is one JSON object: `start` with the settings, `log` with a line of the screen log, `sample` every 2 s, and `end` with the result. Both laptops write the same lines. A sample has the clock time `unix`, what this side shows (`show`), the progress in each direction (`sending`, `receiving`), the codes read by kind (`link`), and what the camera sees (`sight`, `camera`). A field that does not apply is `null`. The log of each laptop stays on that laptop: use `unix` to align the two. [src/terminal/AGENTS.md](src/terminal/AGENTS.md) names each field. The file holds file names and sizes, but no file content, and only you can read it. It grows by 1 to 2 MB for each hour. Delete old files when you do not need them.
+- **Session log:** each run of the app writes one file, `~/.qrx/logs/qrx-<time>-<process>.jsonl`, and prints its path at the end. Each line is one JSON object: `start` with the settings, `log` with a line of the screen log, `sample` every 2 s and one more at the end, and `end` with the result. Both laptops write the same lines. A sample has the clock time `unix`, what this side shows (`show`), the progress in each direction (`sending`, `receiving`), the codes read by kind (`link`), and what the camera sees (`sight`, `camera`). A field that does not apply is `null`. The log of each laptop stays on that laptop: use `unix` to align the two. [src/terminal/AGENTS.md](src/terminal/AGENTS.md) names each field. The file holds file names and sizes, but no file content, and only you can read it. It grows by 1 to 2 MB for each hour. Delete old files when you do not need them.
 - **Scripts:** the app needs a terminal. Without one, `qrx` prints the help text and gives exit code `1`.
 
 ### One-way commands
@@ -518,22 +521,24 @@ It prints the transfer rate and `PASS` or `FAIL`.
 | 21… | symbol |
 | last 4 | CRC-32 of the rest |
 
-The two-way app uses version 2, which has two types of frame.
+The two-way app uses version 3, which has two types of frame.
 
-| Bytes | Data frame |
+| Bytes | Data frame, 22 fixed bytes |
 |---|---|
-| 0 | `0xD2` |
+| 0 | `0xD3` |
 | 1–4 | session number of the side that shows the code |
-| 5 | type of the object: idle, list, answer or batch; a batch also has its round and a mark for the last one |
+| 5 | low 6 bits: type of the object: idle, list, answer or batch; a batch also has its round and a mark for the last one. High 2 bits: bits 33 and 32 of the object length |
 | 6–9 | object id, the first 4 bytes of its SHA-256 |
-| 10–21 | RaptorQ transmission info |
-| 22–25 | RaptorQ block number and symbol id |
-| 26… | symbol |
+| 10–13 | low 32 bits of the object length in bytes; 0 in an idle frame |
+| 14–17 | RaptorQ block number and symbol id |
+| 18… | symbol |
 | last 4 | CRC-32 of the rest |
 
-| Bytes | System frame, 43 bytes |
+The frame does not hold the RaptorQ transmission info. Each side computes it from the object length and the symbol length with `fountain::oti_for`. A frame whose length gives no valid transmission info counts as damaged. The symbol fills the code: a code of version 11 holds 299 bytes of file data, version 15 holds 498 and version 18 holds 696.
+
+| Bytes | System frame, 55 bytes |
 |---|---|
-| 0 | `0xE2` |
+| 0 | `0xE3` |
 | 1–4, 5–8 | session number of this side, and of the other side or 0 |
 | 9 | state of the transfer |
 | 10 | marks: paused, leaving, saw the other side leave |
@@ -541,7 +546,19 @@ The two-way app uses version 2, which has two types of frame.
 | 13–16 | data frames read |
 | 17 | result for the object in view: receiving, complete, damaged, saved or refused; `0xFF` if there is none |
 | 18–38 | type and id of that object, packets held, packets needed, largest gap in one block, next repair packet |
-| 39–42 | CRC-32 of the rest |
+| 39 | pictures that this side shows each second, times 2 |
+| 40 | count of data places on this screen |
+| 41 | codes in each place: 1, or 3 with colour |
+| 42 | QR version of the data codes |
+| 43–44 | count of picture clock shifts |
+| 45 | pictures that the camera of this side gives each second |
+| 46 | width of one square of the other screen, in tenths of a camera pixel |
+| 47 | percent of the camera pictures in which each data place of the other screen was read |
+| 48–49 | data frames read in each camera picture, times 10 |
+| 50 | colour layers that gave a code, 0 to 3 |
+| 51–54 | CRC-32 of the rest |
+
+Bytes 39 to 44 tell what this side shows. Bytes 45 to 50 tell what its camera saw of the other screen in the last 2 s. `0xFF` in one byte, or `0xFFFF` in two bytes, means that the value is not known. A larger value becomes the largest one that fits. The small code of version 5 holds 84 bytes, so 29 bytes are free.
 
 The engine checks the CRC before it uses the type. It ignores its own codes, codes of a third screen and codes from other apps.
 

@@ -23,10 +23,12 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 | A sender fills its window with data codes, and the frame rate follows the codes that arrive each second, 5 to 30 pictures/s. The system code stays at the top left, so that the link holds if a part of the screen is out of view | 2026-12-29 |
 | The fastest settings are the default: three codes in one place in red, green and blue, with a change to black and white if less than 36 % is read. The frame layout does not change, and an older receiver still reads the green code | 2026-12-29 |
 | Colour codes stay the default for now, after the first real run read no red and no blue code. The owner wants a new test with True Tone off | 2026-12-29 |
+| Colour is evaluated after a few more real runs, not after the second run. Until then it stays the default | 2026-12-29 |
 | The app keeps a log file for each session in `~/.qrx/logs`, with numbers for each 2 s, so that an agent can read what happened in a real run. The owner asked for it | 2026-12-29 |
 | Both laptops write the same log lines, so that the two logs can be compared | 2026-12-29 |
 | The receiver accepts all new files without a question. `--ask` gives the choice. An existing file is never replaced without `--ask` | 2026-12-29 |
 | The two-way app is built before a real camera transfer works. Its first screen is the camera check | 2026-12-28 |
+| The app closes itself after 10 minutes with nothing to do after a transfer. An app stayed open for 10 hours after the end, with the camera on and a log of 15.8 MB | 2026-12-29 |
 
 ## Design
 
@@ -51,6 +53,8 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 - After 3 seconds without a system message, the sender shows only idle codes. It then loses no packets while a camera is covered.
 - A damaged file is asked for again, up to 3 times. After that, both sides show it as failed.
 - An existing file counts as "same" only if its content and executable bit are equal and its permissions are not wider.
+- A data code holds the object length, not the RaptorQ transmission info. Both sides compute the info with one function, so a code has 22 fixed bytes, not 30, and a hostile code cannot choose odd RaptorQ parameters.
+- Each system message also tells what a side shows and what its camera sees. The small code stays at version 5, where 29 bytes are free. One log thus shows both sides, and the sender gets the font hint. The speed rule, the colour rule and the picture clock use these facts only to do less: no speed above the camera rate, no clock move while the pictures are whole, and colour off one window sooner. Only tests with a model confirm the three limits, not a real camera.
 
 ## Two-way app
 
@@ -61,6 +65,14 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 | The receiver finds the current batch with `List::batches` | The sender uses the same function, so no new field in a code is necessary |
 | Kept packets are removed only after a transfer without a failed file | An unfinished transfer can then continue after any number of stops |
 | The app shows the size that it needs and waits | An exit would make the person start again after each change of the window |
+| The grid does not follow the square width that the other camera reports (`peer.sees.module_px`). The app gives the font hint only. The owner agreed on 2026-12-29 | On the camera model, QR versions 8, 14 and 20 all read at 2.6 pixels for one square and none reads at 2.2, so another version or count gains nothing. The font sets the square size, and a terminal cannot draw a square smaller than half a cell. The real run read squares of 3.9 pixels. The test `the_smallest_square_that_the_camera_model_reads_is_the_same_for_each_qr_version` holds the model numbers |
+| No rule uses `peer.sees.codes` | It is the same fact as `held` of the report, which the speed rule already follows |
+| The small code takes the first cell of a full-width grid if that gives more bytes | 7 codes then fit where 6 did. The small code stays at the top left |
+| A column of 19 rows under the small code counts as a place for the files and the log | The grid can then use the full height. A window of 240 x 52 holds 4.5 KB in each colour picture, not 3.6 KB |
+| One bad window does not slow the pictures, and a worse speed is tried again after 12 s | In the real run of 2026-12-29, 28 slow stretches of about 60 s followed short losses and cost 5 % of the codes |
+| The colour channels are read for 1 picture in 8 unless they give codes | A black and white transfer then uses 1 thread for most pictures, not 4 |
+| The receiver learns the 8 colours of a colour code from each picture and separates the layers with them | The colours then need no setting of the screen or the camera. On the camera model, the plain channels read 0 % at a leak of 0.3 between the channels, and the learnt layers read 96 to 100 % from squares of 3.5 pixels. No real camera has confirmed it |
+| A stop signal closes the app as `q` does, and a side that sees no other side for the idle time closes | The other side is told, the camera stops and the log gets its last line |
 
 ## Known and accepted
 
@@ -77,6 +89,14 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
   - **Colour:** the sender tried colour 12 times, which was 11 % of the time. The camera read no red and no blue data code, and at most 2 of 6 green ones. 5 of the 10 losses of the link came during a colour try or right after it. The sending laptop probably had True Tone on (the owner said so afterwards), so the colour result is not final.
   - **Small code lost:** in three stretches of 14 to 22 s, the camera read the six large codes in each picture but not the small code. The large codes did not change then, and the small code changed with each picture. Likely cause, not confirmed: the sender showed 30 pictures each second and the camera takes 30. The two clocks drift, so each camera picture mixes two screen pictures.
   - **No code:** in one stretch of 43 s, the camera saw no code at all. The cause is not known.
+- On 2026-12-29, a second real transfer ran: 1,767 entries of 277.76 MB arrived in 5,869 s after the link, 48 KB/s on average. The app saved each file after its SHA-256 matched. The result is not compared with `qrx verify`.
+  - **Source:** the numbers come from the session log of the receiving laptop only. What the sender did is inferred from that log and from the code.
+  - **Codes:** the sender showed 6 codes of version 11 with 288 bytes of file data each. One square was 3.8 camera pixels wide, and the codes covered 45 % of the width and 49 % of the height of the camera picture. In clean pictures the camera read every code.
+  - **Time:** 48 % of the time gave 30 pictures each second with all 6 codes read, which is 57 KB/s. If all the time were like that, the gain is 16 %.
+  - **Speed fallback:** 22 times the receiver read 4.8 codes for each picture for about 60 s, 21 % of the time. This fits a sender at 24 pictures each second. Likely cause, not confirmed: `Tempo` compares the slower speed with the rate of the bad window, and then blocks 30 for 60 s.
+  - **Slow decoder:** an unreadable picture took 29 ms on average and up to 129 ms, and a clean one 7.6 ms. For 167 s, clean pictures also took 30 ms. The cause of that is not known. The camera gave fewer than 27 pictures each second for 10 % of the time.
+  - **Colour:** 6 tries of 8 to 10 s gave no data code. All four layers read the same codes at all other times.
+  - **After the end:** the app stayed open for 10 hours with the camera on, and the log grew to 15.8 MB. The idle limit of `src/terminal/AGENTS.md` stops this.
 - On 2026-12-28, a second machine ran `recv --source camera:0` three times. The camera gave about 29 pictures each second at 1920x1080, and `decoded` stayed at 0. The cause is not known. `--save-picture` was added for this.
 - The screen capture of the first machine gave no picture within 15 seconds. A missing Screen Recording permission looks like that. It ran in the terminal of a desktop app, not in Terminal or iTerm.
 - While `ffmpeg` waits for a permission, only a kill signal stops it.

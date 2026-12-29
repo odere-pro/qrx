@@ -30,21 +30,23 @@ The user runs every step in Terminal or iTerm. You read the output. The full pro
 | `camera` and `this side reads` | The other camera does not read this screen | Work on the other side: distance, brightness, angle |
 | `● connected` | Both directions work | The user presses `s` and sends a small folder |
 
-5. After a success, send in the other direction. Then ask the user to enlarge the window or to make the font smaller. The text under the small code says how much the other side reads. If the log says `now black and white`, the camera did not separate the colours: turn off Night Shift and True Tone on the sending laptop, and make the font larger.
+5. After a success, send in the other direction. Then ask the user to enlarge the window or to make the font smaller. The text under the small code says how much the other side reads. If the log says `now black and white`, the camera did not separate the colours: make the font of the sender larger. The receiver learns the colours from the picture, so turn off Night Shift and True Tone only as the last try.
 
 ## Read the session log
 
-Use this for a slow or broken run of the app. Both laptops write the same lines, and the log of each laptop stays on that laptop. To compare the two, ask the user for the file of the other laptop, then align the lines with `unix`.
+Use this for a slow or broken run of the app. Both laptops write the same lines, and the log of each laptop stays on that laptop. One log is enough for most questions: `peer` in a `sample` line holds what the other laptop shows and what its camera sees of this screen. For more, ask the user for the file of the other laptop, then align the lines with `unix`.
 
 In a `sample` line, `show` is what this laptop shows, and `camera` is what its camera reads from the other screen. The counts of `camera` are sums: subtract the sample before. `src/terminal/AGENTS.md`, section "A `sample` line", names each field. The file holds file names: do not copy them into a document.
 
 | In the `sample` lines | Meaning | Next step |
 |---|---|---|
-| `show.read_percent` is low, and `camera.read` of red and blue is near `camera.pictures` | Colour is not read. Each layer reads the small code, so only that code is read in red and blue | The user turns off True Tone and Night Shift on the sending laptop, or runs `qrx --no-colour` |
+| `show.read_percent` is low, and `camera.read` of red and blue is near `camera.pictures` | Colour is not read. Each layer reads the small code, so only that code is read in red and blue | The user makes the font of the sender larger until `sees.module_px` is 4 or more, or runs `qrx --no-colour`. The receiver learns the colours from the picture, so True Tone and Night Shift are the last things to try |
 | `sight.reads_system` is `false` while `camera.read[0]` is high | The small code is lost | The user changes the distance until both codes are sharp |
 | `camera.found` is 0, or does not rise | No code is in view | Turn the laptops face to face, then read the saved picture |
 | `camera.module_px` is 5 or more | The font of the other side can be smaller | The user makes the font there smaller, so that more codes fit |
-| `show.shifts` rises all the time | Codes are lost for another reason than the picture clock | Check the other rows |
+| `peer.sees.module_px` is 5 or more | The font of this side can be smaller | The user makes the font here smaller, so that more codes fit |
+| `peer.sees.full_percent` is low while `peer.sees.fps` is normal | The other camera takes its pictures while this screen changes | Wait: the picture clock moves. If it stays low, use a lower `--fps` |
+| `show.shifts` rises all the time | Codes are lost for another reason than the picture clock, and `peer.sees.full_percent` is below 90 or not known | Check the other rows |
 
 The limit of 5 for `module_px` comes from the simulated camera. No real camera has confirmed it.
 

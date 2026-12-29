@@ -10,10 +10,12 @@ use serde_json::{Value, json};
 
 use crate::decode::Reading;
 use crate::log::Log;
+use crate::protocol::{Facts, Sees, Shows};
 use crate::render::capacity;
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(2);
 const GAUGE_WINDOW: Duration = Duration::from_secs(2);
+const CODES_OF_A_LAYER: u32 = 2;
 pub const LAYER_NAMES: [&str; 4] = ["gray", "red", "green", "blue"];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -33,33 +35,98 @@ pub struct Size {
 }
 
 #[derive(Debug, Default)]
+struct Window {
+    pictures: u32,
+    judged: u32,
+    full: u32,
+    codes: u32,
+    layers: [bool; 3],
+}
+
+#[derive(Debug, Default)]
 pub struct Gauge {
-    since: Duration,
+    since: Option<Duration>,
     px: f64,
     count: u32,
     fill: (u32, u32),
     last: Option<Size>,
+    places: u32,
+    window: Window,
+    sees: Sees,
 }
 
 impl Gauge {
     pub fn add(&mut self, now: Duration, sizes: &[(u32, u32)], span: (u32, u32), picture: (u32, u32), modules: impl Fn(u32) -> Option<u32>) {
-        if now.saturating_sub(self.since) >= GAUGE_WINDOW {
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_sub(since) >= GAUGE_WINDOW {
             let mean = |px: f64, count: u32| (10.0 * px / f64::from(count)).round() as f32 / 10.0;
             self.last = (self.count > 0).then(|| Size { module_px: mean(self.px, self.count), fill: self.fill });
-            (self.since, self.px, self.count) = (now, 0.0, 0);
+            self.sees = self.window.sees((now - since).as_secs_f64(), self.last.map(|size| size.module_px));
+            (self.since, self.px, self.count, self.window) = (Some(now), 0.0, 0, Window::default());
         }
+        self.places = 0;
+        self.window.pictures += 1;
         for (side, modules) in sizes.iter().filter_map(|(bytes, side)| Some((*side, modules(*bytes)?))) {
             self.px += f64::from(side) / f64::from(modules);
             self.count += 1;
+            self.places += 1;
         }
         if span != (0, 0) && picture.0 > 0 && picture.1 > 0 {
             self.fill = (100 * span.0 / picture.0, 100 * span.1 / picture.1);
         }
     }
 
+    pub fn count(&mut self, data_codes: u32, shown_places: Option<u8>, read: &[u32; 4]) {
+        let window = &mut self.window;
+        window.codes += data_codes;
+        if let Some(shown) = shown_places.filter(|shown| *shown > 0) {
+            window.judged += 1;
+            window.full += u32::from(self.places >= u32::from(shown));
+        }
+        for (gave, read) in window.layers.iter_mut().zip(&read[1..]) {
+            *gave |= *read >= CODES_OF_A_LAYER;
+        }
+    }
+
     pub fn size(&self) -> Option<Size> {
         self.last
     }
+
+    pub fn sees(&self, now: Duration) -> Sees {
+        let is_fresh = self.since.is_some_and(|since| now.saturating_sub(since) < 2 * GAUGE_WINDOW);
+        if is_fresh { self.sees } else { Sees::default() }
+    }
+}
+
+impl Window {
+    fn sees(&self, seconds: f64, module_px: Option<f32>) -> Sees {
+        let each = |sum: u32, of: u32| (of > 0).then(|| f64::from(sum) / f64::from(of));
+        Sees::of(
+            Some(f64::from(self.pictures) / seconds),
+            module_px,
+            each(100 * self.full, self.judged),
+            each(self.codes, self.pictures),
+            Some(self.layers.iter().filter(|gave| **gave).count() as u8),
+        )
+    }
+}
+
+pub fn facts_json(facts: Option<Facts>, data_codes_read: Option<u32>) -> Value {
+    json!(facts.map(|facts| json!({ "show": shows_json(&facts.shows), "sees": sees_json(&facts.sees), "data_codes_read": data_codes_read })))
+}
+
+fn shows_json(shows: &Shows) -> Value {
+    json!({ "version": shows.version, "places": shows.places, "layers": shows.layers, "fps": shows.fps(), "shifts": shows.shifts })
+}
+
+pub fn sees_json(sees: &Sees) -> Value {
+    json!({
+        "fps": sees.fps,
+        "module_px": sees.module_px(),
+        "full_percent": sees.full_percent,
+        "codes": sees.codes(),
+        "layers": sees.layers,
+    })
 }
 
 pub fn modules_of(bytes: u32, system_bytes: usize, ec: EcLevel) -> Option<u32> {
@@ -197,6 +264,44 @@ mod tests {
         assert_eq!(gauge.size(), Some(Size { module_px: 7.0, fill: (60, 50) }));
         gauge.add(at(6000), &[], (0, 0), (1920, 1080), modules);
         assert_eq!(gauge.size(), None, "no code was read in the last window");
+    }
+
+    #[test]
+    fn the_camera_facts_of_the_last_two_seconds_are_ready_for_the_other_side() {
+        let at = Duration::from_millis;
+        let modules = |bytes| modules_of(bytes, 84, EcLevel::L);
+        let (small, large) = ((55, 148), (271, 285));
+        let mut gauge = Gauge::default();
+        assert_eq!(gauge.sees(at(0)), Sees::default(), "nothing is known before the first picture");
+        for picture in 0..60 {
+            let now = at(1000 + 100 * picture / 3);
+            let places = if picture % 4 == 0 { 1 } else { 2 };
+            gauge.add(now, &[small, large, large][..1 + places], (960, 540), (1920, 1080), modules);
+            gauge.count(3 * places as u32, Some(2), &[1 + places as u32, 1 + places as u32, 1, 0]);
+            assert_eq!(gauge.sees(now), Sees::default(), "the first window starts with the first picture and is not over");
+        }
+        gauge.add(at(3000), &[small, large], (960, 540), (1920, 1080), modules);
+        gauge.count(1, None, &[2, 0, 0, 0]);
+        let sees = gauge.sees(at(3000));
+        assert_eq!((sees.fps, sees.module_px(), sees.full_percent, sees.codes(), sees.layers), (Some(30), Some(5.0), Some(75), Some(5.3), Some(1)));
+        assert_eq!(sees.codes_x10, Some(53), "45 pictures with 6 codes and 15 with 3");
+        assert_eq!(gauge.sees(at(6999)), sees);
+        assert_eq!(gauge.sees(at(7000)), Sees::default(), "old facts are not sent");
+        gauge.add(at(9000), &[], (0, 0), (1920, 1080), modules);
+        let sees = gauge.sees(at(9000));
+        assert_eq!((sees.fps, sees.module_px_x10, sees.full_percent, sees.codes_x10, sees.layers), (Some(0), Some(50), None, Some(10), Some(0)));
+        let text = sees_json(&sees).to_string();
+        assert_eq!(facts_json(None, Some(7)), Value::Null);
+        let facts = Facts { shows: Shows::of(12.5, 6, 3, 11, 2), sees: Sees::of(Some(29.6), Some(4.9), Some(75.0), Some(5.25), Some(1)) };
+        assert_eq!(
+            facts_json(Some(facts), Some(7)),
+            json!({
+                "show": { "version": 11, "places": 6, "layers": 3, "fps": 12.5, "shifts": 2 },
+                "sees": { "fps": 30, "module_px": 4.9, "full_percent": 75, "codes": 5.3, "layers": 1 },
+                "data_codes_read": 7,
+            })
+        );
+        assert!(text.contains("\"full_percent\":null"), "{text}");
     }
 
     #[test]

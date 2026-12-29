@@ -1,7 +1,10 @@
 use image::{GrayImage, imageops};
+use qrcode::EcLevel;
 use zxingcpp::{BarcodeFormat, ImageFormat, ImageView, Position};
 
 use crate::protocol::{Frame, FrameError};
+use crate::palette::{Palette, Place};
+use crate::render::capacity;
 use crate::source::Picture;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,12 +52,26 @@ pub struct Reading {
     pub millis: u32,
     pub sizes: Vec<(u32, u32)>,
     pub span: (u32, u32),
+    pub in_colour: bool,
+    pub boxes: Vec<Place>,
 }
 
 type Corners = [(i32, i32); 4];
 
+const BOX_EDGE: i32 = 40;
+
 fn corners(position: &Position) -> Corners {
     [position.top_left, position.top_right, position.bottom_right, position.bottom_left].map(|point| (point.x, point.y))
+}
+
+fn box_of(corners: &Corners, (width, height): (u32, u32)) -> Option<Place> {
+    let along = |axis: fn(&(i32, i32)) -> i32, limit: u32| {
+        let (first, last) = (corners.iter().map(axis).min().unwrap_or(0), corners.iter().map(axis).max().unwrap_or(0));
+        let edge = (last - first) / BOX_EDGE;
+        ((first - edge).clamp(0, limit as i32) as u32, (last + edge).clamp(0, limit as i32) as u32)
+    };
+    let ((left, right), (top, bottom)) = (along(|point| point.0, width), along(|point| point.1, height));
+    (right > left && bottom > top).then_some((left, top, right, bottom))
 }
 
 fn side(corners: &Corners) -> u32 {
@@ -63,6 +80,13 @@ fn side(corners: &Corners) -> u32 {
         f64::from(next_x - x).hypot(f64::from(next_y - y))
     };
     ((0..4).map(edge).sum::<f64>() / 4.0).round() as u32
+}
+
+const LARGE_SQUARE: f32 = 6.0;
+
+fn square_px(bytes: usize, side: u32) -> f32 {
+    let version = (1..=40u8).find(|version| capacity(*version, EcLevel::L).is_ok_and(|fits| fits >= bytes)).unwrap_or(40);
+    side as f32 / (17 + 4 * u32::from(version)) as f32
 }
 
 fn span(codes: &[Corners]) -> (u32, u32) {
@@ -92,20 +116,72 @@ impl QrDecoder for ZxingDecoder {
         let Ok(view) = ImageView::from_slice(image.as_raw(), image.width(), image.height(), ImageFormat::Lum) else {
             return Reading::default();
         };
-        let reader = zxingcpp::read()
-            .formats([BarcodeFormat::QRCode])
-            .try_invert(false)
-            .try_rotate(false)
-            .return_errors(true);
-        let found = reader.from(view).unwrap_or_default();
+        let read = |downscale: bool| {
+            let reader = zxingcpp::read()
+                .formats([BarcodeFormat::QRCode])
+                .try_invert(false)
+                .try_rotate(false)
+                .try_downscale(downscale)
+                .return_errors(true);
+            reader.from(&view).unwrap_or_default()
+        };
+        let mut found = read(false);
+        let clear: Vec<_> = found.iter().filter(|code| code.is_valid()).collect();
+        let is_large = |code: &&zxingcpp::Barcode| square_px(code.bytes().len(), side(&corners(&code.position()))) >= LARGE_SQUARE;
+        if clear.is_empty() || (clear.len() < found.len() && clear.iter().any(is_large)) {
+            found = read(true);
+        }
         let valid: Vec<_> = found.iter().filter(|code| code.is_valid()).collect();
         let codes: Vec<Vec<u8>> = valid.iter().map(|code| code.bytes()).collect();
         let places: Vec<Corners> = valid.iter().map(|code| corners(&code.position())).collect();
         let sizes = codes.iter().zip(&places).map(|(code, place)| (code.len() as u32, side(place))).collect();
         let unreadable = if found.len() > codes.len() { Sight::Unreadable } else { Sight::Nothing };
         let sight = codes.iter().map(|code| Sight::of(code)).fold(unreadable, Sight::max);
+        let boxes = found.iter().filter_map(|code| box_of(&corners(&code.position()), image.dimensions())).collect();
         let (found, read) = ([found.len() as u32, 0, 0, 0], [codes.len() as u32, 0, 0, 0]);
-        Reading { codes, sight, found, read, size: image.dimensions(), millis: 0, sizes, span: span(&places) }
+        Reading { codes, sight, found, read, size: image.dimensions(), millis: 0, sizes, span: span(&places), in_colour: false, boxes }
+    }
+}
+
+const PROBE_EVERY: u32 = 8;
+const COLOUR_HOLDS: u32 = 60;
+const LEARN_EVERY: u32 = 30;
+
+#[derive(Debug)]
+pub struct Layers {
+    since_probe: u32,
+    colour_left: u32,
+    palette: Option<Palette>,
+    since_learnt: u32,
+}
+
+impl Default for Layers {
+    fn default() -> Layers {
+        Layers { since_probe: PROBE_EVERY, colour_left: 0, palette: None, since_learnt: LEARN_EVERY }
+    }
+}
+
+impl Layers {
+    pub fn read(&mut self, picture: &Picture) -> Reading {
+        let Picture::Colour(image) = picture else { return read_picture(picture) };
+        self.since_probe += 1;
+        if self.colour_left == 0 && self.since_probe <= PROBE_EVERY {
+            return Reading { size: image.dimensions(), ..ZxingDecoder.read(&imageops::grayscale(image)) };
+        }
+        let gray = imageops::grayscale(image);
+        let plain = Reading { size: image.dimensions(), in_colour: true, ..ZxingDecoder.read(&gray) };
+        if self.palette.is_none() || self.since_learnt >= LEARN_EVERY {
+            let learnt = Some(&plain.boxes).filter(|boxes| !boxes.is_empty()).and_then(|boxes| Palette::learn(image, boxes));
+            (self.palette, self.since_learnt) = (learnt.or(self.palette), 0);
+        }
+        self.since_learnt += 1;
+        let reading = match &self.palette {
+            Some(palette) => palette.read(image, plain),
+            None => with_channels(image, plain),
+        };
+        let gives_more = reading.read[1..].iter().any(|read| *read > 0) && reading.codes.len() as u32 > reading.read[0];
+        (self.since_probe, self.colour_left) = (0, if gives_more { COLOUR_HOLDS } else { self.colour_left.saturating_sub(1) });
+        reading
     }
 }
 
@@ -114,6 +190,11 @@ pub fn read_picture(picture: &Picture) -> Reading {
         Picture::Gray(image) => return ZxingDecoder.read(image),
         Picture::Colour(image) => image,
     };
+    let gray = ZxingDecoder.read(&imageops::grayscale(image));
+    with_channels(image, Reading { size: image.dimensions(), in_colour: true, ..gray })
+}
+
+fn with_channels(image: &image::RgbImage, plain: Reading) -> Reading {
     let (width, height) = image.dimensions();
     let channel = |index: usize| {
         let pixels = image.as_raw().iter().skip(index).step_by(3).copied().collect();
@@ -121,17 +202,11 @@ pub fn read_picture(picture: &Picture) -> Reading {
     };
     let readings = std::thread::scope(|scope| {
         let channels = [0, 1, 2].map(|index| scope.spawn(move || channel(index)));
-        let gray = ZxingDecoder.read(&imageops::grayscale(image));
-        let mut readings = vec![gray];
-        readings.extend(channels.into_iter().map(|thread| thread.join().unwrap_or_default()));
-        readings
+        channels.map(|thread| thread.join().unwrap_or_default())
     });
-    let mut all = Reading { size: (width, height), ..Reading::default() };
-    for (layer, reading) in readings.into_iter().enumerate() {
+    let mut all = plain;
+    for (layer, reading) in (1..).zip(readings) {
         (all.found[layer], all.read[layer]) = (reading.found[0], reading.read[0]);
-        if layer == 0 {
-            (all.sizes, all.span) = (reading.sizes, reading.span);
-        }
         all.sight = all.sight.max(reading.sight);
         for code in reading.codes {
             if !all.codes.contains(&code) {
@@ -282,6 +357,96 @@ mod tests {
         assert_eq!(merged.span, (screen.width() - 2 * margin, screen.height() - 2 * margin));
         let plain = read_picture(&Picture::Gray(imageops::grayscale(&screen)));
         assert_eq!((plain.sizes, plain.span), (gray.sizes, gray.span));
+    }
+
+    fn noisy(image: &GrayImage, most: i32) -> GrayImage {
+        let mut state = 12345u32;
+        let mut noisy = image.clone();
+        for pixel in noisy.pixels_mut() {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let jitter = ((state >> 16) % (2 * most as u32 + 1)) as i32 - most;
+            pixel.0[0] = (i32::from(pixel.0[0]) + jitter).clamp(0, 255) as u8;
+        }
+        noisy
+    }
+
+    #[test]
+    fn large_squares_with_noise_are_still_read() {
+        let data: Vec<u8> = (0..60u32).map(|i| (i * 37) as u8).collect();
+        for (version, px) in [(5u8, 16u32), (5, 40), (10, 16)] {
+            let image = noisy(&to_image(&encode_qr(&data, version, EcLevel::L).unwrap(), px, QUIET), 60);
+            assert_eq!(decode_one(&image), Some(data.clone()), "version {version} with squares of {px} pixels");
+        }
+    }
+
+    #[test]
+    fn the_width_of_a_square_comes_from_the_bytes_and_the_side() {
+        assert_eq!(square_px(capacity(11, EcLevel::L).unwrap(), 61 * 4), 4.0);
+        assert_eq!(square_px(43, 37 * 16), 16.0 * 37.0 / 29.0, "a code at level M looks one or two versions smaller: the squares look larger");
+        assert!(square_px(capacity(11, EcLevel::L).unwrap(), 232) < LARGE_SQUARE && square_px(capacity(5, EcLevel::L).unwrap(), 37 * 6) >= LARGE_SQUARE);
+    }
+
+    fn through_a_camera_that_mixes_colours(screen: &image::RgbImage, leak: f32) -> image::RgbImage {
+        let light = |level: u8| (f32::from(level) / 255.0).powf(2.2);
+        image::RgbImage::from_fn(screen.width(), screen.height(), |x, y| {
+            let shown = screen.get_pixel(x, y).0.map(light);
+            let all: f32 = shown.iter().sum();
+            image::Rgb(shown.map(|own| {
+                let seen = 0.05 + 0.9 * ((1.0 - leak) * own + leak / 2.0 * (all - own));
+                (seen.powf(1.0 / 2.2) * 255.0).round() as u8
+            }))
+        })
+    }
+
+    #[test]
+    fn colour_codes_are_read_through_a_camera_that_mixes_the_colours() {
+        let bytes = |length: usize, seed: usize| (0..length).map(|i| (((i + seed) * 157) >> 3) as u8).collect::<Vec<u8>>();
+        let small = encode_qr(&bytes(40, 900), 5, EcLevel::M).unwrap();
+        let data: Vec<Vec<u8>> = (0..2 * LAYERS).map(|code| bytes(200, code)).collect();
+        let codes: Vec<_> = data.iter().map(|bytes| encode_qr(bytes, 10, EcLevel::L).unwrap()).collect();
+        let screen = on_one_screen_in_colour(&codes, 2, &small, 4);
+        let seen = Picture::Colour(through_a_camera_that_mixes_colours(&screen, 0.5));
+        let raw = read_picture(&seen);
+        assert!(raw.codes.len() < 1 + data.len(), "the plain channels lose codes: {} of {}", raw.codes.len(), 1 + data.len());
+        let mut watch = Layers::default();
+        let learnt = watch.read(&seen);
+        assert!(data.iter().all(|bytes| learnt.codes.contains(bytes)), "{} of {} codes", learnt.codes.len(), 1 + data.len());
+        assert!(learnt.read[1..].iter().all(|read| *read == 3), "each layer gives its 2 codes and the small code: {:?}", learnt.read);
+        assert!((0..3).all(|_| watch.read(&seen).codes.len() == 1 + data.len()), "the next pictures use the colours that are known");
+
+        let plain = Picture::Colour(image::DynamicImage::ImageLuma8(on_one_screen(&codes[..2], 2, &small, 4)).to_rgb8());
+        let mut watch = Layers::default();
+        let reading = watch.read(&plain);
+        assert_eq!(reading.read, [3, 3, 3, 3], "black and white: no colours to learn, so the plain channels are read");
+        let (width, height) = reading.size;
+        assert_eq!(reading.boxes.len(), 3, "one box for each code that the gray picture gives");
+        assert!(reading.boxes.iter().all(|place| place.0 < place.2 && place.1 < place.3 && place.2 <= width && place.3 <= height), "{:?}", reading.boxes);
+    }
+
+    #[test]
+    fn the_colour_channels_are_read_only_while_they_give_more_codes() {
+        let bytes = |length: usize, seed: usize| (0..length).map(|i| (((i + seed) * 157) >> 3) as u8).collect::<Vec<u8>>();
+        let small = encode_qr(&bytes(40, 900), 5, EcLevel::M).unwrap();
+        let layers: Vec<_> = (0..LAYERS).map(|layer| encode_qr(&bytes(200, layer), 10, EcLevel::L).unwrap()).collect();
+        let in_colour = Picture::Colour(on_one_screen_in_colour(&layers, 1, &small, 4));
+        let plain = Picture::Colour(image::DynamicImage::ImageLuma8(on_one_screen(&layers[..1], 1, &small, 4)).to_rgb8());
+
+        let mut watch = Layers::default();
+        let first = watch.read(&plain);
+        assert!(first.in_colour && first.codes.len() == 2, "the first picture is read in every channel");
+        let next: Vec<bool> = (0..PROBE_EVERY + 1).map(|_| watch.read(&plain).in_colour).collect();
+        assert_eq!(next.iter().filter(|in_colour| **in_colour).count(), 1, "black and white: one picture in {PROBE_EVERY} is read in every channel");
+        assert!(next[..PROBE_EVERY as usize].iter().all(|in_colour| !in_colour) && next[PROBE_EVERY as usize]);
+        let gray_only = watch.read(&plain);
+        assert_eq!((gray_only.codes.len(), gray_only.read, gray_only.size), (2, [2, 0, 0, 0], first.size));
+
+        let mut watch = Layers::default();
+        let reading = watch.read(&in_colour);
+        assert_eq!((reading.codes.len(), reading.in_colour), (4, true), "three layers and the small code");
+        assert!((0..20).all(|_| watch.read(&in_colour).codes.len() == 4), "colour is read in each picture while it gives codes");
+        let after: Vec<bool> = (0..COLOUR_HOLDS + 2).map(|_| watch.read(&plain).in_colour).collect();
+        assert!(after[..COLOUR_HOLDS as usize].iter().all(|in_colour| *in_colour), "the channels are still read for {COLOUR_HOLDS} pictures");
+        assert!(!after[COLOUR_HOLDS as usize + 1], "then only the gray picture is read");
     }
 
     #[test]

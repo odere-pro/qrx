@@ -20,26 +20,27 @@ This table can be old. Check `git log` and the code before you repeat it.
 
 Each run of the app leaves a log file in `~/.qrx/logs`. Read the newest one for the real numbers of a transfer before you change the speed rule or the colour reader.
 
-- **Two logs:** the log of each laptop stays on that laptop. Both write the same lines. Align the two with `unix`.
+- **Two logs:** the log of each laptop stays on that laptop. Both write the same lines. `peer` in a `sample` line holds the facts of the other laptop, so one log is enough for most questions. To compare two logs, align them with `unix`.
 - **Fields:** `src/terminal/AGENTS.md`, section "A `sample` line", names each field.
 - **Slow or broken run:** the `qrx-camera-check` skill, section "Read the session log", gives the cause for each pattern.
 
 ## Next steps, in this order
 
-1. Get one real two-way transfer in each direction, and compare each result with `qrx verify`. Test colour again with True Tone off. Use `docs/live-test.md`, section "Two laptops, linked", and the `qrx-camera-check` skill.
+1. Get one real two-way transfer in each direction, and compare each result with `qrx verify`. Test colour again: the receiver now learns the colours from the picture, and no real camera has confirmed it. Use `docs/live-test.md`, section "Two laptops, linked", and the `qrx-camera-check` skill.
 2. Remove `send`, `recv`, `selftest`, the resend code and the iPhone camera. Do not start before step 1 works. Move each safety test to the new engine first. Keep `sim` and `verify`.
-3. Use the feedback for speed. The frame rate, the colour and the picture clock follow it now (`tempo.rs`). The count and the size of the codes do not: the app only gives a hint about the font.
+3. Use the feedback for speed. The frame rate, the colour and the picture clock follow it now (`tempo.rs`), and they use what the other camera reports (`peer.sees`). The count and the size of the codes do not: the app only gives a hint about the font. `references/decisions.md`, section "Two-way app", has the reason.
 4. Update `README.md`, `docs/live-test.md` and these skills. After step 2, `use-qrx` has wrong commands until you change it.
 
 ## Two-way screen
 
-- The system code is at the top left and never moves. The data codes are to the right of it. A side that sends fills its window with data codes (`board::Grid`).
+- The system code is at the top left and never moves. A side that sends fills its window with data codes (`board::Grid`).
+- There are two arrangements (`board::Seat`). The system code has a column of its own, or it takes the first cell of a grid that covers the full width. The app keeps the one with more bytes in each picture. `src/terminal/AGENTS.md` has the rules and the test that prints the numbers.
 - The system code changes at most 4 times each second. A side with no answer to follow shows 5 pictures each second. `src/terminal/AGENTS.md` has both rules and the picture clock.
 - `board::smallest_window` gives the size: 104 x 32 for version 10, and 124 x 42 for version 15.
 - All new files are accepted without a question. With `--ask`, a person chooses: new files are ticked. The same files show "already here". Different files show "replace?" and are not ticked.
 - A pause and a stop act on both sides.
 - "in progress" is shown only while the two sides are linked. Before that, the bar says "not connected".
-- The bar at the bottom is one line: the state, the link checks until the two sides are connected, the progress and the time. The hints and the keys are under the system code. The files are below the codes, and every list scrolls. The log is below the files, and `h` gives it their space. Show no fact twice.
+- The bar at the bottom is one line: the state, the link checks until the two sides are connected, the progress and the time. The hints and the keys are under the system code, or to the right of it in a large first cell. The files are below the codes, beside them, in the rest of the first cell or in the column under the system code, and every list scrolls. The log is below the files, and `h` gives it their space. Show no fact twice.
 - To see both screens without a camera, run `QRX_SHOW=1 cargo test --test app`. Then read `qrx-screens.txt` in the temporary folder.
 
 ## Finish a change

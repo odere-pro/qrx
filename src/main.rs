@@ -4,6 +4,7 @@ use qrcode::EcLevel;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use qrx::app::{self, AppOpts};
 use qrx::protocol::MAX_BUNDLE_BYTES;
@@ -38,6 +39,8 @@ struct LinkArgs {
     once: bool,
     #[arg(long, requires = "once", help = "With --once: print the result as JSON")]
     json: bool,
+    #[arg(long, value_name = "SECONDS", default_value_t = 600, help = "Close the app after this many seconds with nothing to do after a transfer; a key starts the time again. 0 keeps it open")]
+    idle: u64,
     #[arg(long, default_value = "auto", value_parser = parse_fps, help = "Pictures per second, or `auto`: 5 to 30, by what the other side reads")]
     fps: Fps,
     #[arg(long, value_name = "N", default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..), help = "Most data codes on the screen at once while this side sends")]
@@ -274,6 +277,7 @@ fn run(command: Command) -> Result<u8> {
                 source: args.source.or(args.camera.map(SourceSpec::Camera)),
                 accept_new: !args.ask,
                 once: args.once,
+                idle: (args.idle > 0).then(|| Duration::from_secs(args.idle)),
                 fps: args.fps.0,
                 qr_version: args.qr_version.0,
                 most_codes: args.codes.into(),

@@ -6,6 +6,7 @@ use std::io::Write;
 
 use crate::bundle::printable;
 use crate::control::State;
+use crate::fountain;
 
 pub const MAGIC: u8 = 0xD0;
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -81,15 +82,22 @@ impl Frame {
     }
 }
 
-pub const LINK_VERSION: u8 = 2;
+pub const LINK_VERSION: u8 = 3;
 const SYSTEM_MAGIC: u8 = 0xE0;
 pub const DATA_CODE: u8 = MAGIC | LINK_VERSION;
 const SYSTEM_CODE: u8 = SYSTEM_MAGIC | LINK_VERSION;
-const DATA_HEADER_LEN: usize = 1 + 4 + 1 + 4 + OTI_LEN;
+const DATA_HEADER_LEN: usize = 1 + 4 + 1 + 4 + 4;
 pub const DATA_OVERHEAD: usize = DATA_HEADER_LEN + PACKET_ID_LEN + CRC_LEN;
-pub const SYSTEM_LEN: usize = 43;
+const KIND_BITS: u32 = 6;
+const LENGTH_BITS: u32 = 32 + 8 - KIND_BITS;
+pub const MAX_OBJECT_BYTES: u64 = (1 << LENGTH_BITS) - 1;
+pub const FIRST_LINK_VERSION: u8 = 2;
+const REPORT_END: usize = 39;
+const FACTS_LEN: usize = 12;
+pub const SYSTEM_LEN: usize = REPORT_END + FACTS_LEN + CRC_LEN;
 pub const MAX_ROUND: u8 = 7;
 const LAST: u8 = 0x08;
+const NOT_KNOWN: u8 = 0xFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -139,23 +147,24 @@ impl DataFrame {
         let mut out = Vec::with_capacity(DATA_HEADER_LEN + self.packet.len() + CRC_LEN);
         out.push(DATA_CODE);
         out.extend_from_slice(&self.from.to_be_bytes());
-        out.push(self.object.kind.to_byte());
+        let len = fountain::transfer_len(&self.oti).min(MAX_OBJECT_BYTES);
+        out.push(self.object.kind.to_byte() | ((len >> 32) as u8) << KIND_BITS);
         out.extend_from_slice(&self.object.id.to_be_bytes());
-        out.extend_from_slice(&self.oti);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
         out.extend_from_slice(&self.packet);
         with_checksum(out)
     }
 
     fn read(body: &[u8]) -> Option<DataFrame> {
-        if body.len() <= DATA_HEADER_LEN + PACKET_ID_LEN {
-            return None;
-        }
-        Some(DataFrame {
-            from: number(body, 1),
-            object: Object { kind: Kind::from_byte(body[5])?, id: number(body, 6) },
-            oti: body[10..DATA_HEADER_LEN].try_into().ok()?,
-            packet: body[DATA_HEADER_LEN..].to_vec(),
-        })
+        let symbol = body.len().checked_sub(DATA_HEADER_LEN + PACKET_ID_LEN).filter(|symbol| *symbol > 0)?;
+        let kind = Kind::from_byte(body[5] & ((1 << KIND_BITS) - 1))?;
+        let len = u64::from(body[5] >> KIND_BITS) << 32 | u64::from(number(body, 10));
+        let oti = match kind {
+            Kind::Probe if len == 0 => [0; OTI_LEN],
+            Kind::Probe => return None,
+            _ => fountain::oti_for(len, u16::try_from(symbol).ok()?)?,
+        };
+        Some(DataFrame { from: number(body, 1), object: Object { kind, id: number(body, 6) }, oti, packet: body[DATA_HEADER_LEN..].to_vec() })
     }
 }
 
@@ -179,6 +188,99 @@ pub struct Report {
     pub verdict: Verdict,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Shows {
+    pub fps_x2: Option<u8>,
+    pub places: Option<u8>,
+    pub layers: Option<u8>,
+    pub version: Option<u8>,
+    pub shifts: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sees {
+    pub fps: Option<u8>,
+    pub module_px_x10: Option<u8>,
+    pub full_percent: Option<u8>,
+    pub codes_x10: Option<u16>,
+    pub layers: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub shows: Shows,
+    pub sees: Sees,
+}
+
+fn byte_of(value: f64) -> Option<u8> {
+    (value.is_finite() && value >= 0.0).then(|| value.round().min(f64::from(NOT_KNOWN - 1)) as u8)
+}
+
+fn pair_of(value: f64) -> Option<u16> {
+    (value.is_finite() && value >= 0.0).then(|| value.round().min(f64::from(u16::MAX - 1)) as u16)
+}
+
+impl Shows {
+    pub fn of(fps: f64, places: usize, layers: usize, version: u8, shifts: u32) -> Shows {
+        Shows {
+            fps_x2: byte_of(2.0 * fps),
+            places: byte_of(places as f64),
+            layers: byte_of(layers as f64),
+            version: Some(version),
+            shifts: pair_of(f64::from(shifts)),
+        }
+    }
+
+    pub fn fps(&self) -> Option<f64> {
+        self.fps_x2.map(|halves| f64::from(halves) / 2.0)
+    }
+}
+
+impl Sees {
+    pub fn of(fps: Option<f64>, module_px: Option<f32>, full_percent: Option<f64>, codes: Option<f64>, layers: Option<u8>) -> Sees {
+        Sees {
+            fps: fps.and_then(byte_of),
+            module_px_x10: module_px.and_then(|px| byte_of(10.0 * f64::from(px))),
+            full_percent: full_percent.and_then(byte_of),
+            codes_x10: codes.and_then(|codes| pair_of(10.0 * codes)),
+            layers,
+        }
+    }
+
+    pub fn module_px(&self) -> Option<f64> {
+        self.module_px_x10.map(|tenths| f64::from(tenths) / 10.0)
+    }
+
+    pub fn codes(&self) -> Option<f64> {
+        self.codes_x10.map(|tenths| f64::from(tenths) / 10.0)
+    }
+}
+
+impl Facts {
+    fn write(&self, out: &mut Vec<u8>) {
+        let (shows, sees) = (&self.shows, &self.sees);
+        let byte = |value: Option<u8>| value.map_or(NOT_KNOWN, |value| value.min(NOT_KNOWN - 1));
+        let pair = |value: Option<u16>| value.map_or(u16::MAX, |value| value.min(u16::MAX - 1)).to_be_bytes();
+        out.extend_from_slice(&[byte(shows.fps_x2), byte(shows.places), byte(shows.layers), byte(shows.version)]);
+        out.extend_from_slice(&pair(shows.shifts));
+        out.extend_from_slice(&[byte(sees.fps), byte(sees.module_px_x10), byte(sees.full_percent)]);
+        out.extend_from_slice(&pair(sees.codes_x10));
+        out.push(byte(sees.layers));
+    }
+
+    fn read(bytes: &[u8]) -> Option<Facts> {
+        let byte = |at: usize| Some(bytes[at]).filter(|value| *value != NOT_KNOWN);
+        let pair = |at: usize| Some(u16::from_be_bytes([bytes[at], bytes[at + 1]])).filter(|value| *value != u16::MAX);
+        let shows = Shows { fps_x2: byte(0), places: byte(1), layers: byte(2), version: byte(3), shifts: pair(4) };
+        let sees = Sees { fps: byte(6), module_px_x10: byte(7), full_percent: byte(8), codes_x10: pair(9), layers: byte(11) };
+        let is_possible = shows.places != Some(0)
+            && shows.layers != Some(0)
+            && shows.version.is_none_or(|version| (1..=40).contains(&version))
+            && sees.full_percent.is_none_or(|percent| percent <= 100);
+        is_possible.then_some(Facts { shows, sees })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct System {
     pub from: u32,
@@ -190,6 +292,7 @@ pub struct System {
     pub pause_turn: u16,
     pub data_codes_read: u32,
     pub report: Option<Report>,
+    pub facts: Facts,
 }
 
 const STATES: [State; 6] =
@@ -218,9 +321,10 @@ impl System {
             }
             None => {
                 out.push(NO_REPORT);
-                out.resize(SYSTEM_LEN - CRC_LEN, 0);
+                out.resize(REPORT_END, 0);
             }
         }
+        self.facts.write(&mut out);
         with_checksum(out)
     }
 
@@ -249,6 +353,7 @@ impl System {
             pause_turn: u16::from_be_bytes([body[11], body[12]]),
             data_codes_read: number(body, 13),
             report,
+            facts: Facts::read(&body[REPORT_END..])?,
         })
     }
 }
@@ -275,7 +380,7 @@ pub enum Code {
 
 pub fn classify(bytes: &[u8], own: u32) -> Code {
     let Some(&first) = bytes.first() else { return Code::Foreign };
-    let ours = first == DATA_CODE || first == SYSTEM_CODE;
+    let ours = first == DATA_CODE || (first == SYSTEM_CODE && bytes.len() == SYSTEM_LEN);
     if !ours && !matches!(first & 0xF0, MAGIC | SYSTEM_MAGIC) {
         return Code::Foreign;
     }
@@ -526,7 +631,17 @@ mod tests {
 
     fn data() -> DataFrame {
         let object = Object { id: 99, kind: Kind::Batch { round: 2, last: true } };
-        DataFrame { from: PEER, object, oti: [9; OTI_LEN], packet: vec![5; 4 + 240] }
+        DataFrame { from: PEER, object, oti: fountain::oti_for(100_000, 240).unwrap(), packet: vec![5; 4 + 240] }
+    }
+
+    fn facts() -> Facts {
+        Facts { shows: Shows::of(12.5, 6, 3, 11, 300), sees: Sees::of(Some(29.6), Some(4.9), Some(83.4), Some(17.64), Some(2)) }
+    }
+
+    fn patched(code: &[u8], patch: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+        let mut body = code[..code.len() - CRC_LEN].to_vec();
+        patch(&mut body);
+        with_checksum(body)
     }
 
     fn system() -> System {
@@ -547,6 +662,7 @@ mod tests {
                 next_repair: 12,
                 verdict: Verdict::Damaged,
             }),
+            facts: facts(),
         }
     }
 
@@ -559,10 +675,15 @@ mod tests {
         assert_eq!(classify(&data().encode(), PEER), Code::Own);
         assert_eq!(classify(&system().encode(), PEER), Code::Own);
         assert_eq!(classify(&sample_frame().encode(), OWN), Code::OtherVersion(1));
-        assert_eq!(classify(&with_checksum(vec![0xE3, 1, 2]), OWN), Code::OtherVersion(3));
+        assert_eq!(classify(&with_checksum(vec![0xE4, 1, 2]), OWN), Code::OtherVersion(4));
+        for older in [0xD2, 0xE2] {
+            assert_eq!(classify(&patched(&data().encode(), |body| body[0] = older), OWN), Code::OtherVersion(2));
+        }
         for foreign in ["https://example.com/ticket", "", "\u{3042}\u{3044}\u{3046}"] {
             assert_eq!(classify(foreign.as_bytes(), OWN), Code::Foreign, "{foreign:?}");
         }
+        assert_eq!("\u{3042}".as_bytes()[0], SYSTEM_CODE, "a text can start with the byte of a system message");
+        assert_eq!(classify("\u{3042}".repeat(SYSTEM_LEN).as_bytes()[..SYSTEM_LEN].as_ref(), OWN), Code::Damaged);
     }
 
     #[test]
@@ -589,19 +710,87 @@ mod tests {
     }
 
     #[test]
+    fn a_data_code_has_22_fixed_bytes_and_the_rest_is_file_data() {
+        let code = data().encode();
+        assert_eq!((DATA_OVERHEAD, code.len()), (22, 22 + 240));
+        assert_eq!((code[0], code[5], &code[10..14]), (0xD3, 0x3A, &100_000u32.to_be_bytes()[..]), "the length is 4 bytes after the object id");
+        let capacity = |version| crate::render::capacity(version, qrcode::EcLevel::L).unwrap();
+        let file_data = |version| crate::link::symbol_size_for(capacity(version)).unwrap() as usize;
+        assert_eq!([11, 15, 18].map(file_data), [299, 498, 696]);
+        assert_eq!([11, 15, 18].map(|version| capacity(version) - file_data(version)), [DATA_OVERHEAD; 3], "no byte is lost to rounding");
+    }
+
+    #[test]
+    fn the_transmission_info_of_a_data_code_comes_back_from_its_length() {
+        assert!(MAX_OBJECT_BYTES >= transfer_limit(u64::MAX));
+        for (len, symbol) in [(1, 299), (299, 299), (100_000, 299), (5_000_000, 696), (transfer_limit(u64::MAX), 8192), (MAX_OBJECT_BYTES, 16_384)] {
+            let oti = fountain::oti_for(len, symbol).unwrap();
+            let frame = DataFrame { oti, packet: vec![7; PACKET_ID_LEN + symbol as usize], ..data() };
+            let code = frame.encode();
+            assert_eq!((code[5] >> 6) as u64, len >> 32, "the two spare bits of the type hold the top of the length");
+            assert_eq!(classify(&code, OWN), Code::Data(frame), "{len} bytes in symbols of {symbol}");
+        }
+        let idle = DataFrame { object: Object { id: 0, kind: Kind::Probe }, oti: [0; OTI_LEN], ..data() };
+        assert_eq!(classify(&idle.encode(), OWN), Code::Data(idle.clone()));
+        assert_eq!(classify(&patched(&idle.encode(), |body| body[13] = 1), OWN), Code::Damaged, "a waiting code has no length");
+    }
+
+    #[test]
+    fn a_data_code_with_a_length_that_cannot_be_true_is_refused() {
+        let good = data().encode();
+        let with_length = |len: u64| {
+            patched(&good, |body| {
+                body[5] = body[5] & 0x3F | ((len >> 32) as u8) << 6;
+                body[10..14].copy_from_slice(&(len as u32).to_be_bytes());
+            })
+        };
+        assert_eq!(classify(&with_length(100_000), OWN), Code::Data(data()));
+        let most = crate::fountain::MAX_PACKETS * 240;
+        assert!(matches!(classify(&with_length(most), OWN), Code::Data(_)));
+        for len in [0, most + 1, u64::from(u32::MAX), MAX_OBJECT_BYTES] {
+            assert_eq!(classify(&with_length(len), OWN), Code::Damaged, "{len} bytes in symbols of 240");
+        }
+        assert_eq!(classify(&patched(&good, |body| body.truncate(DATA_OVERHEAD - CRC_LEN)), OWN), Code::Damaged, "no symbol");
+    }
+
+    #[test]
     fn a_system_message_with_impossible_values_is_refused() {
-        for (at, value) in [(9, 6), (10, 8), (17, 5), (18, 0x40)] {
-            let mut body = system().encode();
-            body.truncate(SYSTEM_LEN - CRC_LEN);
-            body[at] = value;
-            assert_eq!(classify(&with_checksum(body), OWN), Code::Damaged, "byte {at}");
+        for (at, value) in [(9, 6), (10, 8), (17, 5), (18, 0x40), (40, 0), (41, 0), (42, 0), (42, 41), (47, 101)] {
+            let code = patched(&system().encode(), |body| body[at] = value);
+            assert_eq!(classify(&code, OWN), Code::Damaged, "byte {at}");
         }
     }
 
     #[test]
     fn a_system_message_fits_a_small_code_with_medium_correction() {
-        assert_eq!(system().encode().len(), SYSTEM_LEN);
-        assert!(crate::render::capacity(5, qrcode::EcLevel::M).unwrap() >= SYSTEM_LEN);
+        assert_eq!((system().encode().len(), SYSTEM_LEN), (55, 55));
+        assert_eq!(crate::render::capacity(5, qrcode::EcLevel::M).unwrap() - SYSTEM_LEN, 29, "bytes are left in the small code");
+    }
+
+    #[test]
+    fn a_system_message_tells_what_a_side_shows_and_what_its_camera_sees() {
+        let code = system().encode();
+        assert_eq!(code[39..51], [25, 6, 3, 11, 1, 44, 30, 49, 83, 0, 176, 2]);
+        let Code::System(read) = classify(&code, OWN) else { panic!("not a system message") };
+        assert_eq!(read.facts, facts());
+        let (shows, sees) = (read.facts.shows, read.facts.sees);
+        assert_eq!((shows.fps(), shows.places, shows.layers, shows.version, shows.shifts), (Some(12.5), Some(6), Some(3), Some(11), Some(300)));
+        assert_eq!((sees.fps, sees.module_px(), sees.full_percent, sees.codes(), sees.layers), (Some(30), Some(4.9), Some(83), Some(17.6), Some(2)));
+    }
+
+    #[test]
+    fn a_fact_that_is_not_known_has_a_value_of_its_own() {
+        let quiet = System { facts: Facts::default(), ..system() };
+        let code = quiet.encode();
+        assert_eq!(code[39..51], [0xFF; 12]);
+        assert_eq!(classify(&code, OWN), Code::System(quiet));
+        assert_eq!(Sees::of(None, None, None, None, None), Sees::default());
+        assert_eq!(Sees::of(Some(f64::NAN), Some(f32::INFINITY), Some(-1.0), None, None), Sees::default());
+        let large = Facts { shows: Shows::of(500.0, 1000, 3, 40, 70_000), sees: Sees::of(Some(900.0), Some(99.0), Some(100.0), Some(9000.0), Some(3)) };
+        let Code::System(read) = classify(&System { facts: large, ..system() }.encode(), OWN) else { panic!("not a system message") };
+        assert_eq!(read.facts, large, "a value that is too large becomes the largest value, not the one for not known");
+        assert_eq!((read.facts.shows.fps_x2, read.facts.shows.places, read.facts.shows.shifts), (Some(254), Some(254), Some(65_534)));
+        assert_eq!((read.facts.sees.fps, read.facts.sees.module_px_x10, read.facts.sees.codes_x10), (Some(254), Some(254), Some(65_534)));
     }
 
     #[test]

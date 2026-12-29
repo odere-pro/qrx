@@ -34,6 +34,33 @@ fn symbols_covering(bytes: &Range<u64>, len: u64, symbol: u64) -> Option<Range<u
     (bytes.start < end).then(|| bytes.start / symbol..end.div_ceil(symbol))
 }
 
+fn transmission(len: u64, symbol_size: u16, block_symbols: u32) -> Result<ObjectTransmissionInformation> {
+    if len == 0 {
+        bail!("empty payload");
+    }
+    if symbol_size == 0 {
+        bail!("symbol size must be positive");
+    }
+    let alignment: u8 = if symbol_size.is_multiple_of(8) { 8 } else { 1 };
+    let total = len.div_ceil(symbol_size as u64);
+    if total > MAX_PACKETS {
+        bail!("payload of {len} bytes needs {total} frames of {symbol_size} bytes, over the limit of {MAX_PACKETS}; use a larger QR version");
+    }
+    let blocks = total.div_ceil(block_symbols.max(1) as u64).clamp(1, 255);
+    if total.div_ceil(blocks) > MAX_BLOCK_SYMBOLS {
+        bail!("payload of {len} bytes is too large for {symbol_size}-byte frames");
+    }
+    Ok(ObjectTransmissionInformation::new(len, symbol_size, blocks as u8, 1, alignment))
+}
+
+pub fn oti_for(len: u64, symbol_size: u16) -> Option<[u8; OTI_LEN]> {
+    transmission(len, symbol_size, DEFAULT_BLOCK_SYMBOLS).ok().map(|config| config.serialize())
+}
+
+pub fn transfer_len(oti: &[u8; OTI_LEN]) -> u64 {
+    ObjectTransmissionInformation::deserialize(oti).transfer_length()
+}
+
 struct BlockCursor {
     source: Vec<EncodingPacket>,
     emitted: u64,
@@ -62,25 +89,7 @@ impl PacketStream {
     }
 
     pub fn with_block_symbols(payload: &[u8], symbol_size: u16, block_symbols: u32) -> Result<Self> {
-        if payload.is_empty() {
-            bail!("empty payload");
-        }
-        if symbol_size == 0 {
-            bail!("symbol size must be positive");
-        }
-        let alignment: u8 = if symbol_size.is_multiple_of(8) { 8 } else { 1 };
-        let total = (payload.len() as u64).div_ceil(symbol_size as u64);
-        if total > MAX_PACKETS {
-            bail!(
-                "payload of {} bytes needs {total} frames of {symbol_size} bytes, over the limit of {MAX_PACKETS}; use a larger QR version",
-                payload.len()
-            );
-        }
-        let blocks = total.div_ceil(block_symbols.max(1) as u64).clamp(1, 255);
-        if total.div_ceil(blocks) > MAX_BLOCK_SYMBOLS {
-            bail!("payload of {} bytes is too large for {}-byte frames", payload.len(), symbol_size);
-        }
-        let config = ObjectTransmissionInformation::new(payload.len() as u64, symbol_size, blocks as u8, 1, alignment);
+        let config = transmission(payload.len() as u64, symbol_size, block_symbols)?;
         let encoder = Encoder::new(payload, config);
 
         let cursors: Vec<BlockCursor> = encoder
@@ -658,6 +667,23 @@ mod tests {
         assert_eq!(block_symbol_counts(1000, 100, 3), vec![4, 3, 3]);
         assert_eq!(block_symbol_counts(900, 100, 3), vec![3, 3, 3]);
         assert_eq!(block_symbol_counts(1, 100, 1), vec![1]);
+    }
+
+    #[test]
+    fn the_transmission_info_follows_from_the_length_and_the_symbol_size() {
+        for (len, symbol) in [(1usize, 299u16), (299, 299), (300, 299), (100_000, 249), (100_000, 696), (3_000_000, 299), (70_000, 8)] {
+            let stream = PacketStream::new(&payload(len, 3), symbol).unwrap();
+            assert_eq!(oti_for(len as u64, symbol), Some(stream.oti()), "{len} bytes in symbols of {symbol}");
+            assert_eq!(transfer_len(&stream.oti()), len as u64);
+            assert!(Assembler::new(stream.oti(), LIMIT).is_ok());
+        }
+        assert_eq!(PacketStream::new(&payload(3_000_000, 3), 299).unwrap().block_count(), 2);
+        let largest = crate::protocol::MAX_OBJECT_BYTES;
+        for (len, symbol) in [(0, 299), (299, 0), (largest, 299), (u64::MAX, 299), (MAX_PACKETS * 299 + 1, 299)] {
+            assert_eq!(oti_for(len, symbol), None, "{len} bytes in symbols of {symbol}");
+        }
+        assert!(oti_for(MAX_PACKETS * 299, 299).is_some());
+        assert_eq!(oti_for(largest, u16::MAX).map(|oti| transfer_len(&oti)), Some(largest));
     }
 
     fn claim(len: u64, symbol: u16, blocks: u8) -> [u8; OTI_LEN] {

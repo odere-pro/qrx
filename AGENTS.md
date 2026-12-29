@@ -30,7 +30,7 @@ Pipeline: files -> tar -> zstd -> RaptorQ packets -> QR frames -> camera, screen
 - Ask the user to run them in Terminal or iTerm and to paste the output.
 - Never approve a macOS permission prompt. Only the user may.
 - After a real run, read the newest file in `~/.qrx/logs` before you ask the user for numbers. `src/terminal/AGENTS.md` names its lines. The file holds file names: do not copy them into a document.
-- The first complete real transfer ran on 2026-12-29: one file of 27.25 MB at 32 KB/s on average, saved after the SHA-256 matched. No transfer is compared with `verify` yet, and colour codes are not confirmed with a real camera. Do not claim more. `.claude/skills/qrx-develop/references/decisions.md` has the numbers.
+- Two complete real transfers ran on 2026-12-29: one file of 27.25 MB at 32 KB/s on average, then 1,767 entries of 277.76 MB at 48 KB/s. Each file was saved after its SHA-256 matched. No transfer is compared with `verify` yet, and colour codes are not confirmed with a real camera. Do not claim more. `.claude/skills/qrx-develop/references/decisions.md` has the numbers.
 
 ## Commands
 
@@ -50,7 +50,7 @@ Pipeline: files -> tar -> zstd -> RaptorQ packets -> QR frames -> camera, screen
 
 `recv`, `selftest`, `sim` and `verify` accept `--json`.
 `qrx [paths]` and `qrx start [paths]` start the two-way app. Its hidden options `--source watch:<file>` and `--test-screen <file>` link two processes without a camera, for tests only.
-Exit codes of the app: `0` finished, `1` error or a failed file, `2` the other side stopped first, `130` stopped by the user.
+Exit codes of the app: `0` finished, `1` error or a failed file, `2` the other side stopped first or is gone, `130` stopped by the user or by a signal during a transfer.
 Exit codes of `recv` and `selftest`: `0` success, `1` error or differences, `2` incomplete, `3` timeout, `130` stopped by the user.
 
 ## Skills

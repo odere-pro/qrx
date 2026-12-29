@@ -5,7 +5,7 @@ use qrx::decode::{QrDecoder, ZxingDecoder};
 use qrx::inbox::Inbox;
 use qrx::link::{Event, LAST_ROUND, Link, SILENCE, Summary, symbol_size_for};
 use qrx::offer::{List, Offer, Picks, Standing, compare, standing};
-use qrx::protocol::{self, Code, Kind, classify};
+use qrx::protocol::{self, Code, DATA_OVERHEAD, Facts, Kind, Sees, Shows, classify};
 use qrx::render::{QUIET, capacity, encode_qr, to_image};
 use qrx::sim::{SimOpts, degrade};
 use qrx::verify::verify;
@@ -21,6 +21,10 @@ const LIMIT: u64 = 1 << 26;
 const VERSION: u8 = 10;
 
 type Choose = fn(&List, &[Standing]) -> (Picks, Picks);
+
+fn symbol_size(version: u8) -> u16 {
+    symbol_size_for(capacity(version, EcLevel::L).unwrap()).unwrap()
+}
 
 fn new_files(_: &List, standings: &[Standing]) -> (Picks, Picks) {
     (standing(standings, Standing::New), Picks::new())
@@ -43,7 +47,7 @@ struct Side {
 impl Side {
     fn new(own: u32) -> Side {
         Side {
-            link: Link::new(own, symbol_size_for(capacity(VERSION, EcLevel::L).unwrap()).unwrap(), LIMIT),
+            link: Link::new(own, symbol_size(VERSION), LIMIT),
             offer: None,
             inbox: None,
             out: tempdir().unwrap(),
@@ -271,7 +275,8 @@ fn a_clean_channel_needs_few_frames_beyond_the_files() {
     let (_x, root) = folder("d", &[("a", 200_000)]);
     let mut room = Room::new(Side::sending(1, std::slice::from_ref(&root)), Side::new(2));
     room.finish();
-    let needed = 200_000 / 240;
+    let needed = 200_000 / symbol_size(VERSION) as u64;
+    assert_eq!(needed, 803, "249 bytes of file data in each code of version 10");
     assert!(room.a.batch_frames < needed + needed / 10, "{} frames for {needed}", room.a.batch_frames);
 }
 
@@ -443,6 +448,7 @@ fn a_third_screen_and_a_mirror_are_ignored() {
         pause_turn: 0,
         data_codes_read: 0,
         report: None,
+        facts: Facts::default(),
     };
     let mut pushed = 0;
     for turn in 0..200 {
@@ -530,4 +536,54 @@ fn every_sample_arrives_unchanged() {
         assert_same(input, &room.b.out);
     }
     assert!(room.a.sent.unwrap().failed.is_empty());
+}
+
+#[test]
+fn a_data_code_fills_its_qr_code_and_all_but_22_bytes_are_file_data() {
+    let (_x, root) = folder("d", &[("a", 30_000)]);
+    for (version, file_data) in [(11, 299), (15, 498), (18, 696)] {
+        let room_in_code = capacity(version, EcLevel::L).unwrap();
+        assert_eq!((symbol_size(version), room_in_code - DATA_OVERHEAD), (file_data, file_data as usize));
+        let (mut a, mut b) = (Side::sending(1, std::slice::from_ref(&root)), Side::new(2));
+        (a.link, b.link) = (Link::new(1, file_data, LIMIT), Link::new(2, file_data, LIMIT));
+        a.send(std::slice::from_ref(&root));
+        let mut room = Room::new(a, b);
+        let idle = room.a.link.data_code().unwrap();
+        assert_eq!(idle.len(), room_in_code, "a waiting code of version {version}");
+        room.until("a batch", 500, |room| room.b.link.receiving().is_some_and(|flow| flow.held > 5));
+        let code = room.a.link.data_code().unwrap();
+        let Code::Data(frame) = classify(&code, 2) else { panic!("not a data code") };
+        assert_eq!((code.len(), frame.packet.len() - 4, frame.object.kind), (room_in_code, file_data as usize, Kind::Batch { round: 1, last: true }));
+        assert!(encode_qr(&code, version, EcLevel::L).is_ok() && encode_qr(&code, version - 1, EcLevel::L).is_err());
+        room.finish();
+        assert_same(&root, &room.b.out);
+        assert!(room.a.batch_frames < 30_000 / file_data as u64 + 15, "{} codes for version {version}", room.a.batch_frames);
+    }
+}
+
+#[test]
+fn each_side_learns_what_the_other_side_shows_and_what_its_camera_sees() {
+    let from_a = Facts { shows: Shows::of(15.0, 6, 1, 11, 4), sees: Sees::of(Some(30.0), Some(4.6), Some(90.0), Some(1.0), Some(3)) };
+    let from_b = Facts { shows: Shows::of(5.0, 1, 1, 11, 0), sees: Sees::of(Some(29.0), Some(5.2), Some(70.0), Some(5.5), Some(3)) };
+    let mut room = Room::new(Side::new(1), Side::new(2));
+    room.a.link.set_facts(from_a);
+    room.b.link.set_facts(from_b);
+    assert_eq!((room.a.link.peer_facts(), room.a.link.peer_data_codes_read()), (None, None));
+    room.b_is_blind = true;
+    room.run(3);
+    let unseen = Facts { shows: from_b.shows, sees: Sees::default() };
+    assert_eq!(room.a.link.peer_facts(), Some(unseen), "a side that does not read this side tells nothing about its screen");
+    assert_eq!((room.b.link.peer_facts(), room.a.link.peer_data_codes_read()), (None, None));
+    room.b_is_blind = false;
+    room.run(3);
+    assert_eq!((room.a.link.peer_facts(), room.b.link.peer_facts()), (Some(from_b), Some(from_a)));
+    assert!(room.a.link.peer_data_codes_read() > Some(0));
+    let later = Facts { sees: Sees::default(), ..from_b };
+    room.b.link.set_facts(later);
+    room.run(1);
+    assert_eq!(room.a.link.peer_facts(), Some(later), "the newest message counts");
+    room.b_is_blind = true;
+    room.a_is_blind = true;
+    room.run(SILENCE.as_millis() as usize / TICK.as_millis() as usize + 1);
+    assert_eq!((room.a.link.peer_facts(), room.b.link.peer_facts()), (None, None), "old facts are not kept after the link is lost");
 }

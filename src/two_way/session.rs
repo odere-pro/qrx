@@ -9,7 +9,7 @@ use crate::inbox::Inbox;
 use crate::link::{Counts, Event, FileStatus, Flow, Link, Progress, SILENCE, Sight, Summary, part_of};
 use crate::log::{Log, Mark, Pace, Speed};
 use crate::offer::{List, Listed, Offer, Picks, Standing, compare, standing};
-use crate::protocol::{self, Code, DATA_CODE, DATA_OVERHEAD, DataFrame, OTI_LEN, Object, classify};
+use crate::protocol::{self, Code, DATA_OVERHEAD, DataFrame, Facts, LINK_VERSION, MAGIC, OTI_LEN, Object, classify};
 use crate::resume::{self, PacketFile};
 use crate::send::human_bytes;
 
@@ -597,7 +597,7 @@ impl Session {
             let is_kept = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(KEPT_PREFIX));
             if is_kept
                 && let Ok(Some(mut file)) = PacketFile::open(&path, 1, 0)
-                && file.starts_with(DATA_CODE)
+                && (protocol::FIRST_LINK_VERSION..=LINK_VERSION).any(|version| file.starts_with(MAGIC | version))
             {
                 let _ = file.remove();
             }
@@ -777,6 +777,18 @@ impl Session {
         self.link.counts()
     }
 
+    pub fn set_facts(&mut self, facts: Facts) {
+        self.link.set_facts(facts);
+    }
+
+    pub fn peer_facts(&self) -> Option<Facts> {
+        self.link.peer_facts()
+    }
+
+    pub fn peer_data_codes_read(&self) -> Option<u32> {
+        self.link.peer_data_codes_read()
+    }
+
     pub fn is_busy(&self) -> bool {
         self.link.is_busy()
     }
@@ -824,6 +836,14 @@ impl Session {
     pub fn leave(&mut self) {
         self.stopped_here |= self.link.is_busy();
         self.link.leave();
+    }
+
+    pub fn lose_peer(&mut self) {
+        self.left_early |= self.link.is_busy();
+        self.link.leave();
+        for pane in [&mut self.sending, &mut self.receiving].into_iter().flatten() {
+            pane.end();
+        }
     }
 
     pub fn is_leaving(&self) -> bool {
