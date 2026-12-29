@@ -14,7 +14,7 @@ description: Continue the development of qrx with the current state, the decisio
 | Two-way app: `qrx` and `qrx <paths>`, modules `session`, `log`, `app`, `board`, `checklist`, `eyes` | Works in tests with two linked binaries and real QR pictures, without a camera |
 | Two-way engine: modules `link`, `offer`, `inbox` | Works in memory and in the app |
 | One-way `send` and `recv` | Works in tests with stored frames, a simulated camera and a pseudo-terminal |
-| A real camera and a real screen | On 2026-12-29 a transfer ran at 1.2 KB/s with one code. No complete transfer is compared with `verify`. Several codes, colour codes and more than 5 pictures/s are not tested with a camera |
+| A real camera and a real screen | On 2026-12-29 a transfer ran at 1.2 KB/s with one code. No complete transfer is compared with `verify`. On the same day the colour build ran with 60 to 70 % of the codes read and colour in use for a part of the time. The speed is not recorded |
 
 This table can be old. Check `git log` and the code before you repeat it.
 

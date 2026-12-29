@@ -352,7 +352,8 @@ impl<'a> App<'a> {
     }
 
     fn follow_the_transfer(&mut self, now: Duration) {
-        let fills_the_window = self.session.has_files_to_send() && matches!(self.mode, Mode::Board);
+        let has_files = self.session.has_files_to_send() || self.building.is_some();
+        let fills_the_window = has_files && matches!(self.mode, Mode::Board);
         let grid = if fills_the_window { self.best } else { Grid::one(self.best.version) };
         let text = match self.tempo.follow(now, self.session.progress()) {
             Some(Change::Speed { fps, read_percent }) => Some(format!("↑ {read_percent} % of the codes are read, now {fps} pictures/s")),

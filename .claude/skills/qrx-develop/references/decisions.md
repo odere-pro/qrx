@@ -71,6 +71,7 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 - On 2026-12-28, a second machine ran `recv --source camera:0` three times. The camera gave about 29 pictures each second at 1920x1080, and `decoded` stayed at 0. The cause is not known. `--save-picture` was added for this.
 - The screen capture of the first machine gave no picture within 15 seconds. A missing Screen Recording permission looks like that. It ran in the terminal of a desktop app, not in Terminal or iTerm.
 - While `ffmpeg` waits for a permission, only a kill signal stops it.
+- On 2026-12-29, the colour build ran between two laptops of 16 inches. The link dropped every 10 to 20 s until the distance of the screens was right. Then the other side read 60 to 70 % of the codes, and the sender did not show colour codes all the time. The speed was not recorded, and no camera picture of colour codes is analysed yet.
 - On 2026-12-29, a real transfer ran at 1.2 KB/s with one code of version 10 at 5 pictures/s. This is the most that these settings give, so the cameras read almost every code.
 - On 2026-12-29, two laptops linked with their cameras. The sender had read 2,921 codes, and the list of 540 entries arrived. In a dark room, no code was read at full brightness. It worked after each screen was 3 to 4 steps darker.
 - `ffmpeg` must run with `-fps_mode passthrough`. Without it, it can repeat one macOS picture thousands of times. This comes from its code, not from a live run.

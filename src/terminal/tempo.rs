@@ -32,7 +32,11 @@ impl Colour {
             return None;
         }
         if self.is_on {
-            self.bad_windows = if read < COLOUR_FAILS_BELOW { self.bad_windows + 1 } else { 0 };
+            if read >= COLOUR_FAILS_BELOW {
+                (self.bad_windows, self.wait) = (0, TRIES_AGAIN_AFTER);
+                return None;
+            }
+            self.bad_windows += 1;
             if self.bad_windows < COLOUR_WINDOWS {
                 return None;
             }
@@ -194,5 +198,18 @@ mod tests {
             run(&mut tempo, 190, no_colour).iter().map(|change| matches!(change, Change::Colour { is_on: true, .. })).collect();
         assert_eq!(later, [true, false], "the next try comes later each time");
         assert!(!Tempo::new(None, false).is_in_colour());
+    }
+
+    #[test]
+    fn colour_that_works_again_is_tried_soon_after_the_next_failure() {
+        let at = Duration::from_secs;
+        let mut colour = Colour { is_allowed: true, is_on: true, bad_windows: 0, off_since: Duration::ZERO, wait: TRIES_AGAIN_AFTER };
+        assert_eq!([colour.follow(at(4), 0.1), colour.follow(at(8), 0.1)], [None, Some(false)]);
+        assert_eq!([colour.follow(at(67), 0.9), colour.follow(at(68), 0.9)], [None, Some(true)]);
+        assert_eq!(colour.follow(at(72), 0.9), None, "colour is read");
+        assert_eq!([colour.follow(at(76), 0.1), colour.follow(at(80), 0.1)], [None, Some(false)]);
+        assert_eq!([colour.follow(at(139), 0.9), colour.follow(at(140), 0.9)], [None, Some(true)], "60 s later, not 120 s");
+        assert_eq!([colour.follow(at(144), 0.1), colour.follow(at(148), 0.1)], [None, Some(false)]);
+        assert_eq!([colour.follow(at(267), 0.9), colour.follow(at(268), 0.9)], [None, Some(true)], "no good window: the wait is 120 s");
     }
 }
