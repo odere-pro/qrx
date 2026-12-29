@@ -14,7 +14,7 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 pub const SYSTEM_VERSION: u8 = 5;
-const FONT_CAN_BE_SMALLER: f32 = 5.0;
+const FONT_CAN_BE_SMALLER: f32 = 4.2;
 const FONT_IS_SMALL: f32 = 3.5;
 const GAP: usize = 2;
 const ROW_GAP: usize = 1;
@@ -47,20 +47,41 @@ pub struct Layout {
     pub bar: Area,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Seat {
+    #[default]
+    OwnColumn,
+    FirstCell,
+}
+
+impl Seat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Seat::OwnColumn => "own column",
+            Seat::FirstCell => "first cell",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grid {
     pub version: u8,
     pub across: usize,
     pub down: usize,
+    pub system: Seat,
 }
 
 impl Grid {
     pub fn one(version: u8) -> Grid {
-        Grid { version, across: 1, down: 1 }
+        Grid { version, across: 1, down: 1, system: Seat::OwnColumn }
+    }
+
+    fn cells_before_the_data(&self) -> usize {
+        usize::from(self.system == Seat::FirstCell)
     }
 
     pub fn codes(&self) -> usize {
-        self.across * self.down
+        (self.across * self.down).saturating_sub(self.cells_before_the_data())
     }
 
     pub fn bytes(&self) -> usize {
@@ -78,41 +99,75 @@ impl Grid {
 
     pub fn place(&self, index: usize) -> (usize, usize) {
         let (cols, rows) = self.code_size();
-        (index % self.across * (cols + GAP), index / self.across * (rows + ROW_GAP))
+        let cell = index + self.cells_before_the_data();
+        (cell % self.across * (cols + GAP), cell / self.across * (rows + ROW_GAP))
     }
 
-    fn largest(cols: usize, rows: usize, version: u8, most: usize, roomy: bool) -> Option<Grid> {
+    fn largest(cols: usize, rows: usize, version: u8, most: usize, roomy: bool, system: Seat) -> Option<Grid> {
         let fits = |grid: &Grid| grid.codes() <= most && layout(cols, rows, *grid).is_some_and(|layout| !roomy || layout.detail.is_some());
-        let one = Some(Grid::one(version)).filter(fits)?;
-        let wide = (1..).map(|across| Grid { across, ..one }).take_while(fits).last()?;
-        (1..).map(|down| Grid { down, ..wide }).take_while(fits).last()
+        layout(cols, rows, Grid::one(version))?;
+        let (cell_cols, cell_rows) = Grid::one(version).code_size();
+        let column = |across| (1..=rows / cell_rows).map(move |down| Grid { version, across, down, system });
+        (1..=cols / cell_cols).flat_map(column).filter(fits).max_by_key(|grid| (grid.codes(), grid.across))
+    }
+
+    fn best_of(cols: usize, rows: usize, versions: RangeInclusive<u8>, most: usize, seats: &[Seat]) -> Option<Grid> {
+        let rank = |grid: &Grid| (grid.bytes(), std::cmp::Reverse(grid.codes()), grid.system == Seat::OwnColumn);
+        let largest = |version, roomy| seats.iter().filter_map(move |&seat| Grid::largest(cols, rows, version, most, roomy, seat));
+        let best = |roomy| versions.clone().flat_map(|version| largest(version, roomy)).max_by_key(rank);
+        best(true).or_else(|| best(false))
     }
 
     pub fn best(cols: usize, rows: usize, versions: RangeInclusive<u8>, most: usize) -> Option<Grid> {
-        let bytes = |grid: &Grid| (grid.bytes(), std::cmp::Reverse(grid.codes()));
-        let best = |roomy| versions.clone().filter_map(|version| Grid::largest(cols, rows, version, most, roomy)).max_by_key(bytes);
-        best(true).or_else(|| best(false))
+        Grid::best_of(cols, rows, versions, most, &[Seat::OwnColumn, Seat::FirstCell])
     }
 }
 
+fn system_size() -> (usize, usize) {
+    (render::terminal_cols(SYSTEM_VERSION, QUIET), render::terminal_rows(SYSTEM_VERSION, QUIET))
+}
+
 pub fn layout(cols: usize, rows: usize, grid: Grid) -> Option<Layout> {
-    let (data_cols, data_rows) = grid.size();
-    let (system_cols, system_rows) = (render::terminal_cols(SYSTEM_VERSION, QUIET), render::terminal_rows(SYSTEM_VERSION, QUIET));
-    let code_cols = system_cols + GAP + data_cols;
-    let code_rows = data_rows.max(system_rows);
+    let (grid_cols, grid_rows) = grid.size();
+    let (cell_cols, cell_rows) = grid.code_size();
+    let (system_cols, system_rows) = system_size();
+    let (code_cols, code_rows, data) = match grid.system {
+        Seat::OwnColumn => (system_cols + GAP + grid_cols, grid_rows.max(system_rows), (system_cols + GAP, 0)),
+        Seat::FirstCell if grid.codes() > 0 && cell_cols >= system_cols && cell_rows >= system_rows => (grid_cols, grid_rows, (0, 0)),
+        Seat::FirstCell => return None,
+    };
     if cols < code_cols || rows < code_rows + BAR_ROWS {
         return None;
     }
     let below = Area { x: 0, y: code_rows, cols, rows: rows - code_rows - BAR_ROWS };
     let side_x = code_cols + GAP;
-    let under = Area { x: 0, y: system_rows, cols: system_cols, rows: code_rows - system_rows };
     let beside = Area { x: side_x, y: 0, cols: cols.saturating_sub(side_x), rows: code_rows };
     let has_room = |area: &Area| area.rows >= HINT_ROWS && area.cols >= HINT_COLS;
-    let (hints, detail) = match [under, beside].into_iter().find(has_room) {
-        Some(hints) => {
-            let fits = |area: &Area| *area != hints && area.rows >= BELOW_ROWS && area.cols >= HINT_COLS;
-            (hints, [below, beside].into_iter().find(fits))
+    let holds_files = |area: &Area| area.rows >= BELOW_ROWS && area.cols >= HINT_COLS;
+    let holds_the_log_too = |area: &Area| holds_files(area) && area.rows >= ROWS_FOR_A_LOG;
+    let first_good = |areas: [Area; 3]| areas.into_iter().find(holds_the_log_too).or_else(|| areas.into_iter().find(holds_files));
+    let places = match grid.system {
+        Seat::OwnColumn => {
+            let under = Area { x: 0, y: system_rows, cols: system_cols, rows: code_rows - system_rows };
+            let hints = [under, beside].into_iter().find(has_room);
+            hints.map(|hints| (hints, [below, beside].into_iter().find(|area| *area != hints && holds_files(area))))
         }
+        Seat::FirstCell => {
+            let right = Area { x: system_cols + GAP, y: 0, cols: cell_cols.saturating_sub(system_cols + GAP), rows: system_rows };
+            let under = Area { x: 0, y: system_rows, cols: cell_cols, rows: cell_rows - system_rows };
+            let top = Area { rows: under.rows.min(HINT_ROWS), ..under };
+            let rest = Area { y: top.y + top.rows, rows: under.rows - top.rows, ..under };
+            let (near, spare) = if has_room(&right) { (right, under) } else { (top, rest) };
+            if has_room(&under) {
+                let detail = first_good([below, beside, spare]);
+                Some((if detail == Some(spare) { near } else { under }, detail))
+            } else {
+                Some(beside).filter(has_room).map(|hints| (hints, Some(below).filter(holds_files)))
+            }
+        }
+    };
+    let (hints, detail) = match places {
+        Some(places) => places,
         None => {
             let left = below.rows.checked_sub(HINT_ROWS)?;
             let detail = Area { y: below.y + HINT_ROWS, rows: left, ..below };
@@ -123,11 +178,11 @@ pub fn layout(cols: usize, rows: usize, grid: Grid) -> Option<Layout> {
         return None;
     }
     let bar = Area { x: 0, y: rows - BAR_ROWS, cols, rows: BAR_ROWS };
-    Some(Layout { system: (0, 0), data: (system_cols + GAP, 0), hints, detail, bar })
+    Some(Layout { system: (0, 0), data, hints, detail, bar })
 }
 
 pub fn smallest_window(version: u8) -> (usize, usize) {
-    let cols = render::terminal_cols(version, QUIET) + GAP + render::terminal_cols(SYSTEM_VERSION, QUIET);
+    let cols = render::terminal_cols(version, QUIET) + GAP + system_size().0;
     let rows = (1..).find(|&rows| layout(cols, rows, Grid::one(version)).is_some()).unwrap_or(usize::MAX);
     (cols, rows)
 }
@@ -199,6 +254,7 @@ pub struct Scene<'a> {
     pub hides_files: bool,
     pub rate: Option<Rate>,
     pub module_px: Option<f32>,
+    pub peer_module_px: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -243,6 +299,13 @@ fn point_of_interest(pane: &Pane) -> usize {
         .or_else(|| find(&[FileStatus::Changed, FileStatus::Failed, FileStatus::Unfinished]))
         .or_else(|| find(&[FileStatus::Offered, FileStatus::Waiting]))
         .unwrap_or(0)
+}
+
+pub fn time_text(time: Duration) -> String {
+    match time.as_secs() {
+        secs if secs >= 60 && secs % 60 == 0 => format!("{} min", secs / 60),
+        secs => format!("{secs} s"),
+    }
 }
 
 pub fn scroll(scene: &Scene, layout: &Layout, step: Step) -> Scroll {
@@ -511,7 +574,7 @@ fn advice(scene: &Scene) -> Option<String> {
     }
     let text = match scene.session.look() {
         Look::Linked if scene.session.waits_for_the_other_choice() => "Press enter on the other laptop to accept the files.",
-        Look::Linked => return scene.rate.map(rate_text).or_else(|| scene.module_px.map(size_text)),
+        Look::Linked => return scene.rate.map(|rate| rate_text(rate, scene.peer_module_px)).or_else(|| scene.module_px.map(size_text)),
         Look::NotSeen => "Turn this screen to the other camera. It does not read this screen yet.",
         Look::OnlySystem => "The small code is read, the large code is not. Move the laptops closer.",
         Look::OnlyData => "The large code is read, the small code is not. Turn the laptops until both codes are in view.",
@@ -529,17 +592,26 @@ pub fn codes_text(codes: usize, is_in_colour: bool) -> String {
     format!("{codes} {kind}code{}", if codes == 1 { "" } else { "s" })
 }
 
-fn rate_text(rate: Rate) -> String {
+fn rate_text(rate: Rate, peer_module_px: Option<f32>) -> String {
     let mut text = format!("{} pictures/s, each with {}.", rate.fps, codes_text(rate.codes, rate.is_in_colour));
     if let Some(percent) = rate.read_percent {
         text += &format!(" The other side reads {percent} %.");
-        text += match percent {
-            90.. => "\nFor more speed, make the font smaller: more codes fit.",
-            0..60 if rate.fps <= 10.0 => "\nMake the font larger, or move the laptops closer.",
-            _ => "",
-        };
     }
-    text
+    match (peer_module_px, rate.read_percent) {
+        (Some(module_px), _) => text + "\n" + &own_size_text(module_px),
+        (None, Some(90..)) => text + "\nFor more speed, make the font smaller: more codes fit.",
+        (None, Some(0..60)) if rate.fps <= 10.0 => text + "\nMake the font larger, or move the laptops closer.",
+        (None, _) => text,
+    }
+}
+
+fn own_size_text(module_px: f32) -> String {
+    let text = format!("One square of this screen is {module_px:.1} camera pixels wide there.");
+    match module_px {
+        px if px >= FONT_CAN_BE_SMALLER => text + " The font here can be smaller: more codes fit.",
+        px if px < FONT_IS_SMALL => text + " If codes are lost, make the font here larger.",
+        _ => text,
+    }
 }
 
 pub fn size_text(module_px: f32) -> String {
@@ -785,6 +857,7 @@ mod tests {
     use crate::offer::{List, Listed, Offer, Standing};
     use crate::session::Settings;
     use crate::verify::Entry;
+    use image::{GrayImage, Luma, imageops};
     use std::path::PathBuf;
 
     fn session() -> Session {
@@ -808,6 +881,7 @@ mod tests {
             hides_files: false,
             rate: None,
             module_px: None,
+            peer_module_px: None,
         }
     }
 
@@ -868,31 +942,281 @@ mod tests {
         let best = |cols, rows| Grid::best(cols, rows, 5..=20, usize::MAX).unwrap();
         assert_eq!(best(104, 32), Grid::one(10));
         assert_eq!(best(127, 55), Grid::one(15));
-        assert_eq!(best(240, 52), Grid { version: 17, across: 2, down: 1 });
+        assert_eq!(best(240, 52), Grid { across: 2, ..Grid::one(17) });
         assert_eq!(Grid::best(240, 52, 5..=20, 1), Some(Grid::one(20)));
         assert_eq!(Grid::best(240, 52, 19..=19, usize::MAX), Some(Grid::one(19)), "two codes would leave no room for the log");
-        assert_eq!((best(240, 52).bytes(), Grid::one(10).bytes()), (1228, 241));
-        assert_eq!(Grid::best(240, 52, 10..=10, usize::MAX), Some(Grid { version: 10, across: 3, down: 1 }));
+        assert_eq!((best(240, 52).bytes(), Grid::one(10).bytes()), (1244, 249));
+        assert_eq!(Grid::best(240, 52, 10..=10, usize::MAX), Some(Grid { across: 3, ..Grid::one(10) }));
         assert_eq!(Grid::best(60, 20, 5..=20, usize::MAX), None);
         for (cols, rows) in [(104, 32), (150, 46), (240, 52), (240, 66), (300, 90), (400, 60)] {
-            let grid = best(cols, rows);
-            let layout = layout(cols, rows, grid).unwrap();
-            let (code_cols, code_rows) = grid.code_size();
-            let codes = (0..grid.codes()).map(|index| grid.place(index)).map(|(x, y)| Area {
-                x: layout.data.0 + x,
-                y,
-                cols: code_cols,
-                rows: code_rows,
-            });
-            let others = [layout.hints, layout.bar, Area { x: layout.system.0, y: layout.system.1, cols: 41, rows: 21 }];
-            let areas: Vec<Area> = codes.chain(others).chain(layout.detail).collect();
-            for (index, a) in areas.iter().enumerate() {
-                assert!(a.x + a.cols <= cols && a.y + a.rows <= rows, "{cols}x{rows} {grid:?} {a:?}");
-                for b in &areas[index + 1..] {
-                    assert!(a.x + a.cols <= b.x || b.x + b.cols <= a.x || a.y + a.rows <= b.y || b.y + b.rows <= a.y, "{a:?} over {b:?}");
+            assert_apart(cols, rows, best(cols, rows));
+        }
+    }
+
+    fn assert_apart(cols: usize, rows: usize, grid: Grid) -> Layout {
+        let layout = layout(cols, rows, grid).unwrap_or_else(|| panic!("{grid:?} does not fit {cols}x{rows}"));
+        let (code_cols, code_rows) = grid.code_size();
+        let codes = (0..grid.codes()).map(|index| grid.place(index)).map(|(x, y)| Area {
+            x: layout.data.0 + x,
+            y: layout.data.1 + y,
+            cols: code_cols,
+            rows: code_rows,
+        });
+        let others = [layout.hints, layout.bar, Area { x: layout.system.0, y: layout.system.1, cols: 41, rows: 21 }];
+        let areas: Vec<Area> = codes.chain(others).chain(layout.detail).collect();
+        for (index, a) in areas.iter().enumerate() {
+            assert!(a.x + a.cols <= cols && a.y + a.rows <= rows, "{cols}x{rows} {grid:?} {a:?}");
+            for b in &areas[index + 1..] {
+                let apart = a.x + a.cols <= b.x || b.x + b.cols <= a.x || a.y + a.rows <= b.y || b.y + b.rows <= a.y;
+                assert!(apart, "{grid:?}: {a:?} over {b:?}");
+            }
+        }
+        layout
+    }
+
+    fn in_the_first_cell(version: u8, across: usize, down: usize) -> Grid {
+        Grid { version, across, down, system: Seat::FirstCell }
+    }
+
+    const ANY_COUNT: usize = usize::MAX;
+    const OLD: &[Seat] = &[Seat::OwnColumn];
+
+    #[test]
+    fn the_small_code_takes_the_first_cell_if_that_gives_more_bytes() {
+        let old = |cols, rows, versions| Grid::best_of(cols, rows, versions, ANY_COUNT, OLD).unwrap();
+        let new = |cols, rows, versions| Grid::best(cols, rows, versions, ANY_COUNT).unwrap();
+        assert_eq!(old(266, 74, 11..=11), Grid { across: 3, down: 2, ..Grid::one(11) });
+        assert_eq!(new(266, 74, 11..=11), in_the_first_cell(11, 4, 2));
+        assert_eq!((old(266, 74, 11..=11).codes(), new(266, 74, 11..=11).codes()), (6, 7));
+        assert_eq!(new(266, 74, 5..=20), in_the_first_cell(11, 4, 2));
+        assert_eq!(new(264, 74, 5..=20), old(264, 74, 5..=20), "a fourth column needs 266 columns");
+
+        assert_eq!(old(322, 90, 5..=20), Grid { across: 3, down: 2, ..Grid::one(15) });
+        assert_eq!(new(322, 90, 5..=20), in_the_first_cell(14, 4, 2), "another version wins with the first cell");
+        assert!(new(322, 90, 5..=20).bytes() > old(322, 90, 5..=20).bytes());
+
+        assert_eq!(in_the_first_cell(11, 4, 1).bytes(), Grid { across: 3, ..Grid::one(11) }.bytes());
+        assert_eq!(new(266, 50, 11..=11), Grid { across: 3, ..Grid::one(11) }, "equal bytes keep the column of the small code");
+
+        assert_eq!(Grid::best(266, 74, 11..=11, 7), Some(in_the_first_cell(11, 4, 2)));
+        assert_eq!(Grid::best(266, 74, 11..=11, 6), Some(Grid { across: 3, down: 2, ..Grid::one(11) }), "the limit counts data codes");
+        assert_eq!(Grid::best(70, 80, 10..=10, ANY_COUNT), None, "the screen with one data code must fit too");
+        assert_eq!(layout(200, 60, in_the_first_cell(4, 2, 1)), None, "a cell that is smaller than the small code");
+        assert_eq!(layout(200, 60, in_the_first_cell(10, 1, 1)), None, "no data code");
+    }
+
+    #[test]
+    fn a_grid_that_leaves_a_place_for_the_log_is_preferred_in_both_arrangements() {
+        let tight = |seat| Grid::largest(242, 68, 11, ANY_COUNT, false, seat).unwrap();
+        let codes = (tight(Seat::OwnColumn).codes(), tight(Seat::FirstCell).codes());
+        assert_eq!(codes, (6, 5), "without a place for the log, the column wins");
+        let own_column = Grid::best_of(242, 68, 11..=11, ANY_COUNT, OLD).unwrap();
+        assert_eq!(own_column, Grid { across: 2, down: 2, ..Grid::one(11) }, "three columns have a place for the log with one row only");
+        assert_eq!(assert_apart(242, 68, own_column).detail, Some(Area { x: 177, y: 0, cols: 65, rows: 67 }));
+        let grid = Grid::best(242, 68, 11..=11, ANY_COUNT).unwrap();
+        assert_eq!(grid, in_the_first_cell(11, 3, 2));
+        assert_eq!(assert_apart(242, 68, grid).detail, Some(Area { x: 201, y: 0, cols: 41, rows: 67 }), "the log is beside the codes");
+        assert_eq!(Grid::best(242, 68, 5..=20, ANY_COUNT), Some(Grid { across: 2, ..Grid::one(19) }));
+    }
+
+    #[test]
+    fn every_shape_of_the_grid_is_tried_within_the_limit_of_codes() {
+        assert_eq!(Grid::best(260, 94, 5..=5, 16), Some(Grid { across: 4, down: 4, ..Grid::one(5) }), "not 5 x 3, which is the widest");
+        assert_eq!(Grid::best(260, 94, 5..=5, 15), Some(Grid { across: 5, down: 3, ..Grid::one(5) }));
+        assert_eq!(Grid::best(260, 94, 5..=5, 12), Some(Grid { across: 4, down: 3, ..Grid::one(5) }), "of 4 x 3 and 3 x 4, the wider one");
+        assert_eq!(Grid::best(260, 94, 5..=5, ANY_COUNT), Some(Grid { across: 5, down: 4, ..Grid::one(5) }));
+        for most in 1..=24 {
+            let grid = Grid::best(260, 94, 5..=5, most).unwrap();
+            assert!(grid.codes() <= most && grid.codes() >= most.min(20) * 2 / 3, "{most}: {grid:?}");
+            assert_apart(260, 94, grid);
+        }
+    }
+
+    #[test]
+    fn the_files_go_where_the_log_fits_too_and_else_below_the_codes() {
+        let short = assert_apart(322, 90, in_the_first_cell(14, 4, 2));
+        assert_eq!(short.detail, Some(Area { x: 0, y: 79, cols: 322, rows: 10 }), "10 wide rows below, not 11 narrow rows in the cell");
+        assert_eq!(short.hints, Area { x: 0, y: 21, cols: 77, rows: 18 }, "the hints have the cell");
+        let tall = assert_apart(363, 102, in_the_first_cell(17, 4, 2));
+        assert_eq!(tall.detail, Some(Area { x: 0, y: 21, cols: 89, rows: 24 }), "24 rows in the cell hold the log too, 10 below do not");
+        let roomy = assert_apart(363, 110, in_the_first_cell(17, 4, 2));
+        assert_eq!(roomy.detail, Some(Area { x: 0, y: 91, cols: 363, rows: 18 }), "below the codes if the log fits there too");
+        let side = assert_apart(242, 68, in_the_first_cell(11, 3, 2));
+        assert_eq!(side.detail, Some(Area { x: 201, y: 0, cols: 41, rows: 67 }), "beside the codes");
+    }
+
+    #[test]
+    fn five_rows_in_the_first_cell_show_the_log_or_the_files() {
+        let (mut session, camera) = (offering(30), working_camera());
+        for number in 0..9 {
+            session.tell(Mark::Busy, format!("step {number}"));
+        }
+        let layout = layout(363, 102, in_the_first_cell(11, 5, 3)).unwrap();
+        let mut scene = scene(&session, &camera, Asked::Nothing);
+        let shown = text(&blocks(&scene, &layout), 363, 102);
+        let place: Vec<&str> = shown.lines().skip(28).take(5).collect();
+        assert_eq!((place[0], place[4].trim()), ("Log", "0:00  step 8"), "{shown}");
+        assert!(shown.contains("h shows the files") && !shown.contains("d/f001"), "{shown}");
+        scene.hides_files = true;
+        let shown = text(&blocks(&scene, &layout), 363, 102);
+        let place: Vec<&str> = shown.lines().skip(28).take(5).collect();
+        assert_eq!((place[0], place[1].trim()), ("1-4 of 30 | Ready to send 30 entries, 116 B", "ready  d/"), "{shown}");
+        assert!(shown.contains("h hides the files") && shown.contains("up and down scroll") && !shown.contains("step 8"), "{shown}");
+        let widest = shown.lines().take(101).map(text_width).max().unwrap();
+        assert!(widest <= 65 && shown.lines().take(21).all(str::is_empty), "all texts are under the small code, in its cell: {shown}");
+    }
+
+    const PX: u32 = 4;
+
+    fn glyph(screen: &mut GrayImage, x: usize, y: usize, sign: char, ink: u8) {
+        let (left, top) = (x as u32 * PX, y as u32 * 2 * PX);
+        for (i, j) in (0..PX - 1).flat_map(|i| (1..2 * PX - 1).map(move |j| (i, j))) {
+            if (sign as u32 * 31 + i * 7 + j * 13 + i * j) % 5 < 2 {
+                screen.put_pixel(left + i, top + j, Luma([ink]));
+            }
+        }
+    }
+
+    fn photo(cols: usize, rows: usize, grid: Grid, blocks: &[Block], (paper, ink): (u8, u8), module_px: f32) -> (GrayImage, Vec<Vec<u8>>) {
+        let layout = layout(cols, rows, grid).unwrap();
+        let mut screen = GrayImage::from_pixel(cols as u32 * PX, rows as u32 * 2 * PX, Luma([paper]));
+        let bytes = render::capacity(grid.version, EcLevel::L).unwrap();
+        let payload = |seed: usize| (0..bytes).map(|at| (at * 31 + seed * 97 + at * at % 251) as u8).collect::<Vec<u8>>();
+        let mut shown = vec![(b"the small code".to_vec(), SYSTEM_VERSION, EcLevel::M, layout.system)];
+        shown.extend((0..grid.codes()).map(|index| {
+            let (x, y) = grid.place(index);
+            (payload(index), grid.version, EcLevel::L, (layout.data.0 + x, layout.data.1 + y))
+        }));
+        for (data, version, level, (x, y)) in &shown {
+            let (cols, rows) = (render::terminal_cols(*version, QUIET), render::terminal_rows(*version, QUIET));
+            let (width, height) = (cols as u32 * PX, rows as u32 * 2 * PX);
+            let (left, top) = (*x as i64 * i64::from(PX), *y as i64 * 2 * i64::from(PX));
+            imageops::replace(&mut screen, &GrayImage::from_pixel(width, height, Luma([255])), left, top);
+            imageops::replace(&mut screen, &render::to_image(&render::encode_qr(data, *version, *level).unwrap(), PX, QUIET), left, top);
+        }
+        for block in blocks {
+            for (row, line) in block.lines.iter().enumerate() {
+                for (column, sign) in line.text.chars().enumerate().filter(|(_, sign)| *sign != ' ') {
+                    glyph(&mut screen, block.area.x + column, block.area.y + row, sign, ink);
                 }
             }
         }
+        let scale = module_px / PX as f32;
+        let (width, height) = ((screen.width() as f32 * scale) as u32, (screen.height() as f32 * scale) as u32);
+        let seen = imageops::blur(&imageops::resize(&screen, width, height, imageops::FilterType::Triangle), 1.0);
+        let mut expected: Vec<Vec<u8>> = shown.into_iter().map(|(data, ..)| data).collect();
+        expected.sort();
+        (seen, expected)
+    }
+
+    #[test]
+    fn a_camera_reads_each_code_with_the_texts_in_and_around_the_grid() {
+        let (mut session, camera) = (offering(300), working_camera());
+        for number in 0..30 {
+            session.tell(Mark::Busy, format!("step {number} of the transfer"));
+        }
+        let grids = [
+            (266, 74, in_the_first_cell(11, 4, 2)),
+            (363, 102, in_the_first_cell(17, 4, 2)),
+            (363, 102, in_the_first_cell(11, 5, 3)),
+            (242, 68, in_the_first_cell(11, 3, 2)),
+            (264, 74, Grid { across: 3, down: 2, ..Grid::one(11) }),
+        ];
+        for (cols, rows, grid) in grids {
+            let layout = layout(cols, rows, grid).unwrap();
+            let blocks = blocks(&scene(&session, &camera, Asked::Nothing), &layout);
+            let signs = |area: Area| {
+                let is_inside = |block: &&Block| block.area.x >= area.x && (area.y..area.y + area.rows).contains(&block.area.y);
+                let lines = blocks.iter().filter(is_inside).flat_map(|block| &block.lines);
+                lines.map(|line| line.text.split_whitespace().count()).sum::<usize>()
+            };
+            assert!(signs(layout.hints) > 5 && signs(layout.detail.unwrap()) > 5, "{grid:?}: the texts are on the screen");
+            for theme in [(20, 230), (245, 20)] {
+                for module_px in [3.5, 2.6] {
+                    let (seen, expected) = photo(cols, rows, grid, &blocks, theme, module_px);
+                    let mut read = crate::decode::read_picture(&crate::source::Picture::Gray(seen)).codes;
+                    read.sort();
+                    assert!(read == expected, "{grid:?} {theme:?} {module_px}: {} of {} codes", read.len(), expected.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_cell_holds_the_small_code_and_the_texts() {
+        let grid = in_the_first_cell(11, 4, 2);
+        assert_eq!([0, 1, 2, 3, 6].map(|index| grid.place(index)), [(67, 0), (134, 0), (201, 0), (0, 34), (201, 34)]);
+        let small = assert_apart(266, 74, grid);
+        assert_eq!((small.system, small.data), ((0, 0), (0, 0)));
+        assert_eq!(small.hints, Area { x: 0, y: 21, cols: 65, rows: 12 }, "under the small code, in its cell");
+        assert_eq!(small.detail, Some(Area { x: 0, y: 67, cols: 266, rows: 6 }), "below the codes");
+
+        let tall = assert_apart(363, 102, in_the_first_cell(11, 5, 3));
+        assert_eq!((tall.hints, tall.detail), (Area { x: 0, y: 21, cols: 65, rows: 7 }, Some(Area { x: 0, y: 28, cols: 65, rows: 5 })));
+        assert_eq!(Grid::best(363, 102, 11..=11, ANY_COUNT), Some(in_the_first_cell(11, 5, 3)));
+
+        let wide = assert_apart(363, 102, in_the_first_cell(17, 4, 2));
+        assert_eq!(wide.hints, Area { x: 43, y: 0, cols: 46, rows: 21 }, "right of the small code, in its cell");
+        assert_eq!(wide.detail, Some(Area { x: 0, y: 21, cols: 89, rows: 24 }), "under the small code, in its cell");
+
+        let same_size = assert_apart(140, 60, in_the_first_cell(5, 3, 2));
+        assert_eq!((same_size.hints.y, same_size.detail.map(|area| area.y)), (43, Some(50)), "a cell with no free part: {same_size:?}");
+        let windows =
+            [(266, 74, 5..=20), (322, 90, 5..=20), (363, 102, 5..=20), (363, 102, 11..=11), (242, 68, 11..=11), (300, 120, 9..=9)];
+        for (cols, rows, versions) in windows {
+            let grid = Grid::best(cols, rows, versions, ANY_COUNT).unwrap();
+            assert_eq!(grid.system, Seat::FirstCell, "{cols}x{rows}");
+            assert_apart(cols, rows, grid);
+        }
+        for version in 5..=20 {
+            for (across, down) in [(2, 1), (1, 2), (3, 2), (2, 4)] {
+                let grid = in_the_first_cell(version, across, down);
+                let (cols, rows) = grid.size();
+                for (more_cols, more_rows) in [(0, 13), (45, 1), (0, 30), (90, 40)] {
+                    if layout(cols + more_cols, rows + more_rows, grid).is_some() {
+                        assert_apart(cols + more_cols, rows + more_rows, grid);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_screen_of_a_16_inch_laptop_gets_these_codes() {
+        let windows = [(242, 68), (264, 74), (290, 82), (322, 90), (363, 102)];
+        let shown = |grid: Grid| (grid.version, grid.codes());
+        let mut table = "window  | codes | before                 | after                  | gain    ".to_string();
+        table += &format!("| no place for the log   | versions to 40 (DATA_OVERHEAD {DATA_OVERHEAD})\n");
+        let mut chosen = Vec::new();
+        for most in [16, ANY_COUNT] {
+            for (cols, rows) in windows {
+                let before = Grid::best_of(cols, rows, 5..=20, most, OLD).unwrap();
+                let after = Grid::best(cols, rows, 5..=20, most).unwrap();
+                let tight = |version| [Seat::OwnColumn, Seat::FirstCell].map(|seat| Grid::largest(cols, rows, version, most, false, seat));
+                let tight = (5..=20).flat_map(tight).flatten().max_by_key(Grid::bytes).unwrap();
+                let large = Grid::best(cols, rows, 5..=40, most).unwrap();
+                let cell = |grid: Grid| format!("v{} {:>2} x {:>4} B", grid.version, grid.codes(), grid.bytes() / grid.codes());
+                table += &format!(
+                    "{cols}x{rows:<3} | {:>5} | {} = {} | {} = {} | {:>+5.1} % | {} = {} | {} = {}\n",
+                    if most == 16 { "16" } else { "any" },
+                    cell(before),
+                    before.bytes(),
+                    cell(after),
+                    after.bytes(),
+                    100.0 * after.bytes() as f64 / before.bytes() as f64 - 100.0,
+                    cell(tight),
+                    tight.bytes(),
+                    cell(large),
+                    large.bytes(),
+                );
+                assert!(after.bytes() >= before.bytes(), "{cols}x{rows}");
+                chosen.push((shown(before), shown(after)));
+            }
+        }
+        println!("{table}");
+        let with_16_codes = [((19, 2), (19, 2)), ((11, 6), (11, 6)), ((13, 6), (13, 6)), ((15, 6), (14, 7)), ((18, 6), (17, 7))];
+        assert_eq!(chosen[..5], with_16_codes, "\n{table}");
+        assert_eq!(chosen[5..], with_16_codes, "the limit of 16 codes changes nothing at these sizes\n{table}");
     }
 
     #[test]
@@ -991,8 +1315,9 @@ mod tests {
     #[test]
     fn every_file_of_a_long_list_can_be_reached() {
         let (session, camera) = (offering(540), working_camera());
-        for (cols, rows) in [(104, 32), (128, 55), (200, 60)] {
-            let layout = layout(cols, rows, Grid::one(10)).unwrap();
+        let one = Grid::one(10);
+        for (cols, rows, grid) in [(104, 32, one), (128, 55, one), (200, 60, one), (363, 102, in_the_first_cell(11, 5, 3))] {
+            let layout = layout(cols, rows, grid).unwrap();
             let mut scene = scene(&session, &camera, Asked::Nothing);
             let mut seen = std::collections::BTreeSet::new();
             for _ in 0..540 {
@@ -1018,11 +1343,21 @@ mod tests {
     }
 
     #[test]
+    fn a_time_is_written_in_whole_minutes_or_in_seconds() {
+        let text = |secs| time_text(Duration::from_secs(secs));
+        assert_eq!((text(600), text(60), text(90), text(2)), ("10 min".to_string(), "1 min".to_string(), "90 s".to_string(), "2 s".to_string()));
+    }
+
+    #[test]
     fn each_fact_is_on_the_screen_once() {
         let camera = working_camera();
         for session in [session(), offering(3), offering(300)] {
-            for (cols, rows) in [(104, 32), (128, 40), (150, 46), (220, 70)] {
-                let layout = layout(cols, rows, Grid::one(10)).unwrap();
+            let one = Grid::one(10);
+            let own_column = [(104, 32, one), (128, 40, one), (150, 46, one), (220, 70, one)];
+            let first_cell =
+                [(266, 74, in_the_first_cell(11, 4, 2)), (363, 102, in_the_first_cell(11, 5, 3)), (363, 102, in_the_first_cell(17, 4, 2))];
+            for (cols, rows, grid) in own_column.into_iter().chain(first_cell) {
+                let layout = layout(cols, rows, grid).unwrap();
                 let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout), cols, rows);
                 let bar: Vec<&str> = shown.lines().skip(rows - 1).collect();
                 assert_eq!(bar, [" ○ not connected  ✓ camera:0  · this side reads  · other side reads  active 1:15"], "{shown}");
@@ -1065,15 +1400,15 @@ mod tests {
 
     #[test]
     fn the_receiver_sees_how_large_the_squares_of_the_other_screen_are() {
-        assert_eq!(size_text(4.2), "One square of the other screen is 4.2 camera pixels wide.");
-        assert_eq!(size_text(5.0), "One square of the other screen is 5.0 camera pixels wide.\nThe font there can be smaller: more codes fit.");
+        assert_eq!(size_text(4.1), "One square of the other screen is 4.1 camera pixels wide.");
+        assert_eq!(size_text(4.2), "One square of the other screen is 4.2 camera pixels wide.\nThe font there can be smaller: more codes fit.");
         assert_eq!(size_text(3.4), "One square of the other screen is 3.4 camera pixels wide.\nIf codes are lost, make the font there larger.");
         assert_eq!(size_text(3.5), "One square of the other screen is 3.5 camera pixels wide.");
     }
 
     #[test]
     fn the_sender_sees_how_well_the_other_side_reads() {
-        let rate = |read_percent| rate_text(Rate { fps: 12.5, codes: 2, is_in_colour: false, read_percent });
+        let rate = |read_percent| rate_text(Rate { fps: 12.5, codes: 2, is_in_colour: false, read_percent }, None);
         assert_eq!(rate(None), "12.5 pictures/s, each with 2 codes.");
         assert_eq!(
             rate(Some(97)),
@@ -1083,9 +1418,27 @@ mod tests {
         assert_eq!(rate(Some(20)), "12.5 pictures/s, each with 2 codes. The other side reads 20 %.", "fast pictures may lose codes");
         let slow = Rate { fps: 5.0, codes: 1, is_in_colour: true, read_percent: Some(20) };
         assert_eq!(
-            rate_text(slow),
+            rate_text(slow, None),
             "5 pictures/s, each with 1 colour code. The other side reads 20 %.\nMake the font larger, or move the laptops closer."
         );
+    }
+
+    #[test]
+    fn the_sender_sees_how_large_its_squares_are_in_the_other_camera() {
+        let rate = Rate { fps: 15.0, codes: 6, is_in_colour: false, read_percent: Some(97) };
+        let start = "15 pictures/s, each with 6 codes. The other side reads 97 %.\nOne square of this screen is";
+        let right = (FONT_CAN_BE_SMALLER + FONT_IS_SMALL) / 2.0;
+        assert_eq!(rate_text(rate, Some(right)), format!("{start} {right:.1} camera pixels wide there."), "the size is the better fact");
+        assert_eq!(
+            rate_text(rate, Some(FONT_CAN_BE_SMALLER)),
+            format!("{start} {FONT_CAN_BE_SMALLER:.1} camera pixels wide there. The font here can be smaller: more codes fit.")
+        );
+        let small = FONT_IS_SMALL - 0.1;
+        assert_eq!(
+            rate_text(Rate { read_percent: None, ..rate }, Some(small)),
+            format!("15 pictures/s, each with 6 codes.\nOne square of this screen is {small:.1} camera pixels wide there. If codes are lost, make the font here larger.")
+        );
+        assert_eq!(own_size_text(FONT_IS_SMALL), format!("One square of this screen is {FONT_IS_SMALL:.1} camera pixels wide there."));
     }
 
     #[test]
@@ -1163,5 +1516,19 @@ mod tests {
             all.map(receiving_word),
             ["offered", "waiting", "receiving", "saved", "already here", "not chosen", "changed", "failed", "unfinished"]
         );
+    }
+
+    #[test]
+    fn the_smallest_square_that_the_camera_model_reads_is_the_same_for_each_qr_version() {
+        for version in [8, 14, 20] {
+            let grid = Grid { across: 2, down: 2, ..Grid::one(version) };
+            let (cols, rows) = (2 * (render::terminal_cols(version, QUIET) + GAP) + 60, 2 * (render::terminal_rows(version, QUIET) + ROW_GAP) + 4);
+            let data_codes_read = |module_px: f32| {
+                let (seen, expected) = photo(cols, rows, grid, &[], (255, 0), module_px);
+                let read = crate::decode::read_picture(&crate::source::Picture::Gray(seen)).codes;
+                expected.iter().filter(|code| code.len() > 20 && read.contains(code)).count()
+            };
+            assert_eq!((data_codes_read(2.2), data_codes_read(2.6)), (0, 4), "version {version}");
+        }
     }
 }

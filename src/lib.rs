@@ -7,7 +7,7 @@ pub mod terminal;
 pub mod two_way;
 
 pub use checks::{selftest, sim, verify};
-pub use optics::{decode, eyes, render, source};
+pub use optics::{decode, eyes, palette, render, source};
 pub use payload::{bundle, fountain, protocol};
 pub use receiver::{recv, resend, resume};
 pub use sender::send;

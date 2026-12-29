@@ -88,6 +88,7 @@ impl Screen {
 }
 
 struct Laptop {
+    shows: PathBuf,
     work: TempDir,
     child: Child,
     keyboard: Option<ChildStdin>,
@@ -114,7 +115,7 @@ impl Laptop {
         script.args(["-q", "-t", "0"]).arg(work.path().join("typescript")).args(["sh", "-c", &command]);
         let mut child = script.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let keyboard = child.stdin.take();
-        Laptop { work, child, keyboard, screen: RefCell::new(Screen::new(size)) }
+        Laptop { shows: screen.to_path_buf(), work, child, keyboard, screen: RefCell::new(Screen::new(size)) }
     }
 
     fn journal(&self) -> Vec<Value> {
@@ -146,6 +147,12 @@ impl Laptop {
         let keyboard = self.keyboard.as_mut().unwrap();
         keyboard.write_all(keys.as_bytes()).unwrap();
         keyboard.flush().unwrap();
+    }
+
+    fn signal(&self, name: &str) {
+        let app = format!("^{} .*--test-screen {}$", env!("CARGO_BIN_EXE_qrx"), self.shows.display());
+        let sent = Command::new("pkill").args([&format!("-{name}"), "-f", &app]).status().unwrap();
+        assert!(sent.success(), "no process matches {app}");
     }
 
     fn end(&mut self) -> (i32, String) {
@@ -359,6 +366,61 @@ fn a_person_links_sends_chooses_pauses_and_quits() {
 }
 
 #[test]
+fn an_app_with_nothing_to_do_after_a_transfer_closes_itself() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    fs::write(work.path().join("note.txt"), "hello").unwrap();
+    let mut left = desk.laptop_in(work, true, (COLS, ROWS), &["note.txt", "--idle", "2"]);
+    let mut right = desk.laptop(false, (COLS, ROWS), &["--idle", "2"]);
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
+    assert!(left_text.contains("finished\nsent 1\n"), "{left_text}");
+    for text in [&left_text, &right_text] {
+        assert!(text.contains("nothing to do for 2 s: the app closed"), "{text}");
+    }
+    assert_eq!(fs::read_to_string(right.out().join("note.txt")).unwrap(), "hello");
+    let told = |laptop: &Laptop| laptop.journal().iter().any(|line| line["kind"] == "log" && line["text"].as_str().unwrap().contains("nothing to do"));
+    assert!(told(&left) && told(&right));
+}
+
+#[test]
+fn a_stop_signal_closes_the_app_as_the_q_key_does() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    let noise: Vec<u8> = (0u32..25_000).flat_map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()).collect();
+    fs::write(work.path().join("large.bin"), &noise).unwrap();
+    let mut left = desk.laptop_in(work, true, (COLS, ROWS), &["large.bin"]);
+    let mut right = desk.laptop(false, (COLS, ROWS), &[]);
+    right.sees("receiving  large.bin");
+    right.sees("↓ ━");
+    left.signal("TERM");
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (130, 2), "{left_text}{right_text}");
+    assert!(left_text.contains("stopped\nsent 0, not finished 1\n  not finished: large.bin"), "{left_text}");
+    let journal = left.journal();
+    assert!(journal.iter().any(|line| line["kind"] == "log" && line["text"] == "a stop signal arrived: the app closes"));
+    assert_eq!(journal.last().unwrap()["kind"], "end", "the log has its last line");
+    assert_eq!(fs::read_dir(right.out()).unwrap().count(), 1, "the packets are kept for the next run");
+}
+
+#[test]
+fn an_app_closes_when_the_other_side_is_gone_without_a_goodbye() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    let noise: Vec<u8> = (0u32..25_000).flat_map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()).collect();
+    fs::write(work.path().join("large.bin"), &noise).unwrap();
+    let mut left = desk.laptop_in(work, true, (COLS, ROWS), &["large.bin", "--idle", "2"]);
+    let right = desk.laptop(false, (COLS, ROWS), &[]);
+    right.sees("receiving  large.bin");
+    right.sees("↓ ━");
+    right.signal("KILL");
+    let (code, text) = left.end();
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("the other side is not seen for 2 s: the app closed"), "{text}");
+    assert!(text.contains("not finished: large.bin"), "{text}");
+}
+
+#[test]
 fn a_stop_ends_both_sides_and_the_next_run_continues() {
     let Some(desk) = Desk::new() else { return };
     let work = TempDir::new().unwrap();
@@ -421,6 +483,11 @@ fn a_large_window_sends_with_several_codes_at_once() {
     assert_eq!((&ours["sending"]["of"], &ours["sending"]["bytes"], &ours["receiving"]), (&serde_json::json!(160_000), &serde_json::json!(160_000), &Value::Null));
     assert_eq!((&theirs["receiving"]["bytes"], &theirs["receiving"]["of_files"], &theirs["sending"]), (&serde_json::json!(160_000), &serde_json::json!(1), &Value::Null));
     assert!(theirs["link"]["data"].as_u64() > Some(0) && theirs["link"]["system"].as_u64() > Some(0) && ours["unix"].as_f64() > Some(1.0e9), "{theirs}");
+    for (name, lines) in [("sender", &sent), ("receiver", &received)] {
+        let (before, end) = (&lines[lines.len() - 2], &lines[lines.len() - 1]);
+        let age = end["at"].as_f64().unwrap() - before["at"].as_f64().unwrap();
+        assert!(before["kind"] == "sample" && (0.0..0.25).contains(&age), "{name}: the last sample is written at the end: {before}");
+    }
 }
 
 #[test]
@@ -491,4 +558,151 @@ fn a_camera_that_fails_is_shown_and_can_be_tried_again() {
     let result = report(&text);
     assert_eq!((code, &result["ok"], &result["state"]), (1, &false.into(), &"error".into()));
     assert!(result["error"].as_str().unwrap().contains("cannot list"), "{result}");
+}
+
+#[test]
+fn the_sender_sees_the_size_of_its_squares_there_and_each_log_has_the_facts_of_both_sides() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    let noise: Vec<u8> = (0u32..250_000).flat_map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()).collect();
+    fs::write(work.path().join("long.bin"), &noise).unwrap();
+    let mut left = desk.laptop_in(work, true, (104, 32), &["long.bin", "--no-colour"]);
+    let mut right = desk.laptop(false, (104, 32), &[]);
+    left.sees("60 pictures/s, each with 1 code.");
+    left.sees("One square of this screen is 4.");
+    left.sees("pixels wide there.");
+    let with_peer = |laptop: &Laptop| {
+        let started = Instant::now();
+        loop {
+            let found = laptop.journal().into_iter().rfind(|line| line["kind"] == "sample" && line["peer"]["sees"]["fps"].as_u64() > Some(0));
+            if let Some(sample) = found {
+                return sample;
+            }
+            assert!(started.elapsed() < PATIENCE, "no sample with the facts of the other side: {:?}", laptop.journal().last());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let (sent, received) = (with_peer(&left), with_peer(&right));
+    left.press("q");
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (130, 2), "{left_text}{right_text}");
+    for (name, sample) in [("sender", &sent), ("receiver", &received)] {
+        let show = &sample["peer"]["show"];
+        assert_eq!((&show["version"], &show["places"], &show["layers"], &show["fps"]), (&10.into(), &1.into(), &1.into(), &60.0.into()), "{name}: {show}");
+        assert!(show["shifts"].is_u64() && show.as_object().unwrap().len() == 5, "{name}: {show}");
+    }
+    for (name, sample) in [("sender", &sent), ("receiver", &received)] {
+        let (own, peer) = (&sample["sees"], &sample["peer"]["sees"]);
+        let keys = |value: &Value| value.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(keys(own), ["codes", "fps", "full_percent", "layers", "module_px"], "{name}");
+        assert_eq!(keys(own), keys(peer), "{name}");
+        assert!(own["fps"].is_u64() && (3.8..=4.2).contains(&peer["module_px"].as_f64().unwrap()), "{name}: {sample}");
+        assert!(peer["full_percent"].as_u64() > Some(50) && peer["codes"].as_f64() > Some(0.5), "{name}: {sample}");
+        assert!(sample["peer"]["data_codes_read"].as_u64() > Some(0), "{name}: {sample}");
+    }
+}
+
+#[test]
+fn a_window_with_room_for_one_more_column_puts_the_small_code_in_the_first_cell() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    let noise: Vec<u8> = (0u32..20_000).flat_map(|n| n.wrapping_mul(2_246_822_519).to_be_bytes()).collect();
+    fs::write(work.path().join("large.bin"), &noise).unwrap();
+    let mut left = desk.laptop_in(work, true, (266, 74), &["large.bin", "--qr-version", "11", "--no-colour", "--once"]);
+    let mut right = desk.laptop(false, (104, 32), &["--once"]);
+    left.sees("↑ 7 codes on the screen");
+    left.sees("60 pictures/s, each with 7 codes.");
+    let screen = left.screen();
+    let lines: Vec<&str> = screen.lines().collect();
+    let cell = |row: usize, column: usize| lines[row].chars().nth(column).unwrap_or(' ');
+    let hint = lines.iter().position(|line| line.contains("pictures/s, each with 7 codes.")).unwrap();
+    let is_in_the_cell = (21..33).contains(&hint) && lines[hint].starts_with("60 pictures/s");
+    assert!(is_in_the_cell, "the hints are under the small code, in its cell:\n{screen}");
+    let is_code = |sign: char| [' ', '▀', '▄', '█'].contains(&sign);
+    assert!([2, 69, 136, 203].iter().all(|&column| cell(2, column) == '█'), "four corner marks in the first row of codes:\n{screen}");
+    assert!([69, 136, 203].iter().all(|&column| cell(36, column) == '█') && is_code(cell(36, 2)), "and in the second row:\n{screen}");
+    assert!(lines[67].contains("Sending 1 entry") || lines[67].contains("Log"), "the files and the log are below the codes:\n{screen}");
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
+    assert_eq!(fs::read(right.out().join("large.bin")).unwrap(), noise);
+    let sent = left.journal();
+    assert_eq!((&sent[0]["grid"]["across"], &sent[0]["grid"]["down"]), (&serde_json::json!(4), &serde_json::json!(2)));
+    assert!(sent.iter().any(|line| line["kind"] == "sample" && line["show"]["places"] == 7 && line["show"]["version"] == 11), "{sent:?}");
+    let received = right.journal();
+    let full_grid = |line: &&Value| line["kind"] == "sample" && line["camera"]["size"] == serde_json::json!([1120, 568]);
+    let camera = &received.iter().rfind(full_grid).unwrap_or_else(|| panic!("no sample with the full grid: {received:?}"))["camera"];
+    let (codes, pictures) = (camera["codes"].as_u64().unwrap(), camera["pictures"].as_u64().unwrap());
+    assert!(pictures > 0 && 2 * codes >= 15 * pictures, "a picture gives the small code and the 7 data codes: {camera}");
+}
+
+fn laptop_that_resizes(desk: &Desk, work: TempDir, size: (usize, usize), later: (usize, usize), arguments: &[&str]) -> Laptop {
+    let (own, other) = (desk.room.path().join("left.pgm"), desk.room.path().join("right.pgm"));
+    let command = format!(
+        "stty rows {} cols {}; cd '{}'; (until [ -e resize ]; do sleep 0.1; done; stty rows {} cols {} < /dev/tty) & \
+         '{}' {} --fps 60 --source 'watch:{}' --test-screen '{}'; code=$?; stty -a | tr ' ' '\\n' | grep icanon; exit $code",
+        size.1,
+        size.0,
+        work.path().display(),
+        later.1,
+        later.0,
+        env!("CARGO_BIN_EXE_qrx"),
+        arguments.join(" "),
+        other.display(),
+        own.display(),
+    );
+    let mut script = Command::new("script");
+    script.env("QRX_LOG_DIR", work.path().join("logs"));
+    script.args(["-q", "-t", "0"]).arg(work.path().join("typescript")).args(["sh", "-c", &command]);
+    let mut child = script.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let keyboard = child.stdin.take();
+    Laptop { shows: own, work, child, keyboard, screen: RefCell::new(Screen::new((size.0.max(later.0), size.1.max(later.1)))) }
+}
+
+#[test]
+fn a_wider_window_moves_the_small_code_into_the_first_cell_while_the_app_runs() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    let noise: Vec<u8> = (0u32..20_000).flat_map(|n| n.wrapping_mul(2_246_822_519).to_be_bytes()).collect();
+    fs::write(work.path().join("large.bin"), &noise).unwrap();
+    let trigger = work.path().join("resize");
+    let mut left = laptop_that_resizes(&desk, work, (264, 74), (266, 74), &["large.bin", "--qr-version", "11", "--no-colour", "--once"]);
+    left.sees("↑ 6 codes on the screen");
+    let corner_marks = |screen: &str, columns: &[usize]| {
+        let row: Vec<char> = screen.lines().nth(2).unwrap().chars().collect();
+        columns.iter().all(|&column| row.get(column) == Some(&'█'))
+    };
+    assert!(corner_marks(&left.screen(), &[2, 45, 112, 179]), "the small code has its own column:\n{}", left.screen());
+    fs::write(&trigger, "").unwrap();
+    left.sees("↑ 7 codes on the screen");
+    let mut right = desk.laptop(false, (104, 32), &["--once"]);
+    left.sees("60 pictures/s, each with 7 codes.");
+    assert!(corner_marks(&left.screen(), &[2, 69, 136, 203]), "the small code is in the first cell:\n{}", left.screen());
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
+    assert_eq!(fs::read(right.out().join("large.bin")).unwrap(), noise);
+    let sent = left.journal();
+    assert_eq!((&sent[0]["grid"]["seat"], &sent[0]["window"]), (&serde_json::json!("own column"), &serde_json::json!([264, 74])));
+    let after = |line: &&Value| line["kind"] == "sample" && line["window"] == serde_json::json!([266, 74]) && line["show"]["places"] == 7;
+    let sample = sent.iter().find(after).unwrap_or_else(|| panic!("no sample after the resize: {sent:?}"));
+    assert_eq!(sample["show"]["seat"], "first cell");
+}
+
+#[test]
+fn colour_codes_are_read_with_the_small_code_in_the_first_cell() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    let noise: Vec<u8> = (0u32..40_000).flat_map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()).collect();
+    fs::write(work.path().join("large.bin"), &noise).unwrap();
+    let mut left = desk.laptop_in(work, true, (266, 74), &["large.bin", "--qr-version", "11", "--once"]);
+    let mut right = desk.laptop(false, (104, 32), &["--once"]);
+    left.sees("↑ 7 colour codes on the screen");
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
+    assert_eq!(fs::read(right.out().join("large.bin")).unwrap(), noise);
+    let (sent, received) = (left.journal(), right.journal());
+    let in_colour = |line: &&Value| line["kind"] == "sample" && line["show"]["colour"] == true && line["show"]["places"] == 7;
+    assert_eq!(sent.iter().find(in_colour).map(|line| &line["show"]["seat"]), Some(&serde_json::json!("first cell")), "{sent:?}");
+    let camera = &received.iter().rfind(|line| line["kind"] == "sample").unwrap()["camera"];
+    let read = |layer: usize| camera["read"][layer].as_u64().unwrap();
+    assert!(read(1) > 0 && read(2) > 0 && read(3) > 0, "each colour layer is read: {camera}");
 }

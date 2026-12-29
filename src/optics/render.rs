@@ -7,6 +7,7 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
+use crate::board::Seat;
 use crate::source::Picture;
 
 pub const QUIET: usize = 2;
@@ -193,32 +194,51 @@ pub fn to_image_in_colour(layers: &[QrMatrix], px: u32, quiet: usize) -> RgbImag
     })
 }
 
-fn arrange<P>(tiles: &[Tile<P>], across: usize, system: &Tile<P>, px: u32, dark: P) -> Tile<P>
+fn arrange<P>(tiles: &[Tile<P>], across: usize, seat: Seat, system: &Tile<P>, px: u32, dark: P) -> Tile<P>
 where
     P: Pixel<Subpixel = u8>,
 {
     let border = 4 * px;
-    let (step_x, step_y) = tiles.first().map_or((0, 0), |tile| (tile.width() + border, tile.height() + border));
-    let across = across.clamp(1, tiles.len().max(1)) as u32;
-    let down = (tiles.len() as u32).div_ceil(across);
-    let data_x = border + system.width() + border;
+    let (width, height) = tiles.first().map_or((0, 0), |tile| tile.dimensions());
+    let (first, data_x, step_x, step_y) = match seat {
+        Seat::OwnColumn => (0, border + system.width() + border, width + border, height + border),
+        Seat::FirstCell => (1, border, width.max(system.width()) + border, height.max(system.height()) + border),
+    };
+    let cells = tiles.len() as u32 + first;
+    let across = (across as u32).clamp(1, cells.max(1));
+    let down = cells.div_ceil(across);
     let height = (down * step_y).max(system.height() + border) + border;
     let mut screen = ImageBuffer::from_pixel(data_x + across * step_x, height, dark);
     imageops::replace(&mut screen, system, border.into(), border.into());
-    for (place, tile) in (0..).zip(tiles) {
-        imageops::replace(&mut screen, tile, (data_x + place % across * step_x).into(), (border + place / across * step_y).into());
+    for (cell, tile) in (first..).zip(tiles) {
+        imageops::replace(&mut screen, tile, (data_x + cell % across * step_x).into(), (border + cell / across * step_y).into());
     }
     screen
 }
 
-pub fn on_one_screen(data: &[QrMatrix], across: usize, system: &QrMatrix, px: u32) -> GrayImage {
+fn in_gray(data: &[QrMatrix], across: usize, seat: Seat, system: &QrMatrix, px: u32) -> GrayImage {
     let tiles: Vec<GrayImage> = data.iter().map(|qr| to_image(qr, px, QUIET)).collect();
-    arrange(&tiles, across, &to_image(system, px, QUIET), px, Luma([DARK_SCREEN]))
+    arrange(&tiles, across, seat, &to_image(system, px, QUIET), px, Luma([DARK_SCREEN]))
+}
+
+fn in_colour(data: &[QrMatrix], across: usize, seat: Seat, system: &QrMatrix, px: u32) -> RgbImage {
+    let tiles: Vec<RgbImage> = data.chunks(LAYERS).map(|layers| to_image_in_colour(layers, px, QUIET)).collect();
+    arrange(&tiles, across, seat, &to_image(system, px, QUIET).convert(), px, Rgb([DARK_SCREEN; 3]))
+}
+
+pub fn on_one_screen(data: &[QrMatrix], across: usize, system: &QrMatrix, px: u32) -> GrayImage {
+    in_gray(data, across, Seat::OwnColumn, system, px)
 }
 
 pub fn on_one_screen_in_colour(data: &[QrMatrix], across: usize, system: &QrMatrix, px: u32) -> RgbImage {
-    let tiles: Vec<RgbImage> = data.chunks(LAYERS).map(|layers| to_image_in_colour(layers, px, QUIET)).collect();
-    arrange(&tiles, across, &to_image(system, px, QUIET).convert(), px, Rgb([DARK_SCREEN; 3]))
+    in_colour(data, across, Seat::OwnColumn, system, px)
+}
+
+pub fn one_screen(data: &[QrMatrix], layers: usize, across: usize, seat: Seat, system: &QrMatrix, px: u32) -> Picture {
+    match layers {
+        1 => Picture::Gray(in_gray(data, across, seat, system, px)),
+        _ => Picture::Colour(in_colour(data, across, seat, system, px)),
+    }
 }
 
 pub fn write_picture(picture: &Picture, file: &Path) -> Result<()> {
@@ -272,6 +292,48 @@ mod tests {
         assert!(lines.iter().all(|line| width(line) == layers[0].padded_size(QUIET) && line.ends_with(SGR_OFF)));
         assert!(lines[0].starts_with("\x1b[48;5;231m ") && lines.concat().contains("\x1b[38;5;196m"), "white first, and red is used");
         assert!(ansi_lines_in_colour(&[], QUIET).is_empty());
+    }
+
+    #[test]
+    fn the_picture_of_a_screen_has_the_small_code_in_its_column_or_in_the_first_cell() {
+        let system = encode_qr(b"system", 5, EcLevel::M).unwrap();
+        let texts: Vec<String> = (0..9).map(|index| format!("data code {index}")).collect();
+        let data: Vec<QrMatrix> = texts.iter().map(|text| encode_qr(text.as_bytes(), 8, EcLevel::L).unwrap()).collect();
+        let (px, border) = (4, 16);
+        let (small, large) = (to_image(&system, px, QUIET), to_image(&data[0], px, QUIET));
+        let step = large.width() + border;
+
+        let Picture::Gray(screen) = one_screen(&data[..3], 1, 2, Seat::FirstCell, &system, px) else { panic!("one layer is gray") };
+        assert_eq!(screen.dimensions(), (border + 2 * step, border + 2 * step));
+        let part = |x: u32, y: u32, like: &GrayImage| imageops::crop_imm(&screen, x, y, like.width(), like.height()).to_image();
+        assert_eq!(part(border, border, &small), small, "the small code is at the top left");
+        for (code, (x, y)) in data.iter().zip([(1, 0), (0, 1), (1, 1)]) {
+            assert_eq!(part(border + x * step, border + y * step, &large), to_image(code, px, QUIET), "cell {x} {y}");
+        }
+        assert_eq!(screen.get_pixel(border + small.width(), border).0, [DARK_SCREEN], "the rest of the first cell is dark");
+        let read = |picture: &Picture| {
+            let mut codes = crate::decode::read_picture(picture).codes;
+            codes.sort();
+            codes
+        };
+        let expected = |count: usize| {
+            let mut codes: Vec<Vec<u8>> = texts[..count].iter().map(|text| text.as_bytes().to_vec()).chain([b"system".to_vec()]).collect();
+            codes.sort();
+            codes
+        };
+        assert_eq!(read(&Picture::Gray(screen)), expected(3));
+
+        let in_colour = one_screen(&data, LAYERS, 2, Seat::FirstCell, &system, px);
+        assert!(matches!(in_colour, Picture::Colour(_)));
+        assert_eq!(in_colour.size(), (border + 2 * step, border + 2 * step), "three places of three layers, and the small code");
+        assert_eq!(read(&in_colour), expected(9));
+
+        let own_column = one_screen(&data[..3], 1, 2, Seat::OwnColumn, &system, px);
+        assert_eq!(own_column, Picture::Gray(on_one_screen(&data[..3], 2, &system, px)));
+        assert_eq!(own_column.size(), (border + small.width() + border + 2 * step, border + 2 * step));
+        assert_eq!(read(&own_column), expected(3));
+        let in_colour = one_screen(&data, LAYERS, 2, Seat::OwnColumn, &system, px);
+        assert_eq!(in_colour, Picture::Colour(on_one_screen_in_colour(&data, 2, &system, px)));
     }
 
     #[test]

@@ -38,8 +38,9 @@ Use `qrx` if it is installed, or else `target/release/qrx`.
 | Link and offer files at once | `qrx <paths>` on one, `qrx` on the other |
 | Save into another folder | `qrx -o <folder>` |
 | Quit when everything is sent | `qrx --once` |
+| Keep the app open after a transfer | `qrx --idle 0`. Without it, the app closes after 10 minutes with nothing to do and no key, and says `nothing to do for 10 min: the app closed` |
 | Choose the files that arrive, or replace different files | `qrx --ask` on the receiving side |
-| Send faster | A full-screen window and a smaller font on the sending side. The app then shows more codes. The receiving side says under the small code `One square of the other screen is N camera pixels wide.` With N of 5.0 or more, the font of the sender can be smaller. With N below 3.5, make it larger if codes are lost. Both limits are not confirmed with a real camera |
+| Send faster | A full-screen window and a smaller font on the sending side. The app then shows more codes. The sending side says under the small code `One square of this screen is N camera pixels wide there.`, and the receiving side says the same number about the other screen. With N of 4.2 or more, the font of the sender can be smaller. With N below 3.5, make it larger if codes are lost. A real run read squares of 3.8 pixels without loss. The smallest width that a real camera reads is not known |
 | Send black and white codes only | `qrx --no-colour` |
 | Keep no log file of the session | `qrx --no-log`. Without it, the app writes one file in `~/.qrx/logs` and prints its path at the end |
 | Refuse a set of files over a size | `qrx --max-size 500M`. Without it, there is no limit |
@@ -80,7 +81,7 @@ The app shows a status for each file. `README.md`, section "Link two laptops", e
 |---|---|---|
 | `0` | Finished | Offer `qrx verify` if the original is here |
 | `1` | An error, or a file failed | Read the message and the names below it |
-| `2` | The other side stopped first | Run it again on both sides to continue |
+| `2` | The other side stopped first, or it was not seen for the idle time (10 minutes) | Run it again on both sides to continue |
 | `130` | The user stopped it | Run it again on both sides to continue |
 
 | Exit code of `recv` | Meaning | Next step |

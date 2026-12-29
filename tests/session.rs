@@ -2,7 +2,7 @@ use qrcode::EcLevel;
 use qrx::control::State;
 use qrx::link::{FileStatus, SILENCE, symbol_size_for};
 use qrx::offer::{Offer, Picks, Standing, standing};
-use qrx::protocol::{Code, Kind, classify};
+use qrx::protocol::{Code, Facts, Kind, Sees, Shows, classify};
 use qrx::render::capacity;
 use qrx::session::{Look, Session, Settings};
 use qrx::verify::verify;
@@ -336,7 +336,11 @@ fn kept_packets_of_another_transfer_are_removed_at_the_end_and_other_files_are_n
     room.until("some packets", |room| room.b.receiving().is_some_and(|pane| pane.flow.held > 20));
     let out = room.b_out.path().to_path_buf();
     fs::write(out.join(".qrx-resume-of-mine"), "a text of the user").unwrap();
-    fs::set_permissions(out.join(".qrx-resume-of-mine"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(out.join(".qrx-resume-of-an-older-build"), [0, 3, 0xD2, 1, 2]).unwrap();
+    fs::write(out.join(".qrx-resume-of-qrx-recv"), [0, 3, 0xD1, 1, 2]).unwrap();
+    for name in [".qrx-resume-of-mine", ".qrx-resume-of-an-older-build", ".qrx-resume-of-qrx-recv"] {
+        fs::set_permissions(out.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+    }
     room.a.close();
     room.b.close();
     (room.a, room.b) = (session(8, room.a_out.path(), true), session(9, &out, true));
@@ -344,7 +348,7 @@ fn kept_packets_of_another_transfer_are_removed_at_the_end_and_other_files_are_n
     room.settle();
     let mut names: Vec<String> = fs::read_dir(&out).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
-    assert_eq!(names, [".qrx-resume-of-mine", "e"]);
+    assert_eq!(names, [".qrx-resume-of-mine", ".qrx-resume-of-qrx-recv", "e"], "kept packets of an older two-way build go too");
 }
 
 #[test]
@@ -448,4 +452,23 @@ fn only_one_transfer_leaves_this_side_at_a_time() {
     let new: Picks = standing(&[Standing::New, Standing::Same], Standing::New);
     assert_eq!(new, Picks::from([0]));
     assert!(room.a.can_offer());
+}
+
+#[test]
+fn a_session_passes_its_facts_to_the_other_side_during_a_transfer() {
+    let (_x, root) = folder("d", &[("a", 60_000)]);
+    let mut room = Room::new(true);
+    let from_a = Facts { shows: Shows::of(15.0, 6, 3, 10, 2), sees: Sees::default() };
+    let from_b = Facts { shows: Shows::of(5.0, 1, 1, 10, 0), sees: Sees::of(Some(30.0), Some(4.4), Some(100.0), Some(18.0), Some(3)) };
+    room.a.set_facts(from_a);
+    room.b.set_facts(from_b);
+    assert_eq!((room.a.peer_facts(), room.b.peer_facts()), (None, None));
+    room.a.offer(offer(&root)).unwrap();
+    room.until("some packets", |room| room.b.receiving().is_some_and(|pane| pane.flow.held > 20));
+    assert_eq!((room.a.peer_facts(), room.b.peer_facts()), (Some(from_b), Some(from_a)));
+    assert_eq!(room.a.peer_facts().unwrap().sees.module_px(), Some(4.4), "the sender knows the size of its squares in the other camera");
+    let read_there = room.b.counts().data;
+    assert_eq!(room.a.peer_data_codes_read(), Some(read_there - 1), "the count is one step old: b made its code before it read");
+    room.settle();
+    assert_same(&root, room.b_out.path());
 }

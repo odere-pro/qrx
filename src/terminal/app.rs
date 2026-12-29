@@ -19,16 +19,17 @@ use crate::control::{self, Command, State};
 use crate::decode;
 use crate::eyes::{Eyes, Seen};
 use crate::guide::{self, Prompt, Typed, Wanted};
-use crate::journal::{Gauge, Journal, LAYER_NAMES, modules_of};
+use crate::journal::{Gauge, Journal, LAYER_NAMES, facts_json, modules_of, sees_json};
 use crate::link::{FileStatus, SILENCE, symbol_size_for};
 use crate::log::Mark;
 use crate::offer::Offer;
 use crate::picker::{self, Choice};
+use crate::protocol::{Facts, Shows};
 use crate::progress::{terminal_size, text_width};
 use crate::render::{self, QUIET, QrMatrix};
 use crate::send::{self, TerminalGuard};
 use crate::session::{Pane, Session, Settings, Totals};
-use crate::source::{self, Picture, SourceSpec};
+use crate::source::{self, SourceSpec};
 use crate::tempo::{Change, Phase, Steady, Tempo};
 
 pub const AUTO_VERSION_MAX: u8 = 20;
@@ -49,6 +50,7 @@ pub struct AppOpts {
     pub source: Option<SourceSpec>,
     pub accept_new: bool,
     pub once: bool,
+    pub idle: Option<Duration>,
     pub fps: Option<f64>,
     pub qr_version: Option<u8>,
     pub most_codes: usize,
@@ -159,6 +161,9 @@ struct App<'a> {
     started: Instant,
     settled_at: Option<Instant>,
     leaving_at: Option<Instant>,
+    seen_at: Instant,
+    stop_is_seen: bool,
+    closes_itself: bool,
     quits_now: bool,
     screen: BufWriter<Stdout>,
 }
@@ -248,7 +253,10 @@ pub fn run(opts: &AppOpts) -> Result<AppResult> {
         return Ok(stopped_before_start(opts));
     };
     let mut app = App::new(opts, spec, best)?;
+    source::stop_softly(true);
     let ended = app.live();
+    let ended = if source::stop_is_asked() { Ok(()) } else { ended };
+    source::stop_softly(false);
     app.session.close();
     app.eyes = None;
     let result = ended.map(|()| app.result());
@@ -256,7 +264,8 @@ pub fn run(opts: &AppOpts) -> Result<AppResult> {
         Ok(result) => serde_json::to_value(result).unwrap_or_default(),
         Err(error) => json!({ "error": format!("{error:#}") }),
     };
-    app.keep_journal(app.started.elapsed());
+    app.journal.tell(app.session.log());
+    app.keep_sample(app.started.elapsed());
     app.journal.note(app.started.elapsed(), "end", end);
     result
 }
@@ -283,7 +292,7 @@ impl<'a> App<'a> {
             "qrx": env!("CARGO_PKG_VERSION"),
             "unix": unix_now(),
             "window": [cols, rows],
-            "grid": { "version": best.version, "across": best.across, "down": best.down },
+            "grid": { "version": best.version, "across": best.across, "down": best.down, "seat": best.system.label() },
             "fps": opts.fps,
             "colour": opts.colour,
             "most_codes": opts.most_codes,
@@ -316,6 +325,9 @@ impl<'a> App<'a> {
             started: Instant::now(),
             settled_at: None,
             leaving_at: None,
+            seen_at: Instant::now(),
+            stop_is_seen: false,
+            closes_itself: false,
             quits_now: false,
             screen: BufWriter::with_capacity(1 << 17, io::stdout()),
         })
@@ -328,9 +340,14 @@ impl<'a> App<'a> {
         let mut next_draw = started;
         while !self.quits_now {
             self.look(started)?;
+            if source::stop_is_asked() && !std::mem::replace(&mut self.stop_is_seen, true) {
+                self.session.tell(Mark::Warn, "a stop signal arrived: the app closes");
+                self.closes_itself = true;
+                self.quit();
+            }
+            self.follow_the_transfer(started.elapsed());
             self.take_offer()?;
             self.follow_the_question();
-            self.follow_the_transfer(started.elapsed());
             if let Some(shift) = self.phase.follow(started.elapsed(), self.session.progress(), self.tempo.fps()) {
                 next_code += shift;
             }
@@ -374,7 +391,13 @@ impl<'a> App<'a> {
                     self.gauge.add(started.elapsed(), &reading.sizes, reading.span, reading.size, modules);
                     self.journal.picture(&reading);
                     let is_unclear = reading.codes.is_empty() && reading.sight == decode::Sight::Unreadable;
+                    let before = self.session.counts().data;
                     self.session.read(&reading.codes, is_unclear, started.elapsed())?;
+                    let shown_places = self.session.peer_facts().and_then(|facts| facts.shows.places);
+                    self.gauge.count(self.session.counts().data - before, shown_places, &reading.read);
+                    let sees = self.session.peer_facts().map(|facts| facts.sees).unwrap_or_default();
+                    self.tempo.hear(sees);
+                    self.phase.hear(sees);
                 }
                 Seen::Failed(error) => {
                     self.session.tell(Mark::Bad, "the camera does not work");
@@ -384,7 +407,13 @@ impl<'a> App<'a> {
             }
         }
         self.session.tick(started.elapsed());
+        self.session.set_facts(self.facts(started.elapsed()));
         self.session.work()
+    }
+
+    fn facts(&self, now: Duration) -> Facts {
+        let shows = Shows::of(self.tempo.fps(), self.grid.codes(), self.layers, self.grid.version, self.phase.shifts());
+        Facts { shows, sees: self.gauge.sees(now) }
     }
 
     fn take_offer(&mut self) -> Result<()> {
@@ -427,9 +456,12 @@ impl<'a> App<'a> {
 
     fn keep_journal(&mut self, now: Duration) {
         self.journal.tell(self.session.log());
-        if !self.journal.is_due(now) {
-            return;
+        if self.journal.is_due(now) {
+            self.keep_sample(now);
         }
+    }
+
+    fn keep_sample(&mut self, now: Duration) {
         let (progress, size, sight, link) = (self.session.progress(), self.gauge.size(), self.session.sight(), self.session.counts());
         let flow = |pane: Option<&Pane>| {
             pane.map(|pane| json!({ "bytes": pane.moved_bytes(), "of": pane.wanted_bytes(), "files": pane.flow.files, "of_files": pane.flow.all_files }))
@@ -445,6 +477,7 @@ impl<'a> App<'a> {
             "show": {
                 "version": self.grid.version,
                 "places": self.grid.codes(),
+                "seat": self.grid.system.label(),
                 "colour": self.layers > 1,
                 "fps": self.tempo.fps(),
                 "shifts": self.phase.shifts(),
@@ -466,6 +499,8 @@ impl<'a> App<'a> {
             "sight": { "reads_system": sight.reads_system, "reads_data": sight.reads_data, "is_seen": sight.is_seen },
             "camera": camera,
             "layers": LAYER_NAMES,
+            "sees": sees_json(&self.gauge.sees(now)),
+            "peer": facts_json(self.session.peer_facts(), self.session.peer_data_codes_read()),
         });
         self.journal.note(now, "sample", sample);
     }
@@ -490,12 +525,8 @@ impl<'a> App<'a> {
             system: render::encode_qr(&system, SYSTEM_VERSION, SYSTEM_EC)?,
         };
         if let Some(file) = &self.opts.test_screen {
-            let (data, across, system) = (&codes.data, self.grid.across, &codes.system);
-            let picture = match codes.layers {
-                1 => Picture::Gray(render::on_one_screen(data, across, system, TEST_PX)),
-                _ => Picture::Colour(render::on_one_screen_in_colour(data, across, system, TEST_PX)),
-            };
-            render::write_picture(&picture, file)?;
+            let (across, seat) = (self.grid.across, self.grid.system);
+            render::write_picture(&render::one_screen(&codes.data, codes.layers, across, seat, &codes.system, TEST_PX), file)?;
         }
         self.codes = Some(codes);
         self.codes_changed = true;
@@ -506,12 +537,27 @@ impl<'a> App<'a> {
         if self.opts.once && self.camera.error.is_some() {
             return true;
         }
-        if self.opts.once && self.session.is_settled() && self.building.is_none() {
-            if now - *self.settled_at.get_or_insert(now) >= SETTLE {
+        let limit = if self.opts.once { Some(SETTLE) } else { self.opts.idle };
+        match limit.filter(|_| self.session.is_settled() && self.building.is_none()) {
+            Some(limit) if now - *self.settled_at.get_or_insert(now) >= limit => {
+                if !self.opts.once && !self.session.is_leaving() {
+                    self.session.note(format!("nothing to do for {}: the app closed", board::time_text(limit)));
+                    self.closes_itself = true;
+                }
                 self.session.leave();
             }
-        } else {
-            self.settled_at = None;
+            Some(_) => {}
+            None => self.settled_at = None,
+        }
+        if self.session.sight().reads_system || !self.session.was_linked() {
+            self.seen_at = now;
+        }
+        if let Some(limit) = self.opts.idle.filter(|limit| !self.opts.once && now - self.seen_at >= *limit)
+            && !self.session.is_leaving()
+        {
+            self.session.note(format!("the other side is not seen for {}: the app closed", board::time_text(limit)));
+            self.closes_itself = true;
+            self.session.lose_peer();
         }
         if !self.session.is_leaving() {
             return false;
@@ -520,7 +566,7 @@ impl<'a> App<'a> {
         if self.session.peer_is_gone() {
             return waited >= GOODBYE;
         }
-        self.session.may_leave() || (self.opts.once && waited >= 2 * SILENCE)
+        self.session.may_leave() || ((self.opts.once || self.closes_itself) && waited >= 2 * SILENCE)
     }
 
     fn take(&mut self, event: Event) -> Result<()> {
@@ -533,6 +579,7 @@ impl<'a> App<'a> {
         if key.kind == KeyEventKind::Release {
             return Ok(());
         }
+        (self.settled_at, self.seen_at) = (None, Instant::now());
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.quit();
             return Ok(());
@@ -643,6 +690,7 @@ impl<'a> App<'a> {
             hides_files: self.hides_files,
             rate,
             module_px: self.gauge.size().map(|size| size.module_px),
+            peer_module_px: session.peer_facts().and_then(|facts| facts.sees.module_px()).map(|px| px as f32),
         }
     }
 

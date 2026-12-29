@@ -569,11 +569,27 @@ impl Drop for FfmpegSource {
 static CHILDREN: Mutex<Vec<Weak<Mutex<Child>>>> = Mutex::new(Vec::new());
 static INTERRUPT_HANDLER: Once = Once::new();
 static INTERRUPT_NOTE: Mutex<Option<String>> = Mutex::new(None);
+static STOPS_SOFTLY: AtomicBool = AtomicBool::new(false);
+static STOP_IS_ASKED: AtomicBool = AtomicBool::new(false);
 
 pub fn handle_interrupts() {
     INTERRUPT_HANDLER.call_once(|| {
-        let _ = ctrlc::set_handler(|| interrupt());
+        let _ = ctrlc::set_handler(|| {
+            if STOPS_SOFTLY.load(Ordering::SeqCst) && !STOP_IS_ASKED.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            interrupt()
+        });
     });
+}
+
+pub fn stop_softly(is_on: bool) {
+    STOP_IS_ASKED.store(false, Ordering::SeqCst);
+    STOPS_SOFTLY.store(is_on, Ordering::SeqCst);
+}
+
+pub fn stop_is_asked() -> bool {
+    STOP_IS_ASKED.load(Ordering::SeqCst)
 }
 
 pub fn interrupt() -> ! {

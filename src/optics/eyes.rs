@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::decode::{Reading, read_picture};
+use crate::decode::{Layers, Reading};
 use crate::source::{self, KeepingPicture, SourceSpec};
 
 const CLOSE_LIMIT: Duration = Duration::from_secs(3);
@@ -75,10 +75,11 @@ fn look(spec: &SourceSpec, picture: Option<PathBuf>, sender: &Sender<Seen>, stop
     }
     *stopper.lock().unwrap_or_else(PoisonError::into_inner) = frames.stopper();
     let _ = sender.send(Seen::Opened(frames.label()));
+    let mut layers = Layers::default();
     while !stop.load(Ordering::SeqCst) {
         let Some(picture) = frames.next_picture()? else { anyhow::bail!("{} gives no more pictures", frames.label()) };
         let started = Instant::now();
-        let mut reading = read_picture(&picture);
+        let mut reading = layers.read(&picture);
         reading.millis = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
         if sender.send(Seen::Picture(reading)).is_err() {
             break;

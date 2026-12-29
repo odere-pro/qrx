@@ -3,11 +3,11 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use crate::control::State;
-use crate::fountain::{Assembler, PacketStream, Push};
+use crate::fountain::{self, Assembler, PacketStream, Push};
 use crate::offer::{Answer, List, Picks, expand, ranges};
 use crate::protocol::{
-    self, Code, DATA_OVERHEAD, DataFrame, Kind, MAX_NOTE_BYTES, OTI_LEN, Object, PACKET_ID_LEN, Report, System, Verdict,
-    classify,
+    self, Code, DATA_OVERHEAD, DataFrame, Facts, Kind, MAX_NOTE_BYTES, MAX_OBJECT_BYTES, OTI_LEN, Object, PACKET_ID_LEN, Report,
+    Sees, System, Verdict, classify,
 };
 
 pub const SILENCE: Duration = Duration::from_secs(3);
@@ -148,6 +148,7 @@ pub struct Link {
     did_something: bool,
     keeps_packets: bool,
     fresh: Vec<DataFrame>,
+    facts: Facts,
 }
 
 impl Summary {
@@ -192,7 +193,22 @@ impl Link {
             did_something: false,
             keeps_packets: false,
             fresh: Vec::new(),
+            facts: Facts::default(),
         }
+    }
+
+    pub fn set_facts(&mut self, facts: Facts) {
+        self.facts = facts;
+    }
+
+    pub fn peer_facts(&self) -> Option<Facts> {
+        let system = self.peer.as_ref().filter(|_| self.is_heard()).map(|peer| peer.system)?;
+        let sees = if system.to == self.own { system.facts.sees } else { Sees::default() };
+        Some(Facts { shows: system.facts.shows, sees })
+    }
+
+    pub fn peer_data_codes_read(&self) -> Option<u32> {
+        self.peer.as_ref().filter(|peer| self.is_heard() && peer.system.to == self.own).map(|peer| peer.system.data_codes_read)
     }
 
     pub fn keep_packets(&mut self) {
@@ -678,6 +694,7 @@ impl Link {
             pause_turn: self.pause_turn,
             data_codes_read: self.counts.data,
             report: self.report(),
+            facts: self.facts,
         }
         .encode()
     }
@@ -739,7 +756,7 @@ impl Link {
         let object = self.reading.filter(|object| object.kind == Kind::List && !self.verdicts.contains_key(object))?;
         let open = self.open.iter().rev().find(|open| open.id == object.id)?;
         let (held, needed) = (open.assembler.have() as u32, open.assembler.needed() as u32);
-        let all_bytes = open.oti[..5].iter().fold(0, |sum, &byte| sum << 8 | byte as u64);
+        let all_bytes = fountain::transfer_len(&open.oti);
         Some(Flow { held, needed, bytes: part_of(all_bytes, held, needed), all_bytes, ..Flow::default() })
     }
 
@@ -774,6 +791,9 @@ fn statuses(list: &List, summary: &Summary, answered: bool, current: Option<&Pic
 
 impl Showing {
     fn new(kind: Kind, payload: &[u8], symbol_size: u16) -> Result<Showing> {
+        if payload.len() as u64 > MAX_OBJECT_BYTES {
+            bail!("{} bytes are too many for one object; the limit is {MAX_OBJECT_BYTES}", payload.len());
+        }
         let stream = PacketStream::new(payload, symbol_size)?;
         Ok(Showing { object: Object { id: protocol::transfer_id(payload), kind }, stream, shown: 0, reported: false })
     }
@@ -795,8 +815,8 @@ impl Showing {
 }
 
 pub fn symbol_size_for(code_bytes: usize) -> Result<u16> {
-    match code_bytes.saturating_sub(DATA_OVERHEAD) / 8 * 8 {
+    match code_bytes.saturating_sub(DATA_OVERHEAD) {
         0 => bail!("the code is too small for data"),
-        room => Ok(room.min(u16::MAX as usize & !7) as u16),
+        room => Ok(room.min(u16::MAX as usize) as u16),
     }
 }
