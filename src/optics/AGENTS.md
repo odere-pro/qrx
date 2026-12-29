@@ -23,6 +23,9 @@ All pictures come through one trait, `FrameSource`. The receiver thus runs the s
 | `mod.rs` | The module list of the folder |
 
 - **Colours:** the code is fixed black on white with a quiet zone of `QUIET` modules. The terminal theme has no effect.
+- **Colour codes:** `ansi_lines_in_colour` draws `LAYERS` codes in one place with the fixed colours 16 to 231 of the 256-colour table. `decode::read_picture` reads the gray picture and each colour channel, and gives each code one time. The corner marks are the same in each layer, so they stay black.
+- **Colour pictures:** `Eyes` asks `ffmpeg` for `rgb24`. The one-way commands still ask for gray. `read_pnm` reads `P5` and `P6`.
+- **Blurred colours:** cameras store colour with less detail than brightness. The test camera in `decode.rs` shows that the red and the blue code are lost first, and that a gray reader still gets the green code.
 - **ffmpeg:** one child process gives camera, screen and video pictures. It ignores Ctrl-C while it waits for a permission, so the interrupt handler stops it.
 - **First picture:** a live source has `FIRST_FRAME_TIMEOUT` to give its first picture.
 - **Closing:** `Eyes` stops only its own source once that is open. While it still opens, `Eyes` stops every `ffmpeg` process of the program.

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use crate::board::{self, Asked, Block, Camera, Layout, Line, SYSTEM_VERSION, Scene, Scroll, Step, Tone};
+use crate::board::{self, Asked, Block, Camera, Grid, Layout, Line, Rate, SYSTEM_VERSION, Scene, Scroll, Step, Tone};
 use crate::bundle::{self, printable};
 use crate::checklist::Checklist;
 use crate::control::{self, Command, State};
@@ -26,11 +26,12 @@ use crate::progress::{terminal_size, text_width};
 use crate::render::{self, QUIET, QrMatrix};
 use crate::send::{self, TerminalGuard};
 use crate::session::{Pane, Session, Settings, Totals};
-use crate::source::{self, SourceSpec};
+use crate::source::{self, Picture, SourceSpec};
+use crate::tempo::{Change, Tempo};
 
-pub const DEFAULT_FPS: f64 = 5.0;
-pub const AUTO_VERSION_MAX: u8 = 10;
+pub const AUTO_VERSION_MAX: u8 = 20;
 const AUTO_VERSION_MIN: u8 = 5;
+const COMFORTABLE_VERSION: u8 = 10;
 const DATA_EC: EcLevel = EcLevel::L;
 const SYSTEM_EC: EcLevel = EcLevel::M;
 const LONGEST_WAIT: Duration = Duration::from_millis(20);
@@ -46,8 +47,10 @@ pub struct AppOpts {
     pub source: Option<SourceSpec>,
     pub accept_new: bool,
     pub once: bool,
-    pub fps: f64,
+    pub fps: Option<f64>,
     pub qr_version: Option<u8>,
+    pub most_codes: usize,
+    pub colour: bool,
     pub max_bytes: u64,
     pub picture: Option<PathBuf>,
     pub test_screen: Option<PathBuf>,
@@ -121,7 +124,8 @@ enum Mode {
 }
 
 struct Codes {
-    data: Option<QrMatrix>,
+    data: Vec<QrMatrix>,
+    layers: usize,
     system: QrMatrix,
 }
 
@@ -133,7 +137,10 @@ struct App<'a> {
     eyes: Option<Eyes>,
     mode: Mode,
     building: Option<Receiver<Result<Offer>>>,
-    version: u8,
+    best: Grid,
+    grid: Grid,
+    layers: usize,
+    tempo: Tempo,
     codes: Option<Codes>,
     codes_changed: bool,
     size: (u16, u16),
@@ -163,12 +170,9 @@ fn choose_camera(opts: &AppOpts) -> Result<Option<SourceSpec>> {
     Ok(Some(SourceSpec::Camera(index)))
 }
 
-fn version_that_fits(requested: Option<u8>, cols: usize, rows: usize) -> Option<u8> {
-    let fits = |version: &u8| board::layout(cols, rows, *version).is_some();
-    match requested {
-        Some(version) => Some(version).filter(fits),
-        None => (AUTO_VERSION_MIN..=AUTO_VERSION_MAX).rev().find(fits),
-    }
+fn grid_that_fits(requested: Option<u8>, most_codes: usize, cols: usize, rows: usize) -> Option<Grid> {
+    let versions = requested.map_or(AUTO_VERSION_MIN..=AUTO_VERSION_MAX, |version| version..=version);
+    Grid::best(cols, rows, versions, most_codes)
 }
 
 fn ask_for_room(out: &mut impl Write, version: u8, (cols, rows): (u16, u16)) -> Result<()> {
@@ -183,14 +187,14 @@ fn ask_for_room(out: &mut impl Write, version: u8, (cols, rows): (u16, u16)) -> 
     out.flush().context("cannot draw")
 }
 
-fn wait_for_room(requested: Option<u8>) -> Result<Option<u8>> {
+fn wait_for_room(requested: Option<u8>, most_codes: usize) -> Result<Option<Grid>> {
     let mut out = io::stdout();
     loop {
         let (cols, rows) = terminal_size();
-        if let Some(version) = version_that_fits(requested, cols as usize, rows as usize) {
-            return Ok(Some(version));
+        if let Some(grid) = grid_that_fits(requested, most_codes, cols as usize, rows as usize) {
+            return Ok(Some(grid));
         }
-        ask_for_room(&mut out, requested.unwrap_or(AUTO_VERSION_MAX), (cols, rows))?;
+        ask_for_room(&mut out, requested.unwrap_or(COMFORTABLE_VERSION), (cols, rows))?;
         if control::command(&event::read()?) == Some(Command::Stop) {
             return Ok(None);
         }
@@ -222,7 +226,7 @@ pub fn run(opts: &AppOpts) -> Result<AppResult> {
     if !guide::possible() {
         bail!("qrx needs a terminal to show its codes; run it in a terminal window");
     }
-    send::check_fps(opts.fps)?;
+    opts.fps.map_or(Ok(()), send::check_fps)?;
     bundle::check_writable(&opts.out)?;
     opts.picture.as_deref().map_or(Ok(()), source::check_picture_path)?;
     if !opts.paths.is_empty() {
@@ -230,8 +234,10 @@ pub fn run(opts: &AppOpts) -> Result<AppResult> {
     }
     let Some(spec) = choose_camera(opts)? else { return Ok(stopped_before_start(opts)) };
     let _guard = TerminalGuard::enter()?;
-    let Some(version) = wait_for_room(opts.qr_version)? else { return Ok(stopped_before_start(opts)) };
-    let mut app = App::new(opts, spec, version)?;
+    let Some(best) = wait_for_room(opts.qr_version, opts.most_codes)? else {
+        return Ok(stopped_before_start(opts));
+    };
+    let mut app = App::new(opts, spec, best)?;
     let ended = app.live();
     app.session.close();
     app.eyes = None;
@@ -239,11 +245,11 @@ pub fn run(opts: &AppOpts) -> Result<AppResult> {
 }
 
 impl<'a> App<'a> {
-    fn new(opts: &'a AppOpts, spec: SourceSpec, version: u8) -> Result<App<'a>> {
+    fn new(opts: &'a AppOpts, spec: SourceSpec, best: Grid) -> Result<App<'a>> {
         let session = Session::new(Settings {
             own: rand::random::<u32>().max(1),
             out: opts.out.clone(),
-            symbol_size: symbol_size_for(render::capacity(version, DATA_EC)?)?,
+            symbol_size: symbol_size_for(render::capacity(best.version, DATA_EC)?)?,
             max_bytes: opts.max_bytes,
             accept_new: opts.accept_new,
         });
@@ -255,7 +261,10 @@ impl<'a> App<'a> {
             camera: Camera::default(),
             mode: Mode::Board,
             building: (!opts.paths.is_empty()).then(|| build(opts.paths.clone())),
-            version,
+            best,
+            grid: Grid::one(best.version),
+            layers: 1,
+            tempo: Tempo::new(opts.fps, opts.colour),
             codes: None,
             codes_changed: false,
             size: terminal_size(),
@@ -273,17 +282,17 @@ impl<'a> App<'a> {
     fn live(&mut self) -> Result<()> {
         let started = self.started;
         self.screen.write_all(WHEEL_SENDS_ARROWS)?;
-        let frame_time = Duration::from_secs_f64(1.0 / self.opts.fps);
         let mut next_code = started;
         let mut next_draw = started;
         while !self.quits_now {
             self.look(started)?;
             self.take_offer()?;
             self.follow_the_question();
+            self.follow_the_transfer(started.elapsed());
             let now = Instant::now();
             if now >= next_code && self.layout().is_some() {
                 self.next_codes()?;
-                next_code = (next_code + frame_time).max(now);
+                next_code = (next_code + Duration::from_secs_f64(1.0 / self.tempo.fps())).max(now);
                 next_draw = now;
             }
             if now >= next_draw {
@@ -342,6 +351,29 @@ impl<'a> App<'a> {
         Ok(())
     }
 
+    fn follow_the_transfer(&mut self, now: Duration) {
+        let fills_the_window = self.session.is_sending() && matches!(self.mode, Mode::Board);
+        let grid = if fills_the_window { self.best } else { Grid::one(self.best.version) };
+        let text = match self.tempo.follow(now, self.session.progress()) {
+            Some(Change::Speed { fps, read_percent }) => Some(format!("↑ {read_percent} % of the codes are read, now {fps} pictures/s")),
+            Some(Change::Colour { is_on: false, read_percent }) => {
+                Some(format!("↑ {read_percent} % of the colour codes are read, now black and white"))
+            }
+            Some(Change::Colour { is_on: true, .. }) | None => None,
+        };
+        text.into_iter().for_each(|text| self.session.tell(Mark::Info, text));
+        let layers = if fills_the_window && self.tempo.is_in_colour() { render::LAYERS } else { 1 };
+        if (grid, layers) != (self.grid, self.layers) {
+            (self.grid, self.layers) = (grid, layers);
+            self.codes = None;
+            self.drawn.clear();
+            if grid.codes() * layers > 1 {
+                let (codes, bytes) = (board::codes_text(grid.codes(), layers > 1), send::human_bytes((grid.bytes() * layers) as u64));
+                self.session.tell(Mark::Info, format!("↑ {codes} on the screen, {bytes} in each picture"));
+            }
+        }
+    }
+
     fn follow_the_question(&mut self) {
         match (self.session.asking(), &self.mode) {
             (Some(asking), Mode::Board) => {
@@ -354,13 +386,19 @@ impl<'a> App<'a> {
     }
 
     fn next_codes(&mut self) -> Result<()> {
-        let (data, system) = self.session.codes();
+        let (data, system) = self.session.many_codes(self.grid.codes() * self.layers);
         let codes = Codes {
-            data: data.map(|data| render::encode_qr(&data, self.version, DATA_EC)).transpose()?,
+            layers: if data.len() == self.grid.codes() * self.layers { self.layers } else { 1 },
+            data: data.iter().map(|data| render::encode_qr(data, self.grid.version, DATA_EC)).collect::<Result<_>>()?,
             system: render::encode_qr(&system, SYSTEM_VERSION, SYSTEM_EC)?,
         };
         if let Some(file) = &self.opts.test_screen {
-            render::write_picture(&render::side_by_side(codes.data.as_ref(), &codes.system, TEST_PX), file)?;
+            let (data, across, system) = (&codes.data, self.grid.across, &codes.system);
+            let picture = match codes.layers {
+                1 => Picture::Gray(render::on_one_screen(data, across, system, TEST_PX)),
+                _ => Picture::Colour(render::on_one_screen_in_colour(data, across, system, TEST_PX)),
+            };
+            render::write_picture(&picture, file)?;
         }
         self.codes = Some(codes);
         self.codes_changed = true;
@@ -392,6 +430,7 @@ impl<'a> App<'a> {
         if let Event::Resize(cols, rows) = event {
             self.size = (cols, rows);
             self.drawn.clear();
+            self.fit();
         }
         let Event::Key(key) = &event else { return Ok(()) };
         if key.kind == KeyEventKind::Release {
@@ -472,8 +511,14 @@ impl<'a> App<'a> {
         self.mode = Mode::Board;
     }
 
+    fn fit(&mut self) {
+        let version = self.best.version;
+        let (cols, rows) = (self.size.0 as usize, self.size.1 as usize);
+        self.best = Grid::best(cols, rows, version..=version, self.opts.most_codes).unwrap_or(Grid::one(version));
+    }
+
     fn layout(&self) -> Option<Layout> {
-        board::layout(self.size.0 as usize, self.size.1 as usize, self.version)
+        board::layout(self.size.0 as usize, self.size.1 as usize, self.grid)
     }
 
     fn scene(&self, now: Instant) -> Scene<'_> {
@@ -484,7 +529,23 @@ impl<'a> App<'a> {
         };
         let tip = self.building.is_some().then_some("Reading the files to send.");
         let (session, camera, scroll) = (&self.session, &self.camera, self.scroll);
-        Scene { session, camera, asked, tip, speed: session.speed(), elapsed: now - self.started, scroll, hides_files: self.hides_files }
+        let rate = session.progress().map(|_| Rate {
+            fps: self.tempo.fps(),
+            codes: self.grid.codes(),
+            is_in_colour: self.layers > 1,
+            read_percent: self.tempo.read_percent(),
+        });
+        Scene {
+            session,
+            camera,
+            asked,
+            tip,
+            speed: session.speed(),
+            elapsed: now - self.started,
+            scroll,
+            hides_files: self.hides_files,
+            rate,
+        }
     }
 
     fn scroll(&mut self, step: Step) {
@@ -496,7 +557,7 @@ impl<'a> App<'a> {
     fn draw(&mut self, now: Instant) -> Result<()> {
         let Some(layout) = self.layout() else {
             self.drawn.clear();
-            return ask_for_room(&mut self.screen, self.version, self.size);
+            return ask_for_room(&mut self.screen, self.grid.version, self.size);
         };
         let blocks = board::blocks(&self.scene(now), &layout);
         let is_new = self.drawn.is_empty();
@@ -505,9 +566,15 @@ impl<'a> App<'a> {
             queue!(self.screen, Clear(ClearType::All))?;
         }
         if let Some(codes) = self.codes.as_ref().filter(|_| is_new || self.codes_changed) {
-            for (code, x) in [(codes.data.as_ref(), 0), (Some(&codes.system), layout.system.0)] {
-                for (row, line) in code.map(|code| render::ansi_lines(code, QUIET)).unwrap_or_default().iter().enumerate() {
-                    queue!(self.screen, MoveTo(x as u16, (layout.system.1 + row) as u16))?;
+            let places = (0..self.grid.codes()).map(|index| self.grid.place(index)).map(|(x, y)| (layout.data.0 + x, layout.data.1 + y));
+            let system = [(std::slice::from_ref(&codes.system), layout.system)];
+            for (code, (x, y)) in codes.data.chunks(codes.layers).zip(places).chain(system) {
+                let lines = match code {
+                    [code] => render::ansi_lines(code, QUIET),
+                    layers => render::ansi_lines_in_colour(layers, QUIET),
+                };
+                for (row, line) in lines.iter().enumerate() {
+                    queue!(self.screen, MoveTo(x as u16, (y + row) as u16))?;
                     self.screen.write_all(line.as_bytes())?;
                 }
             }

@@ -1,7 +1,8 @@
-use image::GrayImage;
+use image::{GrayImage, imageops};
 use zxingcpp::{BarcodeFormat, ImageFormat, ImageView};
 
 use crate::protocol::{Frame, FrameError};
+use crate::source::Picture;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Sight {
@@ -76,16 +77,94 @@ impl QrDecoder for ZxingDecoder {
     }
 }
 
+pub fn read_picture(picture: &Picture) -> Reading {
+    let image = match picture {
+        Picture::Gray(image) => return ZxingDecoder.read(image),
+        Picture::Colour(image) => image,
+    };
+    let (width, height) = image.dimensions();
+    let channel = |index: usize| {
+        let pixels = image.as_raw().iter().skip(index).step_by(3).copied().collect();
+        GrayImage::from_raw(width, height, pixels).map_or_else(Reading::default, |plane| ZxingDecoder.read(&plane))
+    };
+    let readings = std::thread::scope(|scope| {
+        let channels = [0, 1, 2].map(|index| scope.spawn(move || channel(index)));
+        let gray = ZxingDecoder.read(&imageops::grayscale(image));
+        let mut readings = vec![gray];
+        readings.extend(channels.into_iter().filter_map(|thread| thread.join().ok()));
+        readings
+    });
+    let mut all = Reading::default();
+    for reading in readings {
+        all.sight = all.sight.max(reading.sight);
+        for code in reading.codes {
+            if !all.codes.contains(&code) {
+                all.codes.push(code);
+            }
+        }
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{QUIET, capacity, encode_qr, side_by_side, to_image};
-    use image::{Luma, imageops};
+    use crate::board::Grid;
+    use crate::render::{LAYERS, QUIET, capacity, encode_qr, on_one_screen, on_one_screen_in_colour, to_image};
+    use image::{Luma, Rgb, RgbImage};
     use qrcode::EcLevel;
 
     fn decode_one(image: &GrayImage) -> Option<Vec<u8>> {
         let mut found = ZxingDecoder.decode(image);
         (found.len() == 1).then(|| found.remove(0))
+    }
+
+    fn colour_camera(screen: &RgbImage, mix: f32, chroma_blur: f32) -> RgbImage {
+        let scale = (0.9 * 1920.0 / screen.width() as f64).min(0.9 * 1080.0 / screen.height() as f64);
+        let (width, height) = ((screen.width() as f64 * scale) as u32, (screen.height() as f64 * scale) as u32);
+        let shown = imageops::resize(screen, width, height, imageops::FilterType::Triangle);
+        let mut view = RgbImage::from_pixel(1920, 1080, Rgb([40; 3]));
+        imageops::replace(&mut view, &shown, ((1920 - width) / 2).into(), ((1080 - height) / 2).into());
+        let plane = |weights: [f32; 3], zero: f32| {
+            GrayImage::from_fn(1920, 1080, |x, y| {
+                let seen = view.get_pixel(x, y).0.map(f32::from);
+                let mixed = [0, 1, 2].map(|at| (1.0 - 2.0 * mix) * seen[at] + mix * (seen[(at + 1) % 3] + seen[(at + 2) % 3]));
+                Luma([(zero + mixed.iter().zip(weights).map(|(level, weight)| level * weight).sum::<f32>()).clamp(0.0, 255.0) as u8])
+            })
+        };
+        let coarse = |plane: GrayImage| {
+            let half = imageops::blur(&imageops::resize(&plane, 960, 540, imageops::FilterType::Triangle), chroma_blur);
+            imageops::resize(&half, 1920, 1080, imageops::FilterType::Triangle)
+        };
+        let luma = imageops::blur(&plane([0.299, 0.587, 0.114], 0.0), 1.2);
+        let blue = coarse(plane([-0.168_736, -0.331_264, 0.5], 128.0));
+        let red = coarse(plane([0.5, -0.418_688, -0.081_312], 128.0));
+        RgbImage::from_fn(1920, 1080, |x, y| {
+            let level = |plane: &GrayImage| f32::from(plane.get_pixel(x, y).0[0]);
+            let (luma, blue, red) = (level(&luma), level(&blue) - 128.0, level(&red) - 128.0);
+            let noise = ((x * 7919 + y * 104_729) % 13) as f32 - 6.0;
+            Rgb([luma + 1.402 * red + noise, luma - 0.344_136 * blue - 0.714_136 * red - noise, luma + 1.772 * blue + noise].map(|level| level.clamp(0.0, 255.0) as u8))
+        })
+    }
+
+    #[test]
+    fn a_full_screen_of_colour_codes_is_read_through_a_colour_camera() {
+        let grid = Grid::best(240, 66, 5..=20, 16).unwrap();
+        assert_eq!((grid.version, grid.codes()), (19, 2));
+        let payload = |seed: usize| (0..capacity(19, EcLevel::L).unwrap()).map(|at| (at * 31 + seed * 97 + at * at % 251) as u8).collect::<Vec<u8>>();
+        let data: Vec<Vec<u8>> = (0..grid.codes() * LAYERS).map(payload).collect();
+        let codes: Vec<_> = data.iter().map(|data| encode_qr(data, 19, EcLevel::L).unwrap()).collect();
+        let system = encode_qr(b"system", 5, EcLevel::M).unwrap();
+        let screen = on_one_screen_in_colour(&codes, grid.across, &system, 6);
+        let read = |picture: Picture| {
+            let found = read_picture(&picture).codes;
+            (data.iter().filter(|data| found.contains(data)).count(), found.contains(&b"system".to_vec()), found.len())
+        };
+        assert_eq!(read(Picture::Colour(screen.clone())), (6, true, 7), "each code is counted one time");
+        assert_eq!(read(Picture::Colour(colour_camera(&screen, 0.1, 1.0))), (6, true, 7));
+        assert_eq!(read(Picture::Gray(imageops::grayscale(&screen))), (2, true, 3), "a reader without colour still gets the green layer");
+        let (layers, small, _) = read(Picture::Colour(colour_camera(&screen, 0.15, 2.0)));
+        assert!(layers < 6 && small, "a camera that blurs the colours loses layers, {layers} are read, but it keeps the link");
     }
 
     #[test]
@@ -102,7 +181,7 @@ mod tests {
         let large = bytes(capacity(10, EcLevel::L).unwrap(), 1);
         let small = bytes(capacity(5, EcLevel::M).unwrap(), 900);
         let codes = [encode_qr(&large, 10, EcLevel::L).unwrap(), encode_qr(&small, 5, EcLevel::M).unwrap()];
-        let screen = side_by_side(Some(&codes[0]), &codes[1], 4);
+        let screen = on_one_screen(&codes[..1], 1, &codes[1], 4);
         for percent in [100, 125, 145, 160] {
             let high = screen.height() * percent / 100;
             let stretched = imageops::resize(&screen, screen.width(), high, imageops::FilterType::Triangle);

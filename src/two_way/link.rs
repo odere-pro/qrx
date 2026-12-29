@@ -64,6 +64,13 @@ pub struct Flow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub object: Object,
+    pub shown: u32,
+    pub held: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStatus {
     Offered,
     Waiting,
@@ -676,21 +683,28 @@ impl Link {
     }
 
     pub fn data_code(&mut self) -> Option<Vec<u8>> {
+        self.data_codes(1).pop()
+    }
+
+    pub fn data_codes(&mut self, most: usize) -> Vec<Vec<u8>> {
         if self.paused || self.leaving.is_some() {
-            return None;
+            return Vec::new();
         }
         let ready = self.sight().is_seen;
         let showing = [&mut self.answer, &mut self.object].into_iter().flatten().next().filter(|_| ready);
-        let frame = match showing {
-            Some(showing) => showing.next_frame(self.own),
-            None => DataFrame {
-                from: self.own,
-                object: Object { id: 0, kind: Kind::Probe },
-                oti: [0; OTI_LEN],
-                packet: vec![0xA5; PACKET_ID_LEN + self.symbol_size as usize],
-            },
-        };
-        Some(frame.encode())
+        match showing {
+            Some(showing) => (0..most).map(|_| showing.next_frame(self.own).encode()).collect(),
+            None => vec![self.idle_frame().encode()],
+        }
+    }
+
+    fn idle_frame(&self) -> DataFrame {
+        DataFrame {
+            from: self.own,
+            object: Object { id: 0, kind: Kind::Probe },
+            oti: [0; OTI_LEN],
+            packet: vec![0xA5; PACKET_ID_LEN + self.symbol_size as usize],
+        }
     }
 
     pub fn sending(&self) -> Option<Flow> {
@@ -705,6 +719,12 @@ impl Link {
             bytes: outgoing.list.bytes(&outgoing.summary.saved),
             all_bytes: outgoing.list.bytes(&outgoing.asked),
         })
+    }
+
+    pub fn progress(&self) -> Option<Progress> {
+        let showing = self.object.as_ref().filter(|_| self.answer.is_none() && !self.paused && self.sight().is_seen)?;
+        let report = self.peer.as_ref()?.system.report.filter(|report| report.object == showing.object);
+        Some(Progress { object: showing.object, shown: showing.shown, held: report.map_or(0, |report| report.held) })
     }
 
     pub fn list_out(&self) -> Option<Flow> {

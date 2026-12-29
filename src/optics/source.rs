@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use image::GrayImage;
+use image::{GrayImage, RgbImage, imageops};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -59,8 +59,41 @@ impl std::fmt::Display for SourceSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Picture {
+    Gray(GrayImage),
+    Colour(RgbImage),
+}
+
+impl Picture {
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Picture::Gray(image) => image.dimensions(),
+            Picture::Colour(image) => image.dimensions(),
+        }
+    }
+
+    pub fn into_gray(self) -> GrayImage {
+        match self {
+            Picture::Gray(image) => image,
+            Picture::Colour(image) => imageops::grayscale(&image),
+        }
+    }
+
+    fn save(&self, path: &Path) -> image::ImageResult<()> {
+        match self {
+            Picture::Gray(image) => image.save(path),
+            Picture::Colour(image) => image.save(path),
+        }
+    }
+}
+
 pub trait FrameSource: Send {
     fn next_frame(&mut self) -> Result<Option<GrayImage>>;
+
+    fn next_picture(&mut self) -> Result<Option<Picture>> {
+        Ok(self.next_frame()?.map(Picture::Gray))
+    }
     fn label(&self) -> String;
     fn is_live(&self) -> bool;
 
@@ -96,12 +129,16 @@ pub fn check_picture_path(path: &Path) -> Result<()> {
 
 impl FrameSource for KeepingPicture {
     fn next_frame(&mut self) -> Result<Option<GrayImage>> {
-        let frame = self.inner.next_frame()?;
-        if let Some(image) = frame.as_ref().filter(|_| self.saved.is_none_or(|at| at.elapsed() >= PICTURE_EVERY)) {
+        Ok(self.next_picture()?.map(Picture::into_gray))
+    }
+
+    fn next_picture(&mut self) -> Result<Option<Picture>> {
+        let picture = self.inner.next_picture()?;
+        if let Some(image) = picture.as_ref().filter(|_| self.saved.is_none_or(|at| at.elapsed() >= PICTURE_EVERY)) {
             image.save(&self.path).with_context(|| format!("cannot write {}", self.path.display()))?;
             self.saved = Some(Instant::now());
         }
-        Ok(frame)
+        Ok(picture)
     }
 
     fn label(&self) -> String {
@@ -137,7 +174,7 @@ fn first_that_opens<T>(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no camera to open")))
 }
 
-fn open_iphone(deadline: Option<Instant>, say: &dyn Fn(&str)) -> Result<FfmpegSource> {
+fn open_iphone(deadline: Option<Instant>, say: &dyn Fn(&str), colour: bool) -> Result<FfmpegSource> {
     let listing = camera::list()?;
     let cameras = camera::find_iphones(&listing);
     if cameras.is_empty() {
@@ -151,17 +188,25 @@ fn open_iphone(deadline: Option<Instant>, say: &dyn Fn(&str)) -> Result<FfmpegSo
         if deadline.is_some_and(|at| Instant::now() >= at) {
             bail!("no time left to open camera {index}");
         }
-        FfmpegSource::camera(index, deadline)
+        FfmpegSource::camera(index, deadline, colour)
     })
 }
 
 pub fn open(spec: &SourceSpec, deadline: Option<Instant>, say: &dyn Fn(&str)) -> Result<Box<dyn FrameSource>> {
+    open_as(spec, deadline, say, false)
+}
+
+pub fn open_in_colour(spec: &SourceSpec, deadline: Option<Instant>, say: &dyn Fn(&str)) -> Result<Box<dyn FrameSource>> {
+    open_as(spec, deadline, say, true)
+}
+
+fn open_as(spec: &SourceSpec, deadline: Option<Instant>, say: &dyn Fn(&str), colour: bool) -> Result<Box<dyn FrameSource>> {
     Ok(match spec {
         SourceSpec::Images(dir) => Box::new(ImageDirSource::open(dir)?),
         SourceSpec::Video(file) => Box::new(FfmpegSource::video(file)?),
         SourceSpec::Watch(file) => Box::new(WatchedFile::new(file)),
-        SourceSpec::Camera(index) => Box::new(FfmpegSource::camera(*index, deadline)?),
-        SourceSpec::Iphone => Box::new(open_iphone(deadline, say)?),
+        SourceSpec::Camera(index) => Box::new(FfmpegSource::camera(*index, deadline, colour)?),
+        SourceSpec::Iphone => Box::new(open_iphone(deadline, say, colour)?),
     })
 }
 
@@ -252,20 +297,26 @@ impl WatchedFile {
         WatchedFile { file: file.to_path_buf(), last: None, stopped: Arc::default() }
     }
 
-    fn read_if_new(&mut self) -> Result<Option<GrayImage>> {
-        let Ok(file) = File::open(&self.file) else { return Ok(None) };
+    fn read_if_new(&mut self) -> Result<Option<Picture>> {
+        let Ok(file) = File::open(&self.file) else {
+            return Ok(None);
+        };
         let meta = file.metadata()?;
         let now = (meta.ino(), meta.modified()?);
         if self.last == Some(now) {
             return Ok(None);
         }
         self.last = Some(now);
-        read_pgm(&mut BufReader::new(file))
+        read_pnm(&mut BufReader::new(file))
     }
 }
 
 impl FrameSource for WatchedFile {
     fn next_frame(&mut self) -> Result<Option<GrayImage>> {
+        Ok(self.next_picture()?.map(Picture::into_gray))
+    }
+
+    fn next_picture(&mut self) -> Result<Option<Picture>> {
         while !self.stopped.load(Ordering::SeqCst) {
             if let Some(picture) = self.read_if_new()? {
                 return Ok(Some(picture));
@@ -294,7 +345,7 @@ pub struct FfmpegSource {
     reader: BufReader<ChildStdout>,
     label: String,
     live: bool,
-    pending: Option<GrayImage>,
+    pending: Option<Picture>,
     frames_read: u64,
     errors: Arc<Mutex<String>>,
 }
@@ -315,12 +366,13 @@ fn installed_passthrough_flag() -> &'static str {
 }
 
 impl FfmpegSource {
-    fn spawn(input_args: &[String], label: String, live: bool) -> Result<Self> {
+    fn spawn(input_args: &[String], label: String, live: bool, colour: bool) -> Result<Self> {
+        let (codec, pixels) = if colour { ("ppm", "rgb24") } else { ("pgm", "gray") };
         let mut child = Command::new("ffmpeg")
             .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
             .args(input_args)
             .args([installed_passthrough_flag(), "passthrough"])
-            .args(["-f", "image2pipe", "-c:v", "pgm", "-pix_fmt", "gray", "-"])
+            .args(["-f", "image2pipe", "-c:v", codec, "-pix_fmt", pixels, "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -372,7 +424,7 @@ impl FfmpegSource {
             bail!("video file {} not found", file.display());
         }
         let args = vec!["-i".to_string(), file.to_string_lossy().into_owned()];
-        Self::spawn(&args, format!("video:{}", file.display()), false)
+        Self::spawn(&args, format!("video:{}", file.display()), false, false)
     }
 
     fn camera_args(index: u32, size: Option<&str>, fps: Option<&str>) -> Result<Vec<String>> {
@@ -419,7 +471,7 @@ impl FfmpegSource {
                 }
             })
         };
-        let result = read_pgm(&mut self.reader);
+        let result = read_pnm(&mut self.reader);
         finished.store(true, Ordering::SeqCst);
         let _ = watchdog.join();
         if timed_out.load(Ordering::SeqCst) {
@@ -432,22 +484,17 @@ impl FfmpegSource {
         }
     }
 
-    pub fn camera(index: u32, deadline: Option<Instant>) -> Result<Self> {
-        let modes = [
-            (Some("1920x1080"), Some("30")),
-            (Some("1280x720"), Some("30")),
-            (None, Some("30")),
-            (None, None),
-        ];
+    pub fn camera(index: u32, deadline: Option<Instant>, colour: bool) -> Result<Self> {
+        let modes = [(Some("1920x1080"), Some("30")), (Some("1280x720"), Some("30")), (None, Some("30")), (None, None)];
         let mut last_error = String::new();
         for (size, fps) in modes {
             let args = Self::camera_args(index, size, fps)?;
-            let mut source = Self::spawn(&args, format!("camera:{index}"), true)?;
+            let mut source = Self::spawn(&args, format!("camera:{index}"), true, colour)?;
             let left = deadline.map(|at| at.saturating_duration_since(Instant::now()));
             let timeout = left.map_or(FIRST_FRAME_TIMEOUT, |left| left.min(FIRST_FRAME_TIMEOUT));
             match source.first_frame(timeout) {
                 FirstFrame::Got(frame) => {
-                    source.label = format!("camera:{index} ({}x{})", frame.width(), frame.height());
+                    source.label = format!("camera:{index} ({}x{})", frame.size().0, frame.size().1);
                     source.pending = Some(frame);
                     return Ok(source);
                 }
@@ -472,11 +519,15 @@ impl FfmpegSource {
 
 impl FrameSource for FfmpegSource {
     fn next_frame(&mut self) -> Result<Option<GrayImage>> {
+        Ok(self.next_picture()?.map(Picture::into_gray))
+    }
+
+    fn next_picture(&mut self) -> Result<Option<Picture>> {
         if let Some(frame) = self.pending.take() {
             self.frames_read += 1;
             return Ok(Some(frame));
         }
-        match read_pgm(&mut self.reader)? {
+        match read_pnm(&mut self.reader)? {
             Some(frame) => {
                 self.frames_read += 1;
                 Ok(Some(frame))
@@ -563,7 +614,7 @@ pub fn stop_all() {
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum FirstFrame {
-    Got(GrayImage),
+    Got(Picture),
     Ended,
     TimedOut,
     Failed(anyhow::Error),
@@ -606,14 +657,24 @@ fn read_pgm_number(reader: &mut impl BufRead) -> Result<usize> {
 }
 
 pub fn read_pgm(reader: &mut impl BufRead) -> Result<Option<GrayImage>> {
+    match read_pnm(reader)? {
+        Some(Picture::Colour(_)) => bail!("frame stream is not PGM"),
+        Some(Picture::Gray(image)) => Ok(Some(image)),
+        None => Ok(None),
+    }
+}
+
+pub fn read_pnm(reader: &mut impl BufRead) -> Result<Option<Picture>> {
     if reader.fill_buf().context("cannot read frame stream")?.is_empty() {
         return Ok(None);
     }
     let mut magic = [0u8; 2];
     reader.read_exact(&mut magic).context("truncated frame stream")?;
-    if &magic != b"P5" {
-        bail!("frame stream is not PGM");
-    }
+    let channels = match &magic {
+        b"P5" => 1,
+        b"P6" => 3,
+        _ => bail!("frame stream is not PGM"),
+    };
     let width = read_pgm_number(reader)?;
     let height = read_pgm_number(reader)?;
     let max = read_pgm_number(reader)?;
@@ -623,9 +684,13 @@ pub fn read_pgm(reader: &mut impl BufRead) -> Result<Option<GrayImage>> {
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         bail!("unreasonable frame size {width}x{height}");
     }
-    let mut pixels = vec![0u8; width * height];
+    let mut pixels = vec![0u8; width * height * channels];
     reader.read_exact(&mut pixels).context("truncated frame")?;
-    Ok(GrayImage::from_raw(width as u32, height as u32, pixels))
+    let (width, height) = (width as u32, height as u32);
+    Ok(match channels {
+        1 => GrayImage::from_raw(width, height, pixels).map(Picture::Gray),
+        _ => RgbImage::from_raw(width, height, pixels).map(Picture::Colour),
+    })
 }
 
 pub mod camera {
@@ -718,12 +783,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let fifo = dir.path().join("never");
         let made = Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false);
-        let args: Vec<String> =
-            ["-f", "rawvideo", "-pixel_format", "gray", "-video_size", "4x4", "-i", fifo.to_str().unwrap()]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-        let Ok(mut source) = FfmpegSource::spawn(&args, "test".to_string(), true) else {
+        let args: Vec<String> = ["-f", "rawvideo", "-pixel_format", "gray", "-video_size", "4x4", "-i", fifo.to_str().unwrap()]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let Ok(mut source) = FfmpegSource::spawn(&args, "test".to_string(), true, false) else {
             eprintln!("SKIPPED capture_that_never_starts_times_out: ffmpeg not installed");
             return;
         };
@@ -738,14 +802,13 @@ mod tests {
 
     #[test]
     fn first_frame_arrives_before_the_timeout() {
-        let args: Vec<String> =
-            ["-f", "lavfi", "-i", "color=c=gray:s=32x24:r=10"].iter().map(|s| s.to_string()).collect();
-        let Ok(mut source) = FfmpegSource::spawn(&args, "test".to_string(), true) else {
+        let args: Vec<String> = ["-f", "lavfi", "-i", "color=c=gray:s=32x24:r=10"].iter().map(|s| s.to_string()).collect();
+        let Ok(mut source) = FfmpegSource::spawn(&args, "test".to_string(), true, false) else {
             eprintln!("SKIPPED first_frame_arrives_before_the_timeout: ffmpeg not installed");
             return;
         };
         match source.first_frame(Duration::from_secs(20)) {
-            FirstFrame::Got(frame) => assert_eq!((frame.width(), frame.height()), (32, 24)),
+            FirstFrame::Got(frame) => assert_eq!(frame.size(), (32, 24)),
             _ => panic!("expected a frame from the test source"),
         }
         assert!(source.next_frame().unwrap().is_some());
@@ -809,6 +872,17 @@ mod tests {
         let second = read_pgm(&mut reader).unwrap().unwrap();
         assert_eq!(second.as_raw(), b"\n ");
         assert!(read_pgm(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_colour_picture_keeps_its_three_channels() {
+        let mut reader = Cursor::new(b"P6\n2 1\n255\n\xff\x00\x00\x00\x00\xff".to_vec());
+        let Some(Picture::Colour(picture)) = read_pnm(&mut reader).unwrap() else { panic!("not a colour picture") };
+        assert_eq!((picture.get_pixel(0, 0).0, picture.get_pixel(1, 0).0), ([255, 0, 0], [0, 0, 255]));
+        assert!(read_pnm(&mut reader).unwrap().is_none());
+        let gray = Picture::Colour(picture).into_gray();
+        assert!(gray.get_pixel(0, 0).0[0] > gray.get_pixel(1, 0).0[0], "red is lighter than blue");
+        assert!(read_pnm(&mut Cursor::new(b"P6\n2 1\n255\n\xff\x00".to_vec())).is_err());
     }
 
     #[test]
@@ -901,7 +975,7 @@ mod tests {
     fn deep_colour_and_odd_timing_come_through_as_plain_pictures() {
         let input = "testsrc=s=32x24:r=30:d=0.5,format=yuv420p10le,settb=1/1000000,setpts=N*33333";
         let args: Vec<String> = ["-f", "lavfi", "-i", input].iter().map(|s| s.to_string()).collect();
-        let Ok(mut source) = FfmpegSource::spawn(&args, "test".to_string(), false) else {
+        let Ok(mut source) = FfmpegSource::spawn(&args, "test".to_string(), false, true) else {
             eprintln!("SKIPPED deep_colour_and_odd_timing_come_through_as_plain_pictures: ffmpeg not installed");
             return;
         };

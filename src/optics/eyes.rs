@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::decode::{QrDecoder, Reading, ZxingDecoder};
+use crate::decode::{Reading, read_picture};
 use crate::source::{self, KeepingPicture, SourceSpec};
 
 const CLOSE_LIMIT: Duration = Duration::from_secs(3);
@@ -68,22 +68,16 @@ impl Drop for Eyes {
     }
 }
 
-fn look(
-    spec: &SourceSpec,
-    picture: Option<PathBuf>,
-    sender: &Sender<Seen>,
-    stop: &AtomicBool,
-    stopper: &Stopper,
-) -> anyhow::Result<()> {
-    let mut frames = source::open(spec, None, &|_| {})?;
+fn look(spec: &SourceSpec, picture: Option<PathBuf>, sender: &Sender<Seen>, stop: &AtomicBool, stopper: &Stopper) -> anyhow::Result<()> {
+    let mut frames = source::open_in_colour(spec, None, &|_| {})?;
     if let Some(path) = picture {
         frames = Box::new(KeepingPicture::new(frames, &path));
     }
     *stopper.lock().unwrap_or_else(PoisonError::into_inner) = frames.stopper();
     let _ = sender.send(Seen::Opened(frames.label()));
     while !stop.load(Ordering::SeqCst) {
-        let Some(image) = frames.next_frame()? else { anyhow::bail!("{} gives no more pictures", frames.label()) };
-        if sender.send(Seen::Picture(ZxingDecoder.read(&image))).is_err() {
+        let Some(picture) = frames.next_picture()? else { anyhow::bail!("{} gives no more pictures", frames.label()) };
+        if sender.send(Seen::Picture(read_picture(&picture))).is_err() {
             break;
         }
     }
@@ -93,7 +87,8 @@ fn look(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{encode_qr, side_by_side, write_picture};
+    use crate::render::{encode_qr, on_one_screen_in_colour, write_picture};
+    use crate::source::Picture;
     use qrcode::EcLevel;
 
     #[test]
@@ -103,14 +98,15 @@ mod tests {
         let eyes = Eyes::open(SourceSpec::Watch(file.clone()), None);
         let mut found = Vec::new();
         for text in ["first", "second"] {
-            let (large, small) = (encode_qr(text.as_bytes(), 10, EcLevel::L), encode_qr(b"small", 5, EcLevel::M));
-            write_picture(&side_by_side(Some(&large.unwrap()), &small.unwrap(), 4), &file).unwrap();
+            let layers = ["red", "green", "blue"].map(|layer| encode_qr(format!("{text} {layer}").as_bytes(), 10, EcLevel::L).unwrap());
+            let small = encode_qr(b"small", 5, EcLevel::M).unwrap();
+            write_picture(&Picture::Colour(on_one_screen_in_colour(&layers, 1, &small, 4)), &file).unwrap();
             let started = Instant::now();
-            while !found.iter().any(|code: &Vec<u8>| code == text.as_bytes()) {
+            while !found.iter().any(|code: &Vec<u8>| *code == format!("{text} blue").into_bytes()) {
                 assert!(started.elapsed() < Duration::from_secs(10), "{text} was not read");
                 for seen in eyes.news() {
                     if let Seen::Picture(reading) = seen {
-                        assert_eq!(reading.codes.len(), 2);
+                        assert_eq!(reading.codes.len(), 4, "three colour layers and the small code");
                         found.extend(reading.codes);
                     }
                 }

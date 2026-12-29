@@ -8,7 +8,7 @@ receiver:  camera / images / video -> QR decode -> RaptorQ -> SHA-256 check -> u
 ```
 
 > [!note]
-> The tests use stored frames and a simulated camera. Two laptops linked through their cameras on 2026-12-29. No file transfer through a real camera is confirmed yet. [docs/live-test.md](docs/live-test.md#two-laptops-linked) has the first check.
+> The tests use stored frames and a simulated camera. A transfer between two laptops ran through their cameras on 2026-12-29 at 1.2 KB/s. No complete transfer is compared with `verify` yet. [docs/live-test.md](docs/live-test.md#two-laptops-linked) has the first check.
 
 ## Speed
 
@@ -68,7 +68,7 @@ Put the laptops face to face, so that each camera sees the other screen. Run the
 qrx
 ```
 
-Each screen shows two codes. The large **data code** carries the file list, the choice and the files. The small **system code** carries the state, the progress, the missing packets, a pause and a stop. No file is sent before both sides read each other.
+Each screen shows a small code on the left and a large code beside it. While a side sends, it fills its window with more large codes, each with three codes in red, green and blue. A large **data code** carries the file list, the choice and the files. The small **system code** carries the state, the progress, the missing packets, a pause and a stop. No file is sent before both sides read each other.
 
 1. Wait for `● connected` in the bar at the bottom.
 2. Press `s` on one side. Type the paths, or drag the files into the window. Tab completes a name.
@@ -156,8 +156,10 @@ qrx report.pdf notes/
 | `--ask` | off | Choose the files that arrive. Without it, all new files are saved, and an existing file is never replaced. |
 | `--once` | off | Quit when both sides have nothing left to send. |
 | `--json` | off | With `--once`: print the result as JSON. |
-| `--fps N` | `5` | Codes per second. |
-| `--qr-version V` | `auto` | Version of the data code. `auto` takes the largest that fits the window, up to 10. |
+| `--fps N` | `auto` | Pictures per second. `auto` starts at 15 and goes from 5 to 30, by what the other side reads. |
+| `--codes N` | `16` | Most data codes on the screen at once while this side sends. |
+| `--no-colour` | off | Show black and white codes only. |
+| `--qr-version V` | `auto` | Version of the data code. `auto` takes what gives the most data in this window, up to 20. |
 | `--max-size SIZE` | `256M` | Largest set of files to send or accept. |
 | `--save-picture FILE` | off | Keep one camera picture, to see why no code is read. |
 
@@ -166,7 +168,19 @@ Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side
 - **Window:** version 10 needs 104 x 32 characters, and version 15 needs 124 x 42. A smaller window shows the size that it needs. With version 10 and 37 rows or more, the file lists get the full width below the codes.
 - **Brightness:** in a dark room, full brightness is too much for a camera. Lower both screens by 3 to 4 steps with the keys of the keyboard.
 - **After a break:** run the same command again. Saved files are skipped, and the packets of an open batch are kept in the output folder until the transfer ends.
-- **Speed:** version 10 at 5 codes each second gives at most 1.2 KB/s in each direction. If both sides read well, try `--qr-version 15 --fps 10`, which gives 4.8 KB/s.
+- **Speed:** the defaults are the fastest settings. A side that sends fills its window with colour codes and shows up to 30 pictures each second. The log says how many codes are on the screen. The text under the small code says how much the other side reads.
+
+  | Window of the sender | Codes | Data in each picture, colour | At 15 pictures/s | At 30 pictures/s |
+  |---|---|---|---|---|
+  | 104 x 32 | 1 | 0.7 KB | 11 KB/s | 21 KB/s |
+  | 240 x 52 | 2 | 3.6 KB | 54 KB/s | 108 KB/s |
+  | 240 x 66, a full screen of 16 inches | 2 | 4.5 KB | 67 KB/s | 134 KB/s |
+  | 300 x 80, a smaller font | 6 | 6.0 KB | 90 KB/s | 180 KB/s |
+
+  These numbers are the most that the settings give. With `--no-colour`, each number is one third. Two linked apps without a camera sent 2.86 MB in 30 s. Real cameras confirmed only 1.2 KB/s, with one black and white code at 5 pictures/s.
+- **Colour codes:** one place holds three codes, in red, green and blue. Both laptops need this build. A camera that blurs colours reads only the green code. If the other side reads less than 36 % for 8 s, the sender changes to black and white and tries colour again later. Turn off Night Shift and True Tone, because they change the colours.
+- **Pictures per second:** the app starts at 15 and tries the next speed every 4 s. It keeps a speed only if more codes arrive each second. Lost codes cost nothing, because each code repairs any other.
+- **Size of the squares:** one square of a code is as wide as one character. Make the font smaller to get smaller squares and more codes. Make it larger if the other side reads little at 10 pictures/s or less, or if the colour codes are not read.
 - **Scripts:** the app needs a terminal. Without one, `qrx` prints the help text and gives exit code `1`.
 
 ### One-way commands
@@ -368,7 +382,7 @@ Exit codes: `0` pass, `1` differences or an error, `2` stopped or incomplete, `3
 
 | Part | How |
 |---|---|
-| The app tells the two codes apart | Each code has its type in the first byte. The position on the screen has no effect. |
+| The app tells the kinds of code apart | Each code has its type in the first byte. The position on the screen has no effect. |
 | Only the necessary files are sent | The sender shows a list with a SHA-256 for each file. The receiver skips the files that it has, and chooses from the others. |
 | Only the missing part is sent again | The receiver reports the missing packets and the damaged files by itself. No resend code is necessary. |
 | Both sides have the same state | A pause or a stop on one side reaches the other side. |
@@ -542,6 +556,7 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `src/terminal/app.rs` | two-way app: camera thread, keys and the live loop |
 | `src/terminal/board.rs`, `src/terminal/checklist.rs` | two-way screen: places, texts and the choice of files |
 | `src/terminal/guide.rs`, `src/terminal/picker.rs` | path prompt and menus |
+| `src/terminal/tempo.rs` | pictures per second of the two-way app, from what the other side reads |
 | `src/terminal/control.rs` | states of a transfer, and the keys that pause and stop |
 | `src/two_way/link.rs` | two-way engine: both directions, pause, stop, repeats |
 | `src/two_way/log.rs` | log lines, speed and time left of the two-way app |

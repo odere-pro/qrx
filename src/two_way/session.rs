@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::bundle::{self, printable};
 use crate::control::State;
 use crate::inbox::Inbox;
-use crate::link::{Counts, Event, FileStatus, Flow, Link, SILENCE, Sight, Summary, part_of};
+use crate::link::{Counts, Event, FileStatus, Flow, Link, Progress, SILENCE, Sight, Summary, part_of};
 use crate::log::{Log, Mark, Pace, Speed};
 use crate::offer::{List, Listed, Offer, Picks, Standing, compare, standing};
 use crate::protocol::{self, Code, DATA_CODE, DATA_OVERHEAD, DataFrame, OTI_LEN, Object, classify};
@@ -314,7 +314,7 @@ pub struct Session {
     notes: Vec<String>,
     error: Option<String>,
     recent: Recent,
-    shown: Option<Vec<u8>>,
+    shown: Vec<Vec<u8>>,
     has_ended_one: bool,
     stopped_here: bool,
     left_early: bool,
@@ -348,7 +348,7 @@ impl Session {
             notes: Vec::new(),
             error: None,
             recent: Recent::default(),
-            shown: None,
+            shown: Vec::new(),
             has_ended_one: false,
             stopped_here: false,
             left_early: false,
@@ -850,10 +850,24 @@ impl Session {
     }
 
     pub fn codes(&mut self) -> (Option<Vec<u8>>, Vec<u8>) {
-        if let Some(code) = self.link.data_code() {
-            self.shown = Some(code);
+        let (mut data, system) = self.many_codes(1);
+        (data.pop(), system)
+    }
+
+    pub fn many_codes(&mut self, most: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+        let codes = self.link.data_codes(most);
+        if !codes.is_empty() {
+            self.shown = codes;
         }
         (self.shown.clone(), self.link.system_code())
+    }
+
+    pub fn progress(&self) -> Option<Progress> {
+        self.link.progress()
+    }
+
+    pub fn is_sending(&self) -> bool {
+        self.was_linked && self.sending.as_ref().is_some_and(|pane| !pane.is_over)
     }
 }
 

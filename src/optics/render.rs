@@ -1,12 +1,18 @@
 use anyhow::{Context, Result, bail};
-use image::{GrayImage, Luma, imageops};
+use image::buffer::ConvertBuffer;
+use image::{GrayImage, ImageBuffer, Luma, Pixel, Rgb, RgbImage, imageops};
 use qrcode::bits::Bits;
 use qrcode::{Color, EcLevel, QrCode, Version};
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
+use crate::source::Picture;
+
 pub const QUIET: usize = 2;
 const DARK_SCREEN: u8 = 20;
+
+type Tile<P> = ImageBuffer<P, Vec<u8>>;
 
 const SGR_ON: &str = "\x1b[38;5;16;48;5;231m";
 const SGR_OFF: &str = "\x1b[0m";
@@ -140,23 +146,88 @@ pub fn to_image(qr: &QrMatrix, px: u32, quiet: usize) -> GrayImage {
     })
 }
 
-pub fn side_by_side(left: Option<&QrMatrix>, right: &QrMatrix, px: u32) -> GrayImage {
-    let parts: Vec<GrayImage> = left.into_iter().chain([right]).map(|qr| to_image(qr, px, QUIET)).collect();
+pub const LAYERS: usize = 3;
+const WHITE: u8 = 231;
+
+fn cube(layers: &[QrMatrix], x: usize, y: usize, quiet: usize) -> u8 {
+    let light = |layer: &QrMatrix| 5 * u8::from(y >= layer.padded_size(quiet) || !layer.padded(x, y, quiet));
+    match layers {
+        [red, green, blue] => 16 + 36 * light(red) + 6 * light(green) + light(blue),
+        _ => WHITE,
+    }
+}
+
+pub fn ansi_lines_in_colour(layers: &[QrMatrix], quiet: usize) -> Vec<String> {
+    let dim = layers.first().map_or(0, |layer| layer.padded_size(quiet));
+    let mut lines = Vec::with_capacity(dim.div_ceil(2));
+    for row in (0..dim).step_by(2) {
+        let mut line = String::with_capacity(dim * 12);
+        let (mut front, mut back) = (None, None);
+        for x in 0..dim {
+            let (upper, lower) = (cube(layers, x, row, quiet), cube(layers, x, row + 1, quiet));
+            if upper != lower && front != Some(upper) {
+                let _ = write!(line, "\x1b[38;5;{upper}m");
+                front = Some(upper);
+            }
+            if back != Some(lower) {
+                let _ = write!(line, "\x1b[48;5;{lower}m");
+                back = Some(lower);
+            }
+            line.push(if upper == lower { ' ' } else { '\u{2580}' });
+        }
+        line.push_str(SGR_OFF);
+        lines.push(line);
+    }
+    lines
+}
+
+pub fn to_image_in_colour(layers: &[QrMatrix], px: u32, quiet: usize) -> RgbImage {
+    let dim = layers.first().map_or(0, |layer| layer.padded_size(quiet)) as u32;
+    let px = px.max(1);
+    RgbImage::from_fn(dim * px, dim * px, |x, y| {
+        let level = |index: usize| match layers.get(index) {
+            Some(layer) if layer.padded((x / px) as usize, (y / px) as usize, quiet) => 0,
+            _ => 255,
+        };
+        Rgb([level(0), level(1), level(2)])
+    })
+}
+
+fn arrange<P>(tiles: &[Tile<P>], across: usize, system: &Tile<P>, px: u32, dark: P) -> Tile<P>
+where
+    P: Pixel<Subpixel = u8>,
+{
     let border = 4 * px;
-    let width = parts.iter().map(|part| part.width() + border).sum::<u32>() + border;
-    let height = parts.iter().map(GrayImage::height).max().unwrap_or(0) + 2 * border;
-    let mut screen = GrayImage::from_pixel(width, height, Luma([DARK_SCREEN]));
-    let mut x = border;
-    for part in &parts {
-        imageops::replace(&mut screen, part, x.into(), border.into());
-        x += part.width() + border;
+    let (step_x, step_y) = tiles.first().map_or((0, 0), |tile| (tile.width() + border, tile.height() + border));
+    let across = across.clamp(1, tiles.len().max(1)) as u32;
+    let down = (tiles.len() as u32).div_ceil(across);
+    let data_x = border + system.width() + border;
+    let height = (down * step_y).max(system.height() + border) + border;
+    let mut screen = ImageBuffer::from_pixel(data_x + across * step_x, height, dark);
+    imageops::replace(&mut screen, system, border.into(), border.into());
+    for (place, tile) in (0..).zip(tiles) {
+        imageops::replace(&mut screen, tile, (data_x + place % across * step_x).into(), (border + place / across * step_y).into());
     }
     screen
 }
 
-pub fn write_picture(picture: &GrayImage, file: &Path) -> Result<()> {
-    let mut bytes = format!("P5\n{} {}\n255\n", picture.width(), picture.height()).into_bytes();
-    bytes.extend_from_slice(picture.as_raw());
+pub fn on_one_screen(data: &[QrMatrix], across: usize, system: &QrMatrix, px: u32) -> GrayImage {
+    let tiles: Vec<GrayImage> = data.iter().map(|qr| to_image(qr, px, QUIET)).collect();
+    arrange(&tiles, across, &to_image(system, px, QUIET), px, Luma([DARK_SCREEN]))
+}
+
+pub fn on_one_screen_in_colour(data: &[QrMatrix], across: usize, system: &QrMatrix, px: u32) -> RgbImage {
+    let tiles: Vec<RgbImage> = data.chunks(LAYERS).map(|layers| to_image_in_colour(layers, px, QUIET)).collect();
+    arrange(&tiles, across, &to_image(system, px, QUIET).convert(), px, Rgb([DARK_SCREEN; 3]))
+}
+
+pub fn write_picture(picture: &Picture, file: &Path) -> Result<()> {
+    let (kind, (width, height), pixels) = match picture {
+        Picture::Gray(image) => ("P5", image.dimensions(), image.as_raw()),
+        Picture::Colour(image) => ("P6", image.dimensions(), image.as_raw()),
+    };
+    let mut bytes = format!("{kind}\n{width} {height}\n255\n").into_bytes();
+    bytes.extend_from_slice(pixels);
     let next = file.with_extension("next");
     fs::write(&next, bytes).and_then(|()| fs::rename(&next, file)).with_context(|| format!("cannot write {}", file.display()))
 }
@@ -183,6 +254,25 @@ pub fn ec_name(ec: EcLevel) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_codes_share_one_place_as_red_green_and_blue() {
+        let layers = ["red", "green", "blue"].map(|text| encode_qr(text.as_bytes(), 2, EcLevel::L).unwrap());
+        let image = to_image_in_colour(&layers, 3, QUIET);
+        assert_eq!(image.dimensions(), to_image(&layers[0], 3, QUIET).dimensions());
+        assert_eq!(image.get_pixel(0, 0).0, [255; 3], "the quiet zone is white");
+        assert_eq!(image.get_pixel(3 * QUIET as u32, 3 * QUIET as u32).0, [0; 3], "the corner marks are black");
+        for (index, layer) in layers.iter().enumerate() {
+            let plane = GrayImage::from_fn(image.width(), image.height(), |x, y| Luma([image.get_pixel(x, y).0[index]]));
+            assert_eq!(plane, to_image(layer, 3, QUIET));
+        }
+        let lines = ansi_lines_in_colour(&layers, QUIET);
+        assert_eq!(lines.len(), ansi_lines(&layers[0], QUIET).len());
+        let width = |line: &String| line.chars().filter(|sign| [' ', '\u{2580}'].contains(sign)).count();
+        assert!(lines.iter().all(|line| width(line) == layers[0].padded_size(QUIET) && line.ends_with(SGR_OFF)));
+        assert!(lines[0].starts_with("\x1b[48;5;231m ") && lines.concat().contains("\x1b[38;5;196m"), "white first, and red is used");
+        assert!(ansi_lines_in_colour(&[], QUIET).is_empty());
+    }
 
     #[test]
     fn byte_capacity_matches_the_standard() {

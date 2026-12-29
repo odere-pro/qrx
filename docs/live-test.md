@@ -453,7 +453,9 @@ These messages come from the two-way app:
 |---|---|---|
 | `Start qrx on the other laptop. Point this camera at its two codes.` | The camera works, but it finds no code | Turn the laptops face to face. Check that the right camera is in use, or pass `--camera N`. |
 | `Turn this screen to the other camera.` | This side reads the other one, but not the reverse | Turn this laptop, or change the brightness of its screen: raise it in a bright room, and lower it in a dark room. |
-| `The small code is read, the large code is not.` | The data code is too dense or too small | Move the laptops closer, or use a lower `--qr-version`. |
+| `The small code is read, the large code is not.` | A large code is not completely in view, or its squares are too small | Move the laptops until the whole screen is in view, or make the font larger. |
+| `The other side reads N %` with a low N | The pictures change too fast, or the squares are too small | Wait: the app changes the speed by itself. A low number at 20 pictures/s or more is normal. If the speed is 10 or less, make the font larger. |
+| `N % of the colour codes are read, now black and white` | The camera does not separate the colours, or the other laptop has an older build | Install the same build on both laptops. Turn off Night Shift and True Tone. Make the font larger. The app tries colour again later. |
 | `The other side runs another qrx version or qrx send.` | The builds are different, or the other side runs a one-way command | Run `qrx` from the same commit on both sides. |
 | `✗ camera` | macOS holds the camera back, or another app uses it | Read the message below it. Correct the cause and press `r`. |
 | `N different files are here already and were kept` | qrx never replaces a file by itself | Run `qrx --ask` and tick the files, or use another folder. |

@@ -96,7 +96,10 @@ struct Laptop {
 
 impl Laptop {
     fn start(work: TempDir, screen: &Path, source: &str, size: (usize, usize), arguments: &[String]) -> Laptop {
-        let quoted: Vec<String> = arguments.iter().map(|text| format!("'{text}'")).collect();
+        let mut quoted: Vec<String> = arguments.iter().map(|text| format!("'{text}'")).collect();
+        if !arguments.iter().any(|text| text == "--qr-version") {
+            quoted.extend(["--qr-version".to_string(), "10".to_string()]);
+        }
         let command = format!(
             "stty rows {} cols {}; cd '{}'; '{}' {} --fps 60 --source '{source}' --test-screen '{}'; code=$?; stty -a | tr ' ' '\\n' | grep icanon; exit $code",
             size.1,
@@ -333,7 +336,7 @@ fn a_person_links_sends_chooses_pauses_and_quits() {
     left.sees("sent  my docs/large.bin");
     right.sees("saved  my docs/large.bin");
     right.sees("not chosen  my docs/secret.txt");
-    right.sees("finished");
+    right.sees("✓ finished");
     right.press("q");
     let (code, text) = right.end();
     assert_eq!(code, 0, "{text}");
@@ -371,6 +374,37 @@ fn a_stop_ends_both_sides_and_the_next_run_continues() {
     assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
     assert_eq!(fs::read(right.out().join("large.bin")).unwrap(), noise);
     assert_eq!(fs::read_dir(right.out()).unwrap().count(), 1, "the kept packets are removed");
+}
+
+#[test]
+fn a_large_window_sends_with_several_codes_at_once() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    let noise: Vec<u8> = (0u32..40_000).flat_map(|n| n.wrapping_mul(2_654_435_761).to_be_bytes()).collect();
+    fs::write(work.path().join("large.bin"), &noise).unwrap();
+    let mut left = desk.laptop_in(work, true, (240, 52), &["large.bin", "--qr-version", "auto", "--once"]);
+    let mut right = desk.laptop(false, (104, 32), &["--once"]);
+    left.sees("↑ 2 colour codes on the screen, 3.6 KB in each picture");
+    left.sees("↑ sending 1 entry, 156.2 KB");
+    left.sees("60 pictures/s, each with 2 colour codes.");
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
+    assert_eq!(fs::read(right.out().join("large.bin")).unwrap(), noise);
+}
+
+#[test]
+fn black_and_white_codes_are_shown_on_request() {
+    let Some(desk) = Desk::new() else { return };
+    let work = TempDir::new().unwrap();
+    let noise: Vec<u8> = (0u32..6_000).flat_map(|n| n.wrapping_mul(2_246_822_519).to_be_bytes()).collect();
+    fs::write(work.path().join("plain.bin"), &noise).unwrap();
+    let mut left = desk.laptop_in(work, true, (240, 52), &["plain.bin", "--qr-version", "auto", "--no-colour", "--once"]);
+    let mut right = desk.laptop(false, (104, 32), &["--once"]);
+    left.sees("↑ 2 codes on the screen, 1.2 KB in each picture");
+    let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
+    assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
+    assert!(!left_text.contains("colour code"), "{left_text}");
+    assert_eq!(fs::read(right.out().join("plain.bin")).unwrap(), noise);
 }
 
 #[test]
