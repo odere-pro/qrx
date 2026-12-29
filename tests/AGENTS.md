@@ -26,3 +26,4 @@ Unit tests in each module check hard logic. These files check what a user sees: 
 - **Missing tools:** some tests need `ffmpeg` or `script`. Without the tool, a test prints `SKIPPED` and passes. Report each skipped test.
 - **Screen of the app:** `app.rs` rebuilds the screen from the terminal recording. Set `QRX_SHOW=1` to write both screens to `qrx-screens.txt` in the temporary folder.
 - **No hardware:** no test opens a real camera or a real screen.
+- **State in `tests/app.rs`:** wait for the mark of the state in the bar, such as `✓ finished`. The word `finished` is also in a log line that comes earlier.

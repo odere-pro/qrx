@@ -29,7 +29,7 @@ The user runs every step in Terminal or iTerm. You read the output. The full pro
 | `camera` and `this side reads` | The other camera does not read this screen | Work on the other side: distance, brightness, angle |
 | `● connected` | Both directions work | The user presses `s` and sends a small folder |
 
-4. After a success, send in the other direction. Then use `--qr-version 15 --fps 10`.
+4. After a success, send in the other direction. Then ask the user to enlarge the window or to make the font smaller. The text under the small code says how much the other side reads. If the log says `now black and white`, the camera did not separate the colours: turn off Night Shift and True Tone, and make the font larger.
 
 ## One-way steps
 

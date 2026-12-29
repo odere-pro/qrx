@@ -5,7 +5,7 @@ description: Help a person send or receive files with the qrx app, which moves f
 
 # Use qrx
 
-Two laptops face each other. Each one runs `qrx`, shows two codes and reads the two codes of the other one. They link first, then they send only the files that the other side needs.
+Two laptops face each other. Each one runs `qrx`, shows a small system code and one or more large data codes, and reads the codes of the other one. They link first, then they send only the files that the other side needs.
 
 Give the two-way app first. Give `send` and `recv` only if one machine has no camera, or for images and videos.
 
@@ -25,7 +25,7 @@ Give the user one command in each code block. Never answer a macOS permission pr
 1. Check for the binary: `target/release/qrx --version`. If it is missing, run `make build`.
 2. Both machines need the same build and a camera. Ask which machine sends only for the one-way commands.
 3. If the files are private, say that nothing is encrypted. Any camera that sees the screen can read them.
-4. For more than about 5 MB, say how long it takes. The app shows 1.2 KB each second at most by default, so 5 MB needs about 73 minutes. With `--qr-version 15 --fps 10` it is 4.8 KB, so 5 MB needs about 18 minutes.
+4. For more than about 5 MB, say how long it takes. The speed depends on the window of the sender: `README.md`, "Speed", has the table. Real cameras confirmed only 1.2 KB each second, so 5 MB needs up to 73 minutes. The defaults are the fastest settings: colour codes, a full window and up to 30 pictures each second. They can be 50 times faster, but no camera has confirmed that.
 5. If this is the first real camera transfer on these machines, use the `qrx-camera-check` skill.
 
 ## Commands to give
@@ -39,7 +39,9 @@ Use `qrx` if it is installed, or else `target/release/qrx`.
 | Save into another folder | `qrx -o <folder>` |
 | Quit when everything is sent | `qrx --once` |
 | Choose the files that arrive, or replace different files | `qrx --ask` on the receiving side |
-| Use a faster setting, if both sides read well | `qrx --qr-version 15 --fps 10` |
+| Send faster | A full-screen window and a smaller font on the sending side. The app then shows more colour codes |
+| Send black and white codes only | `qrx --no-colour` |
+| Set the speed by hand | `qrx --fps 10 --codes 1` |
 | Send files or folders in one direction | `qrx send <paths>` |
 | Send with settings that a camera reads easily | `qrx send <paths> --qr-version 10 --fps 5` |
 | Send the output of a command | `tar c notes \| qrx send - --name notes.tar` |

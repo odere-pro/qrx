@@ -5,13 +5,17 @@ use crate::guide::Prompt;
 use crate::link::{FileStatus, Flow};
 use crate::log::{Mark, Speed, clock};
 use crate::progress::{keep_end, keep_start, text_width};
+use crate::protocol::DATA_OVERHEAD;
 use crate::render::{self, QUIET};
 use crate::send::human_bytes;
 use crate::session::{Look, Pane, Session};
+use qrcode::EcLevel;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 pub const SYSTEM_VERSION: u8 = 5;
 const GAP: usize = 2;
+const ROW_GAP: usize = 1;
 const BAR_ROWS: usize = 1;
 const HINT_COLS: usize = 40;
 const HINT_ROWS: usize = 7;
@@ -20,7 +24,7 @@ const PROGRESS_COLS: usize = 10;
 const DETAIL_ROWS: usize = 3;
 const BELOW_ROWS: usize = 5;
 const ROWS_FOR_A_LOG: usize = 12;
-const LOG_ROWS: std::ops::RangeInclusive<usize> = 5..=15;
+const LOG_ROWS: RangeInclusive<usize> = 5..=15;
 const TWO_COLUMNS: usize = 80;
 const MARGIN: usize = 1;
 
@@ -35,43 +39,94 @@ pub struct Area {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub system: (usize, usize),
+    pub data: (usize, usize),
     pub hints: Area,
     pub detail: Option<Area>,
     pub bar: Area,
 }
 
-pub fn layout(cols: usize, rows: usize, version: u8) -> Option<Layout> {
-    let (data_cols, data_rows) = (render::terminal_cols(version, QUIET), render::terminal_rows(version, QUIET));
-    let (system_cols, system_rows) =
-        (render::terminal_cols(SYSTEM_VERSION, QUIET), render::terminal_rows(SYSTEM_VERSION, QUIET));
-    let code_cols = data_cols + GAP + system_cols;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grid {
+    pub version: u8,
+    pub across: usize,
+    pub down: usize,
+}
+
+impl Grid {
+    pub fn one(version: u8) -> Grid {
+        Grid { version, across: 1, down: 1 }
+    }
+
+    pub fn codes(&self) -> usize {
+        self.across * self.down
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.codes() * render::capacity(self.version, EcLevel::L).unwrap_or(0).saturating_sub(DATA_OVERHEAD)
+    }
+
+    fn code_size(&self) -> (usize, usize) {
+        (render::terminal_cols(self.version, QUIET), render::terminal_rows(self.version, QUIET))
+    }
+
+    fn size(&self) -> (usize, usize) {
+        let (cols, rows) = self.code_size();
+        (self.across * (cols + GAP) - GAP, self.down * (rows + ROW_GAP) - ROW_GAP)
+    }
+
+    pub fn place(&self, index: usize) -> (usize, usize) {
+        let (cols, rows) = self.code_size();
+        (index % self.across * (cols + GAP), index / self.across * (rows + ROW_GAP))
+    }
+
+    fn largest(cols: usize, rows: usize, version: u8, most: usize, roomy: bool) -> Option<Grid> {
+        let fits = |grid: &Grid| grid.codes() <= most && layout(cols, rows, *grid).is_some_and(|layout| !roomy || layout.detail.is_some());
+        let one = Some(Grid::one(version)).filter(fits)?;
+        let wide = (1..).map(|across| Grid { across, ..one }).take_while(fits).last()?;
+        (1..).map(|down| Grid { down, ..wide }).take_while(fits).last()
+    }
+
+    pub fn best(cols: usize, rows: usize, versions: RangeInclusive<u8>, most: usize) -> Option<Grid> {
+        let bytes = |grid: &Grid| (grid.bytes(), std::cmp::Reverse(grid.codes()));
+        let best = |roomy| versions.clone().filter_map(|version| Grid::largest(cols, rows, version, most, roomy)).max_by_key(bytes);
+        best(true).or_else(|| best(false))
+    }
+}
+
+pub fn layout(cols: usize, rows: usize, grid: Grid) -> Option<Layout> {
+    let (data_cols, data_rows) = grid.size();
+    let (system_cols, system_rows) = (render::terminal_cols(SYSTEM_VERSION, QUIET), render::terminal_rows(SYSTEM_VERSION, QUIET));
+    let code_cols = system_cols + GAP + data_cols;
     let code_rows = data_rows.max(system_rows);
     if cols < code_cols || rows < code_rows + BAR_ROWS {
         return None;
     }
     let below = Area { x: 0, y: code_rows, cols, rows: rows - code_rows - BAR_ROWS };
-    let (under_x, side_x) = (data_cols + GAP, code_cols + GAP);
-    let under = Area { x: under_x, y: system_rows, cols: cols - under_x, rows: code_rows - system_rows };
+    let side_x = code_cols + GAP;
+    let under = Area { x: 0, y: system_rows, cols: system_cols, rows: code_rows - system_rows };
     let beside = Area { x: side_x, y: 0, cols: cols.saturating_sub(side_x), rows: code_rows };
     let has_room = |area: &Area| area.rows >= HINT_ROWS && area.cols >= HINT_COLS;
     let (hints, detail) = match [under, beside].into_iter().find(has_room) {
-        Some(hints) => (hints, below),
+        Some(hints) => {
+            let fits = |area: &Area| *area != hints && area.rows >= BELOW_ROWS && area.cols >= HINT_COLS;
+            (hints, [below, beside].into_iter().find(fits))
+        }
         None => {
             let left = below.rows.checked_sub(HINT_ROWS)?;
-            (Area { rows: HINT_ROWS, ..below }, Area { y: below.y + HINT_ROWS, rows: left, ..below })
+            let detail = Area { y: below.y + HINT_ROWS, rows: left, ..below };
+            (Area { rows: HINT_ROWS, ..below }, Some(detail).filter(|area| area.rows >= BELOW_ROWS))
         }
     };
-    let detail = Some(detail).filter(|area| area.rows >= BELOW_ROWS);
     if detail.is_none() && hints.rows < HINT_ROWS + DETAIL_ROWS {
         return None;
     }
     let bar = Area { x: 0, y: rows - BAR_ROWS, cols, rows: BAR_ROWS };
-    Some(Layout { system: (data_cols + GAP, 0), hints, detail, bar })
+    Some(Layout { system: (0, 0), data: (system_cols + GAP, 0), hints, detail, bar })
 }
 
 pub fn smallest_window(version: u8) -> (usize, usize) {
     let cols = render::terminal_cols(version, QUIET) + GAP + render::terminal_cols(SYSTEM_VERSION, QUIET);
-    let rows = (1..).find(|&rows| layout(cols, rows, version).is_some()).unwrap_or(usize::MAX);
+    let rows = (1..).find(|&rows| layout(cols, rows, Grid::one(version)).is_some()).unwrap_or(usize::MAX);
     (cols, rows)
 }
 
@@ -140,6 +195,20 @@ pub struct Scene<'a> {
     pub elapsed: Duration,
     pub scroll: Scroll,
     pub hides_files: bool,
+    pub rate: Option<Rate>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rate {
+    pub fps: f64,
+    pub codes: usize,
+    pub is_in_colour: bool,
+    pub read_percent: Option<u32>,
+}
+
+fn shows_files(scene: &Scene, rows: usize) -> bool {
+    let has_room_for_one = rows < ROWS_FOR_A_LOG && !scene.session.log().is_empty();
+    scene.hides_files == has_room_for_one
 }
 
 struct FileList<'a> {
@@ -409,7 +478,7 @@ fn keys(scene: &Scene, detail: Area) -> Vec<&'static str> {
         keys.push("q quits");
     }
     if session.sending().is_some() || session.receiving().is_some() {
-        keys.push(if scene.hides_files { "h shows the files" } else { "h hides the files" });
+        keys.push(if shows_files(scene, detail.rows) { "h hides the files" } else { "h shows the files" });
     }
     let (_, lists) = file_lists(scene, detail);
     if lists.iter().any(|list| list.last_first() > 0) {
@@ -439,7 +508,7 @@ fn advice(scene: &Scene) -> Option<String> {
     }
     let text = match scene.session.look() {
         Look::Linked if scene.session.waits_for_the_other_choice() => "Press enter on the other laptop to accept the files.",
-        Look::Linked => return None,
+        Look::Linked => return scene.rate.map(rate_text),
         Look::NotSeen => "Turn this screen to the other camera. It does not read this screen yet.",
         Look::OnlySystem => "The small code is read, the large code is not. Move the laptops closer.",
         Look::OnlyData => "The large code is read, the small code is not. Turn the laptops until both codes are in view.",
@@ -450,6 +519,24 @@ fn advice(scene: &Scene) -> Option<String> {
         Look::Nothing => "Start qrx on the other laptop. Point this camera at its two codes. In a dark room, lower the brightness of both screens.",
     };
     Some(text.to_string())
+}
+
+pub fn codes_text(codes: usize, is_in_colour: bool) -> String {
+    let kind = if is_in_colour { "colour " } else { "" };
+    format!("{codes} {kind}code{}", if codes == 1 { "" } else { "s" })
+}
+
+fn rate_text(rate: Rate) -> String {
+    let mut text = format!("{} pictures/s, each with {}.", rate.fps, codes_text(rate.codes, rate.is_in_colour));
+    if let Some(percent) = rate.read_percent {
+        text += &format!(" The other side reads {percent} %.");
+        text += match percent {
+            90.. => "\nFor more speed, make the font smaller: more codes fit.",
+            0..60 if rate.fps <= 10.0 => "\nMake the font larger, or move the laptops closer.",
+            _ => "",
+        };
+    }
+    text
 }
 
 fn join_keys(keys: &[String], cols: usize) -> Vec<String> {
@@ -491,7 +578,7 @@ fn detail(scene: &Scene, area: Area) -> Vec<Block> {
         Asked::Nothing => {}
     }
     let (mut head, lists) = file_lists(scene, area);
-    if lists.is_empty() && head.lines.is_empty() && !scene.hides_files {
+    if lists.is_empty() && head.lines.is_empty() && scene.session.log().is_empty() {
         let folder = printable(&scene.session.out().display().to_string());
         head.lines.push(line(format!("Files from the other side go into {folder}."), Tone::Plain));
     }
@@ -548,7 +635,7 @@ fn file_lists<'a>(scene: &Scene<'a>, area: Area) -> (Block, Vec<FileList<'a>>) {
         (1, format!("{verb} {} into {folder}", pane.entry_count()), pane, receiving_word as Word)
     });
     let panes: Vec<_> = [outgoing, incoming].into_iter().flatten().collect();
-    if panes.is_empty() || scene.hides_files {
+    if panes.is_empty() || !shows_files(scene, area.rows) {
         return (Block { area, lines: head }, Vec::new());
     }
     let used = head.len().min(area.rows.saturating_sub(DETAIL_ROWS));
@@ -574,7 +661,7 @@ fn messages(scene: &Scene, cols: usize, rows: usize) -> Vec<Line> {
     let error = scene.camera.error.as_deref().or(scene.session.error());
     let mut lines: Vec<Line> =
         error.into_iter().flat_map(|error| wrap(error, cols)).map(|text| line(printable(&text), Tone::Bad)).collect();
-    let has_log = scene.hides_files || log_rows(scene.session, rows) > 0;
+    let has_log = !shows_files(scene, rows) || log_rows(scene.session, rows) > 0;
     if let Some(note) = scene.session.notes().last().filter(|_| !has_log) {
         lines.push(line(keep_start(&printable(note), cols), Tone::Faint));
     }
@@ -686,7 +773,6 @@ mod tests {
     use crate::offer::{List, Listed, Offer, Standing};
     use crate::session::Settings;
     use crate::verify::Entry;
-    use qrcode::EcLevel;
     use std::path::PathBuf;
 
     fn session() -> Session {
@@ -699,7 +785,17 @@ mod tests {
     }
 
     fn scene<'a>(session: &'a Session, camera: &'a Camera, asked: Asked<'a>) -> Scene<'a> {
-        Scene { session, camera, asked, tip: None, speed: None, elapsed: Duration::from_secs(75), scroll: Scroll::default(), hides_files: false }
+        Scene {
+            session,
+            camera,
+            asked,
+            tip: None,
+            speed: None,
+            elapsed: Duration::from_secs(75),
+            scroll: Scroll::default(),
+            hides_files: false,
+            rate: None,
+        }
     }
 
     fn listed(path: &str, size: u64) -> Listed {
@@ -725,8 +821,13 @@ mod tests {
         for version in 5..=15 {
             let (least_cols, least_rows) = smallest_window(version);
             for (cols, rows) in [(0, 0), (60, 0), (0, 12), (80, 30)].map(|(x, y)| (least_cols + x, least_rows + y)) {
-                let layout = layout(cols, rows, version).unwrap();
-                let data = Area { x: 0, y: 0, cols: render::terminal_cols(version, QUIET), rows: render::terminal_rows(version, QUIET) };
+                let layout = layout(cols, rows, Grid::one(version)).unwrap();
+                let data = Area {
+                    x: layout.data.0,
+                    y: layout.data.1,
+                    cols: render::terminal_cols(version, QUIET),
+                    rows: render::terminal_rows(version, QUIET),
+                };
                 let system = Area {
                     x: layout.system.0,
                     y: layout.system.1,
@@ -742,18 +843,50 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(layout(least_cols, least_rows - 1, version), None);
-            assert_eq!(layout(least_cols - 1, least_rows + 50, version), None);
+            assert_eq!(layout(least_cols, least_rows - 1, Grid::one(version)), None);
+            assert_eq!(layout(least_cols - 1, least_rows + 50, Grid::one(version)), None);
         }
         assert_eq!(smallest_window(10), (104, 32));
         assert_eq!(smallest_window(15), (124, 42));
     }
 
     #[test]
+    fn a_large_window_is_filled_with_codes_that_do_not_overlap() {
+        let best = |cols, rows| Grid::best(cols, rows, 5..=20, usize::MAX).unwrap();
+        assert_eq!(best(104, 32), Grid::one(10));
+        assert_eq!(best(127, 55), Grid::one(15));
+        assert_eq!(best(240, 52), Grid { version: 17, across: 2, down: 1 });
+        assert_eq!(Grid::best(240, 52, 5..=20, 1), Some(Grid::one(20)));
+        assert_eq!(Grid::best(240, 52, 19..=19, usize::MAX), Some(Grid::one(19)), "two codes would leave no room for the log");
+        assert_eq!((best(240, 52).bytes(), Grid::one(10).bytes()), (1228, 241));
+        assert_eq!(Grid::best(240, 52, 10..=10, usize::MAX), Some(Grid { version: 10, across: 3, down: 1 }));
+        assert_eq!(Grid::best(60, 20, 5..=20, usize::MAX), None);
+        for (cols, rows) in [(104, 32), (150, 46), (240, 52), (240, 66), (300, 90), (400, 60)] {
+            let grid = best(cols, rows);
+            let layout = layout(cols, rows, grid).unwrap();
+            let (code_cols, code_rows) = grid.code_size();
+            let codes = (0..grid.codes()).map(|index| grid.place(index)).map(|(x, y)| Area {
+                x: layout.data.0 + x,
+                y,
+                cols: code_cols,
+                rows: code_rows,
+            });
+            let others = [layout.hints, layout.bar, Area { x: layout.system.0, y: layout.system.1, cols: 41, rows: 21 }];
+            let areas: Vec<Area> = codes.chain(others).chain(layout.detail).collect();
+            for (index, a) in areas.iter().enumerate() {
+                assert!(a.x + a.cols <= cols && a.y + a.rows <= rows, "{cols}x{rows} {grid:?} {a:?}");
+                for b in &areas[index + 1..] {
+                    assert!(a.x + a.cols <= b.x || b.x + b.cols <= a.x || a.y + a.rows <= b.y || b.y + b.rows <= a.y, "{a:?} over {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_first_screen_says_what_works_and_what_to_do() {
         let (session, camera) = (session(), working_camera());
         for (cols, rows) in [(104, 32), (160, 48)] {
-            let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout(cols, rows, 10).unwrap()), cols, rows);
+            let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout(cols, rows, Grid::one(10)).unwrap()), cols, rows);
             for expected in [
                 " ○ not connected  ✓ camera:0  · this side reads  · other side reads  active 1:15",
                 "Start qrx on the other laptop.",
@@ -771,7 +904,7 @@ mod tests {
         let session = session();
         let error = "camera 0 gave no picture within 15 s.\nmacOS may be waiting for permission. In System Settings, allow Camera.";
         let camera = Camera { error: Some(error.into()), ..Camera::default() };
-        let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout(160, 48, 10).unwrap()), 160, 48);
+        let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout(160, 48, Grid::one(10)).unwrap()), 160, 48);
         assert!(shown.contains("✗ error  ✗ camera  · this side reads") && shown.contains("In System Settings, allow Camera."), "{shown}");
         assert!(shown.contains("r tries the camera again"), "{shown}");
     }
@@ -779,7 +912,7 @@ mod tests {
     #[test]
     fn the_prompt_and_the_checklist_fit_the_smallest_window() {
         let (session, camera) = (session(), working_camera());
-        let layout = layout(104, 32, 10).unwrap();
+        let layout = layout(104, 32, Grid::one(10)).unwrap();
         let prompt = Prompt::new(Wanted::Files);
         let shown = text(&blocks(&scene(&session, &camera, Asked::Path(&prompt)), &layout), 104, 32);
         assert!(shown.contains("Which files or folders?") && shown.contains("> _"), "{shown}");
@@ -846,7 +979,7 @@ mod tests {
     fn every_file_of_a_long_list_can_be_reached() {
         let (session, camera) = (offering(540), working_camera());
         for (cols, rows) in [(104, 32), (128, 55), (200, 60)] {
-            let layout = layout(cols, rows, 10).unwrap();
+            let layout = layout(cols, rows, Grid::one(10)).unwrap();
             let mut scene = scene(&session, &camera, Asked::Nothing);
             let mut seen = std::collections::BTreeSet::new();
             for _ in 0..540 {
@@ -876,7 +1009,7 @@ mod tests {
         let camera = working_camera();
         for session in [session(), offering(3), offering(300)] {
             for (cols, rows) in [(104, 32), (128, 40), (150, 46), (220, 70)] {
-                let layout = layout(cols, rows, 10).unwrap();
+                let layout = layout(cols, rows, Grid::one(10)).unwrap();
                 let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout), cols, rows);
                 let bar: Vec<&str> = shown.lines().skip(rows - 1).collect();
                 assert_eq!(bar, [" ○ not connected  ✓ camera:0  · this side reads  · other side reads  active 1:15"], "{shown}");
@@ -895,7 +1028,7 @@ mod tests {
         for number in 0..60 {
             session.tell(Mark::Busy, format!("step {number}"));
         }
-        let layout = layout(128, 55, 10).unwrap();
+        let layout = layout(128, 55, Grid::one(10)).unwrap();
         let mut scene = scene(&session, &camera, Asked::Nothing);
         let steps = |shown: &str| shown.lines().filter(|line| line.contains("step ")).count();
         let shown = text(&blocks(&scene, &layout), 128, 55);
@@ -906,8 +1039,32 @@ mod tests {
         let shown = text(&blocks(&scene, &layout), 128, 55);
         assert_eq!(steps(&shown), 22, "{shown}");
         assert!(!shown.contains("d/f001") && shown.contains("h shows the files") && !shown.contains("up and down scroll"), "{shown}");
-        let small = super::layout(104, 32, 10).unwrap();
-        assert!(text(&blocks(&scene, &small), 104, 32).contains("step 59"));
+        let small = super::layout(104, 32, Grid::one(10)).unwrap();
+        let shown = text(&blocks(&scene, &small), 104, 32);
+        assert!(shown.contains("d/f001") && shown.contains("h hides the files") && !shown.contains("step 59"), "{shown}");
+        scene.hides_files = false;
+        let shown = text(&blocks(&scene, &small), 104, 32);
+        assert!(
+            shown.contains("step 59") && shown.contains("h shows the files") && !shown.contains("d/f001"),
+            "a small place shows the log first: {shown}"
+        );
+    }
+
+    #[test]
+    fn the_sender_sees_how_well_the_other_side_reads() {
+        let rate = |read_percent| rate_text(Rate { fps: 12.5, codes: 2, is_in_colour: false, read_percent });
+        assert_eq!(rate(None), "12.5 pictures/s, each with 2 codes.");
+        assert_eq!(
+            rate(Some(97)),
+            "12.5 pictures/s, each with 2 codes. The other side reads 97 %.\nFor more speed, make the font smaller: more codes fit."
+        );
+        assert_eq!(rate(Some(75)), "12.5 pictures/s, each with 2 codes. The other side reads 75 %.");
+        assert_eq!(rate(Some(20)), "12.5 pictures/s, each with 2 codes. The other side reads 20 %.", "fast pictures may lose codes");
+        let slow = Rate { fps: 5.0, codes: 1, is_in_colour: true, read_percent: Some(20) };
+        assert_eq!(
+            rate_text(slow),
+            "5 pictures/s, each with 1 colour code. The other side reads 20 %.\nMake the font larger, or move the laptops closer."
+        );
     }
 
     #[test]
@@ -920,7 +1077,7 @@ mod tests {
     #[test]
     fn files_are_only_ready_until_the_other_laptop_is_there() {
         let (session, camera) = (offering(3), working_camera());
-        let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout(128, 55, 10).unwrap()), 128, 55);
+        let shown = text(&blocks(&scene(&session, &camera, Asked::Nothing), &layout(128, 55, Grid::one(10)).unwrap()), 128, 55);
         for expected in ["not connected", "Ready to send 3 entries, 8 B", "ready  d/f001 (4 B)"] {
             assert!(shown.contains(expected), "{expected:?} in\n{shown}");
         }

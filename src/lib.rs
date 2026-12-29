@@ -11,5 +11,5 @@ pub use optics::{decode, eyes, render, source};
 pub use payload::{bundle, fountain, protocol};
 pub use receiver::{recv, resend, resume};
 pub use sender::send;
-pub use terminal::{app, board, checklist, control, guide, picker, progress};
+pub use terminal::{app, board, checklist, control, guide, picker, progress, tempo};
 pub use two_way::{inbox, link, log, offer, session};

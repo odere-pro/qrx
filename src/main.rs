@@ -38,9 +38,13 @@ struct LinkArgs {
     once: bool,
     #[arg(long, requires = "once", help = "With --once: print the result as JSON")]
     json: bool,
-    #[arg(long, default_value_t = app::DEFAULT_FPS, help = "Codes per second")]
-    fps: f64,
-    #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version of the data code, 3..40, or `auto`: the largest that fits the window, up to 10")]
+    #[arg(long, default_value = "auto", value_parser = parse_fps, help = "Pictures per second, or `auto`: 5 to 30, by what the other side reads")]
+    fps: Fps,
+    #[arg(long, value_name = "N", default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..), help = "Most data codes on the screen at once while this side sends")]
+    codes: u8,
+    #[arg(long, help = "Show black and white codes only. Without it, a side that sends shows three codes in one, in red, green and blue")]
+    no_colour: bool,
+    #[arg(long, default_value = "auto", value_parser = parse_qr_version, help = "QR version of the data code, 3..40, or `auto`: what gives the most data in this window, up to 20")]
     qr_version: QrVersion,
     #[arg(long, value_name = "SIZE", default_value = "256M", value_parser = parse_size, help = "Largest set of files to send or accept: bytes, or a number with K, M or G, up to 4G")]
     max_size: u64,
@@ -183,6 +187,9 @@ struct VerifyArgs {
 #[derive(Clone, Copy)]
 struct QrVersion(Option<u8>);
 
+#[derive(Clone, Copy)]
+struct Fps(Option<f64>);
+
 fn parse_qr_version(s: &str) -> Result<QrVersion, String> {
     if s.eq_ignore_ascii_case("auto") {
         return Ok(QrVersion(None));
@@ -191,6 +198,13 @@ fn parse_qr_version(s: &str) -> Result<QrVersion, String> {
         Ok(v) if (3..=40).contains(&v) => Ok(QrVersion(Some(v))),
         _ => Err(format!("QR version must be `auto` or 3..40, got {s:?}")),
     }
+}
+
+fn parse_fps(s: &str) -> Result<Fps, String> {
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(Fps(None));
+    }
+    s.parse().map(|fps| Fps(Some(fps))).map_err(|_| format!("pictures per second must be `auto` or a number, got {s:?}"))
 }
 
 fn parse_size(s: &str) -> Result<u64, String> {
@@ -242,8 +256,10 @@ fn run(command: Command) -> Result<u8> {
                 source: args.source.or(args.camera.map(SourceSpec::Camera)),
                 accept_new: !args.ask,
                 once: args.once,
-                fps: args.fps,
+                fps: args.fps.0,
                 qr_version: args.qr_version.0,
+                most_codes: args.codes.into(),
+                colour: !args.no_colour,
                 max_bytes: args.max_size,
                 picture: args.save_picture,
                 test_screen: args.test_screen,

@@ -26,6 +26,7 @@ A folder for each feature keeps its facts and open items next to its code. A rea
 
 - **Imports column:** it lists code imports. Unit tests may import more.
 - **Module paths:** `lib.rs` exports each module again at the crate root. Write `crate::recv`, not `crate::receiver::recv`.
+- **Format:** do not run `cargo fmt`. The code is written by hand with lines up to 140 characters, and the default format changes each file.
 - **Command line:** `main.rs` holds the options, the help text and the exit codes. It holds no transfer logic.
 
 ### Add a module

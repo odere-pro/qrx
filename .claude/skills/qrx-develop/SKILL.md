@@ -14,7 +14,7 @@ description: Continue the development of qrx with the current state, the decisio
 | Two-way app: `qrx` and `qrx <paths>`, modules `session`, `log`, `app`, `board`, `checklist`, `eyes` | Works in tests with two linked binaries and real QR pictures, without a camera |
 | Two-way engine: modules `link`, `offer`, `inbox` | Works in memory and in the app |
 | One-way `send` and `recv` | Works in tests with stored frames, a simulated camera and a pseudo-terminal |
-| A real camera and a real screen | On 2026-12-29 two laptops linked, and the file list arrived. No file transfer is confirmed |
+| A real camera and a real screen | On 2026-12-29 a transfer ran at 1.2 KB/s with one code. No complete transfer is compared with `verify`. Several codes, colour codes and more than 5 pictures/s are not tested with a camera |
 
 This table can be old. Check `git log` and the code before you repeat it.
 
@@ -22,12 +22,12 @@ This table can be old. Check `git log` and the code before you repeat it.
 
 1. Get one real two-way transfer in each direction. Use `docs/live-test.md`, section "Two laptops, linked", and the `qrx-camera-check` skill.
 2. Remove `send`, `recv`, `selftest`, the resend code and the iPhone camera. Do not start before step 1 works. Move each safety test to the new engine first. Keep `sim` and `verify`.
-3. Use the feedback for speed: change the frame rate and the QR version to what the other side can read.
+3. Use the feedback for speed. The frame rate and the colour follow it now (`tempo.rs`). The count and the size of the codes do not.
 4. Update `README.md`, `docs/live-test.md` and these skills. After step 2, `use-qrx` has wrong commands until you change it.
 
 ## Two-way screen
 
-- The data code is on the left, and the system code is to the right of it.
+- The system code is at the top left and never moves. The data codes are to the right of it. A side that sends fills its window with data codes (`board::Grid`).
 - `board::smallest_window` gives the size: 104 x 32 for version 10, and 124 x 42 for version 15.
 - All new files are accepted without a question. With `--ask`, a person chooses: new files are ticked. The same files show "already here". Different files show "replace?" and are not ticked.
 - A pause and a stop act on both sides.

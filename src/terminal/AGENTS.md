@@ -21,6 +21,7 @@ The sender and the receiver show the same states and take the same keys. One fol
 | `board.rs` | The places on the screen and all texts of the app. It draws nothing |
 | `checklist.rs` | The choice of files on the receiving side |
 | `guide.rs` | The prompt for paths and folders |
+| `tempo.rs` | `Tempo`: the pictures per second and the use of colour, from the codes that arrive at the other side |
 | `picker.rs` | The menu, for example for several cameras |
 | `progress.rs` | The progress bar, the file status and what the camera sees |
 | `mod.rs` | The module list of the folder |
@@ -36,4 +37,8 @@ The sender and the receiver show the same states and take the same keys. One fol
 - **Test screen:** `--test-screen` writes both codes as one picture, and `--source watch:` reads the picture of the other process.
 - **Keys:** `control.rs` turns off line input but keeps Ctrl-C as a signal. It restores the terminal in every case.
 - **Redraw:** a second thread draws the progress when the camera gives no picture.
+- **Codes:** `board::Grid` gives the count of data codes that fit. The app uses it only while this side sends, and prefers a grid that leaves a place for the log. The version stays the same for a session, because the packet size depends on it.
+- **Speed:** `Tempo` tries the next speed every 4 s and keeps it only if 5 % more codes arrive each second. It does not try a worse speed again for 60 s. A fixed `--fps` stops this.
+- **Colour:** colour is used only while this side sends, never for the answer of the receiver, because only then `Link::progress` can show that it fails. Below 36 % for two windows, `Tempo` turns colour off and tries again after 60 s, then 120 s, and so on.
+- **Small place:** below 12 rows, the place shows the log, and `h` changes to the files.
 - **Bar:** each coloured part is a block of its own, and the blocks fill the line. An icon must have the width 1 in `progress::width`. Add a new icon there.

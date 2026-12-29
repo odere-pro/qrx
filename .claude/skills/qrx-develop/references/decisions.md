@@ -20,6 +20,8 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 | The receiver skips files that it has, and chooses from the others | 2026-12-28 |
 | No iPhone camera in the two-way version | 2026-12-28 |
 | The app does not change the brightness of the codes. The owner uses the brightness keys of the Mac. macOS gives no manual camera exposure | 2026-12-29 |
+| A sender fills its window with data codes, and the frame rate follows the codes that arrive each second, 5 to 30 pictures/s. The system code stays at the top left, so that the link holds if a part of the screen is out of view | 2026-12-29 |
+| The fastest settings are the default: three codes in one place in red, green and blue, with a change to black and white if less than 36 % is read. The frame layout does not change, and an older receiver still reads the green code | 2026-12-29 |
 | The receiver accepts all new files without a question. `--ask` gives the choice. An existing file is never replaced without `--ask` | 2026-12-29 |
 | The two-way app is built before a real camera transfer works. Its first screen is the camera check | 2026-12-28 |
 
@@ -69,5 +71,6 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 - On 2026-12-28, a second machine ran `recv --source camera:0` three times. The camera gave about 29 pictures each second at 1920x1080, and `decoded` stayed at 0. The cause is not known. `--save-picture` was added for this.
 - The screen capture of the first machine gave no picture within 15 seconds. A missing Screen Recording permission looks like that. It ran in the terminal of a desktop app, not in Terminal or iTerm.
 - While `ffmpeg` waits for a permission, only a kill signal stops it.
+- On 2026-12-29, a real transfer ran at 1.2 KB/s with one code of version 10 at 5 pictures/s. This is the most that these settings give, so the cameras read almost every code.
 - On 2026-12-29, two laptops linked with their cameras. The sender had read 2,921 codes, and the list of 540 entries arrived. In a dark room, no code was read at full brightness. It worked after each screen was 3 to 4 steps darker.
 - `ffmpeg` must run with `-fps_mode passthrough`. Without it, it can repeat one macOS picture thousands of times. This comes from its code, not from a live run.
