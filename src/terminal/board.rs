@@ -14,6 +14,8 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 pub const SYSTEM_VERSION: u8 = 5;
+const FONT_CAN_BE_SMALLER: f32 = 5.0;
+const FONT_IS_SMALL: f32 = 3.5;
 const GAP: usize = 2;
 const ROW_GAP: usize = 1;
 const BAR_ROWS: usize = 1;
@@ -196,6 +198,7 @@ pub struct Scene<'a> {
     pub scroll: Scroll,
     pub hides_files: bool,
     pub rate: Option<Rate>,
+    pub module_px: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -508,7 +511,7 @@ fn advice(scene: &Scene) -> Option<String> {
     }
     let text = match scene.session.look() {
         Look::Linked if scene.session.waits_for_the_other_choice() => "Press enter on the other laptop to accept the files.",
-        Look::Linked => return scene.rate.map(rate_text),
+        Look::Linked => return scene.rate.map(rate_text).or_else(|| scene.module_px.map(size_text)),
         Look::NotSeen => "Turn this screen to the other camera. It does not read this screen yet.",
         Look::OnlySystem => "The small code is read, the large code is not. Move the laptops closer.",
         Look::OnlyData => "The large code is read, the small code is not. Turn the laptops until both codes are in view.",
@@ -537,6 +540,15 @@ fn rate_text(rate: Rate) -> String {
         };
     }
     text
+}
+
+pub fn size_text(module_px: f32) -> String {
+    let text = format!("One square of the other screen is {module_px:.1} camera pixels wide.");
+    match module_px {
+        px if px >= FONT_CAN_BE_SMALLER => text + "\nThe font there can be smaller: more codes fit.",
+        px if px < FONT_IS_SMALL => text + "\nIf codes are lost, make the font there larger.",
+        _ => text,
+    }
 }
 
 fn join_keys(keys: &[String], cols: usize) -> Vec<String> {
@@ -795,6 +807,7 @@ mod tests {
             scroll: Scroll::default(),
             hides_files: false,
             rate: None,
+            module_px: None,
         }
     }
 
@@ -1048,6 +1061,14 @@ mod tests {
             shown.contains("step 59") && shown.contains("h shows the files") && !shown.contains("d/f001"),
             "a small place shows the log first: {shown}"
         );
+    }
+
+    #[test]
+    fn the_receiver_sees_how_large_the_squares_of_the_other_screen_are() {
+        assert_eq!(size_text(4.2), "One square of the other screen is 4.2 camera pixels wide.");
+        assert_eq!(size_text(5.0), "One square of the other screen is 5.0 camera pixels wide.\nThe font there can be smaller: more codes fit.");
+        assert_eq!(size_text(3.4), "One square of the other screen is 3.4 camera pixels wide.\nIf codes are lost, make the font there larger.");
+        assert_eq!(size_text(3.5), "One square of the other screen is 3.5 camera pixels wide.");
     }
 
     #[test]

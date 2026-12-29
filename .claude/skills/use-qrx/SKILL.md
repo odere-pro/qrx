@@ -25,7 +25,7 @@ Give the user one command in each code block. Never answer a macOS permission pr
 1. Check for the binary: `target/release/qrx --version`. If it is missing, run `make build`.
 2. Both machines need the same build and a camera. Ask which machine sends only for the one-way commands.
 3. If the files are private, say that nothing is encrypted. Any camera that sees the screen can read them.
-4. For more than about 5 MB, say how long it takes. The speed depends on the window of the sender: `README.md`, "Speed", has the table. Real cameras confirmed only 1.2 KB each second, so 5 MB needs up to 73 minutes. The defaults are the fastest settings: colour codes, a full window and up to 30 pictures each second. They can be 50 times faster, but no camera has confirmed that.
+4. For more than about 5 MB, say how long it takes. The speed depends on the window of the sender: `README.md`, "Speed", has the table. One real run, on 2026-12-29, gave 32 KB each second on average for 27.25 MB. At that speed, 5 MB needs about 3 minutes. The defaults are the fastest settings: colour codes, a full window and up to 30 pictures each second. No real camera has confirmed the colour codes or a higher speed.
 5. If this is the first real camera transfer on these machines, use the `qrx-camera-check` skill.
 
 ## Commands to give
@@ -39,7 +39,7 @@ Use `qrx` if it is installed, or else `target/release/qrx`.
 | Save into another folder | `qrx -o <folder>` |
 | Quit when everything is sent | `qrx --once` |
 | Choose the files that arrive, or replace different files | `qrx --ask` on the receiving side |
-| Send faster | A full-screen window and a smaller font on the sending side. The app then shows more colour codes |
+| Send faster | A full-screen window and a smaller font on the sending side. The app then shows more codes. The receiving side says under the small code `One square of the other screen is N camera pixels wide.` With N of 5.0 or more, the font of the sender can be smaller. With N below 3.5, make it larger if codes are lost. Both limits are not confirmed with a real camera |
 | Send black and white codes only | `qrx --no-colour` |
 | Keep no log file of the session | `qrx --no-log`. Without it, the app writes one file in `~/.qrx/logs` and prints its path at the end |
 | Refuse a set of files over a size | `qrx --max-size 500M`. Without it, there is no limit |

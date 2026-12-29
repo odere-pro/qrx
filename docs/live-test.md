@@ -101,7 +101,9 @@ This is the test of the two-way app. It also shows if each camera can read the o
 | Version 15 at 10 fps, first direction | | |
 | Version 15 at 10 fps, other direction | | |
 
-Each run writes a log file in `~/.qrx/logs` and prints its path at the end. It has the speed, the percentage read and the camera counts for each 2 s.
+On 2026-12-29, one file of 27.25 MB arrived at 32 KB/s on average, and the app saved it after the SHA-256 matched. That run is not compared with `verify`, so the table stays empty. `.claude/skills/qrx-develop/references/decisions.md` has the numbers.
+
+Each run writes a log file in `~/.qrx/logs` and prints its path at the end. Both laptops write the same lines, with what each side shows and reads for each 2 s. The [Session log](../README.md#link-two-laptops) bullet of the README describes a line.
 
 If only the camera has a tick, stop and run `qrx --save-picture ~/qrx-link.png`. Then read the picture as in the [first camera check](#first-camera-check).
 
@@ -457,7 +459,8 @@ These messages come from the two-way app:
 | `Turn this screen to the other camera.` | This side reads the other one, but not the reverse | Turn this laptop, or change the brightness of its screen: raise it in a bright room, and lower it in a dark room. |
 | `The small code is read, the large code is not.` | A large code is not completely in view, or its squares are too small | Move the laptops until the whole screen is in view, or make the font larger. |
 | `The other side reads N %` with a low N | The pictures change too fast, or the squares are too small | Wait: the app changes the speed by itself. A low number at 20 pictures/s or more is normal. If the speed is 10 or less, make the font larger. |
-| `N % of the colour codes are read, now black and white` | The camera does not separate the colours, or the other laptop has an older build | Install the same build on both laptops. Turn off Night Shift and True Tone. Make the font larger. The app tries colour again later. |
+| `N % of the colour codes are read, now black and white` | Colour codes are not read. The camera does not separate the colours, or the other laptop has an older build | Turn off True Tone and Night Shift on the sending laptop: they change the colours of the screen. This is not confirmed as the cause. Install the same build on both laptops. Make the font larger. The app tries colour again later. |
+| `✗ connection lost` every few seconds | The distance is wrong, so a code is not sharp | Change the distance until both codes are sharp. With this build the small code stays 250 ms, so a short loss does not break the link. |
 | `The other side runs another qrx version or qrx send.` | The builds are different, or the other side runs a one-way command | Run `qrx` from the same commit on both sides. |
 | `✗ camera` | macOS holds the camera back, or another app uses it | Read the message below it. Correct the cause and press `r`. |
 | `N different files are here already and were kept` | qrx never replaces a file by itself | Run `qrx --ask` and tick the files, or use another folder. |

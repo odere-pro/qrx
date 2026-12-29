@@ -19,7 +19,7 @@ use crate::control::{self, Command, State};
 use crate::decode;
 use crate::eyes::{Eyes, Seen};
 use crate::guide::{self, Prompt, Typed, Wanted};
-use crate::journal::{Journal, LAYER_NAMES};
+use crate::journal::{Gauge, Journal, LAYER_NAMES, modules_of};
 use crate::link::{FileStatus, SILENCE, symbol_size_for};
 use crate::log::Mark;
 use crate::offer::Offer;
@@ -29,7 +29,7 @@ use crate::render::{self, QUIET, QrMatrix};
 use crate::send::{self, TerminalGuard};
 use crate::session::{Pane, Session, Settings, Totals};
 use crate::source::{self, Picture, SourceSpec};
-use crate::tempo::{Change, Tempo};
+use crate::tempo::{Change, Phase, Steady, Tempo};
 
 pub const AUTO_VERSION_MAX: u8 = 20;
 const AUTO_VERSION_MIN: u8 = 5;
@@ -146,7 +146,10 @@ struct App<'a> {
     grid: Grid,
     layers: usize,
     tempo: Tempo,
+    steady: Steady,
+    phase: Phase,
     journal: Journal,
+    gauge: Gauge,
     codes: Option<Codes>,
     codes_changed: bool,
     size: (u16, u16),
@@ -278,7 +281,7 @@ impl<'a> App<'a> {
         let (cols, rows) = terminal_size();
         let start = json!({
             "qrx": env!("CARGO_PKG_VERSION"),
-            "unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs()),
+            "unix": unix_now(),
             "window": [cols, rows],
             "grid": { "version": best.version, "across": best.across, "down": best.down },
             "fps": opts.fps,
@@ -300,7 +303,10 @@ impl<'a> App<'a> {
             grid: Grid::one(best.version),
             layers: 1,
             tempo: Tempo::new(opts.fps, opts.colour),
+            steady: Steady::default(),
+            phase: Phase::default(),
             journal,
+            gauge: Gauge::default(),
             codes: None,
             codes_changed: false,
             size: terminal_size(),
@@ -325,6 +331,9 @@ impl<'a> App<'a> {
             self.take_offer()?;
             self.follow_the_question();
             self.follow_the_transfer(started.elapsed());
+            if let Some(shift) = self.phase.follow(started.elapsed(), self.session.progress(), self.tempo.fps()) {
+                next_code += shift;
+            }
             self.keep_journal(started.elapsed());
             let now = Instant::now();
             if now >= next_code && self.layout().is_some() {
@@ -360,6 +369,9 @@ impl<'a> App<'a> {
                     self.camera.label = Some(label);
                 }
                 Seen::Picture(reading) => {
+                    let system_bytes = render::capacity(SYSTEM_VERSION, SYSTEM_EC)?;
+                    let modules = |bytes| modules_of(bytes, system_bytes, DATA_EC);
+                    self.gauge.add(started.elapsed(), &reading.sizes, reading.span, reading.size, modules);
                     self.journal.picture(&reading);
                     let is_unclear = reading.codes.is_empty() && reading.sight == decode::Sight::Unreadable;
                     self.session.read(&reading.codes, is_unclear, started.elapsed())?;
@@ -418,19 +430,41 @@ impl<'a> App<'a> {
         if !self.journal.is_due(now) {
             return;
         }
-        let (progress, counts) = (self.session.progress(), self.journal.counts());
+        let (progress, size, sight, link) = (self.session.progress(), self.gauge.size(), self.session.sight(), self.session.counts());
+        let flow = |pane: Option<&Pane>| {
+            pane.map(|pane| json!({ "bytes": pane.moved_bytes(), "of": pane.wanted_bytes(), "files": pane.flow.files, "of_files": pane.flow.all_files }))
+        };
+        let mut camera = json!(self.journal.counts());
+        camera["module_px"] = json!(size.map(|size| size.module_px));
+        camera["fill"] = json!(size.map(|size| size.fill));
         let sample = json!({
+            "unix": unix_now(),
             "state": self.session.state().label(),
             "look": format!("{:?}", self.session.look()),
             "window": [self.size.0, self.size.1],
-            "version": self.grid.version,
-            "places": self.grid.codes(),
-            "colour": self.layers > 1,
-            "fps": self.tempo.fps(),
-            "read_percent": self.tempo.read_percent(),
-            "shown": progress.map(|progress| progress.shown),
-            "held": progress.map(|progress| progress.held),
-            "camera": counts,
+            "show": {
+                "version": self.grid.version,
+                "places": self.grid.codes(),
+                "colour": self.layers > 1,
+                "fps": self.tempo.fps(),
+                "shifts": self.phase.shifts(),
+                "shown": progress.map(|progress| progress.shown),
+                "held": progress.map(|progress| progress.held),
+                "read_percent": self.tempo.read_percent(),
+            },
+            "sending": flow(self.session.sending()),
+            "receiving": flow(self.session.receiving()),
+            "link": {
+                "data": link.data,
+                "system": link.system,
+                "own": link.own,
+                "other_session": link.other_session,
+                "other_version": link.other_version,
+                "damaged": link.damaged,
+                "foreign": link.foreign,
+            },
+            "sight": { "reads_system": sight.reads_system, "reads_data": sight.reads_data, "is_seen": sight.is_seen },
+            "camera": camera,
             "layers": LAYER_NAMES,
         });
         self.journal.note(now, "sample", sample);
@@ -449,6 +483,7 @@ impl<'a> App<'a> {
 
     fn next_codes(&mut self) -> Result<()> {
         let (data, system) = self.session.many_codes(self.grid.codes() * self.layers);
+        let system = self.steady.show(self.started.elapsed(), system);
         let codes = Codes {
             layers: if data.len() == self.grid.codes() * self.layers { self.layers } else { 1 },
             data: data.iter().map(|data| render::encode_qr(data, self.grid.version, DATA_EC)).collect::<Result<_>>()?,
@@ -607,6 +642,7 @@ impl<'a> App<'a> {
             scroll,
             hides_files: self.hides_files,
             rate,
+            module_px: self.gauge.size().map(|size| size.module_px),
         }
     }
 
@@ -667,6 +703,11 @@ impl<'a> App<'a> {
             exit_code,
         }
     }
+}
+
+fn unix_now() -> f64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (now.as_secs_f64() * 1000.0).round() / 1000.0
 }
 
 fn draw_block(out: &mut impl Write, block: &Block) -> Result<()> {

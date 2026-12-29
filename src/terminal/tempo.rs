@@ -4,12 +4,18 @@ use crate::link::Progress;
 
 const STEPS: [f64; 8] = [5.0, 7.5, 10.0, 12.5, 15.0, 20.0, 24.0, 30.0];
 const FIRST_STEP: usize = 4;
+const CALM: f64 = 5.0;
 const WINDOW: Duration = Duration::from_secs(4);
 const TRIES_AGAIN_AFTER: Duration = Duration::from_secs(60);
 const GAIN: f64 = 1.05;
 const READS_BADLY: f64 = 0.6;
 const COLOUR_FAILS_BELOW: f64 = 0.36;
 const COLOUR_WINDOWS: u8 = 2;
+const SYSTEM_EVERY: Duration = Duration::from_millis(250);
+const PHASE_WINDOW: Duration = Duration::from_secs(2);
+const PHASE_READS_BADLY: f64 = 0.8;
+const PHASE_SHIFTS: [f64; 2] = [0.25, 0.75];
+const PHASE_HOLDS: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Change {
@@ -69,7 +75,7 @@ impl Tempo {
     }
 
     pub fn fps(&self) -> f64 {
-        self.fixed.unwrap_or(STEPS[self.step])
+        self.fixed.unwrap_or(if self.from.is_some() { STEPS[self.step] } else { CALM })
     }
 
     pub fn is_in_colour(&self) -> bool {
@@ -130,6 +136,73 @@ impl Tempo {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct Steady {
+    shown: Option<(Duration, Vec<u8>)>,
+}
+
+impl Steady {
+    pub fn show(&mut self, now: Duration, fresh: Vec<u8>) -> Vec<u8> {
+        match &self.shown {
+            Some((since, code)) if now.saturating_sub(*since) < SYSTEM_EVERY => code.clone(),
+            _ => {
+                self.shown = Some((now, fresh.clone()));
+                fresh
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Phase {
+    from: Option<(Duration, Progress)>,
+    shifts: u32,
+    is_bad: bool,
+    way: usize,
+    moved_at: Option<Duration>,
+    lasted: [Option<Duration>; 2],
+}
+
+impl Phase {
+    pub fn follow(&mut self, now: Duration, progress: Option<Progress>, fps: f64) -> Option<Duration> {
+        let Some(progress) = progress else {
+            self.from = None;
+            return None;
+        };
+        let (since, before) = *self.from.get_or_insert((now, progress));
+        if before.object != progress.object || progress.held < before.held || progress.shown < before.shown {
+            self.from = Some((now, progress));
+            return None;
+        }
+        let (shown, held) = (progress.shown - before.shown, progress.held - before.held);
+        if now.saturating_sub(since) < PHASE_WINDOW || shown == 0 {
+            return None;
+        }
+        self.from = Some((now, progress));
+        if held as f64 / shown as f64 >= PHASE_READS_BADLY {
+            self.is_bad = false;
+            return None;
+        }
+        if !std::mem::replace(&mut self.is_bad, true) {
+            self.lasted[self.way] = self.moved_at.map(|at| now.saturating_sub(at)).or(self.lasted[self.way]);
+            let other = 1 - self.way;
+            let is_better = match (self.lasted[self.way], self.lasted[other]) {
+                (Some(this), None) => this < PHASE_HOLDS,
+                (Some(this), Some(that)) => that > this,
+                _ => false,
+            };
+            self.way = if is_better { other } else { self.way };
+        }
+        self.moved_at = Some(now);
+        self.shifts += 1;
+        Some(Duration::from_secs_f64(PHASE_SHIFTS[self.way] / fps))
+    }
+
+    pub fn shifts(&self) -> u32 {
+        self.shifts
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,9 +228,7 @@ mod tests {
 
     #[test]
     fn the_pictures_get_faster_while_more_codes_arrive_each_second() {
-        let mut tempo = Tempo::new(None, false);
-        assert_eq!(tempo.fps(), 15.0);
-        assert_eq!(speeds(&mut tempo, 30, |_| 1.0), [20.0, 24.0, 30.0]);
+        assert_eq!(speeds(&mut Tempo::new(None, false), 30, |_| 1.0), [20.0, 24.0, 30.0]);
         assert_eq!(speeds(&mut Tempo::new(None, false), 30, |_| 0.75), [20.0, 24.0, 30.0], "lost codes cost nothing if more arrive");
     }
 
@@ -182,7 +253,27 @@ mod tests {
         assert_eq!((fixed.fps(), fixed.read_percent()), (60.0, Some(10)));
         let mut tempo = Tempo::new(None, false);
         assert_eq!(tempo.follow(Duration::from_secs(100), None), None);
-        assert_eq!((tempo.fps(), tempo.read_percent()), (15.0, None));
+        assert_eq!((tempo.fps(), tempo.read_percent()), (CALM, None));
+    }
+
+    #[test]
+    fn the_pictures_are_slow_until_there_is_an_answer_to_follow() {
+        let progress = Progress { object: Object { id: 7, kind: Kind::List }, shown: 0, held: 0 };
+        let mut tempo = Tempo::new(None, false);
+        assert_eq!(tempo.fps(), 5.0, "no answer yet");
+        assert_eq!(tempo.follow(Duration::from_secs(1), Some(progress)), None);
+        assert_eq!(tempo.fps(), 15.0, "an answer is followed");
+        assert_eq!(tempo.follow(Duration::from_secs(2), None), None);
+        assert_eq!(tempo.fps(), 5.0, "the answer is gone");
+        assert_eq!(speeds(&mut tempo, 30, |_| 1.0), [20.0, 24.0, 30.0]);
+        assert_eq!(tempo.follow(Duration::from_secs(40), None), None);
+        assert_eq!(tempo.fps(), 5.0, "the speed that was found does not stay without an answer");
+        let mut fixed = Tempo::new(Some(24.0), false);
+        assert_eq!(fixed.fps(), 24.0);
+        assert_eq!(fixed.follow(Duration::from_secs(1), Some(progress)), None);
+        assert_eq!(fixed.fps(), 24.0);
+        assert_eq!(fixed.follow(Duration::from_secs(2), None), None);
+        assert_eq!(fixed.fps(), 24.0);
     }
 
     #[test]
@@ -211,5 +302,123 @@ mod tests {
         assert_eq!([colour.follow(at(139), 0.9), colour.follow(at(140), 0.9)], [None, Some(true)], "60 s later, not 120 s");
         assert_eq!([colour.follow(at(144), 0.1), colour.follow(at(148), 0.1)], [None, Some(false)]);
         assert_eq!([colour.follow(at(267), 0.9), colour.follow(at(268), 0.9)], [None, Some(true)], "no good window: the wait is 120 s");
+    }
+
+    #[test]
+    fn the_small_code_stays_the_same_for_a_quarter_of_a_second() {
+        let at = Duration::from_millis;
+        let mut steady = Steady::default();
+        assert_eq!(steady.show(at(1000), vec![1]), [1]);
+        assert_eq!(steady.show(at(1033), vec![2]), [1]);
+        assert_eq!(steady.show(at(1249), vec![3]), [1]);
+        assert_eq!(steady.show(at(1250), vec![4]), [4], "250 ms after the code was first shown");
+        assert_eq!(steady.show(at(1499), vec![5]), [4], "the time counts from the first picture of a code");
+        assert_eq!(steady.show(at(1500), vec![6]), [6]);
+    }
+
+    #[test]
+    fn pictures_that_are_read_badly_for_two_seconds_come_a_quarter_of_a_picture_later() {
+        let at = Duration::from_millis;
+        let list = |shown, held| Some(Progress { object: Object { id: 7, kind: Kind::List }, shown, held });
+        let answer = |shown, held| Some(Progress { object: Object { id: 8, kind: Kind::Answer }, shown, held });
+        let mut phase = Phase::default();
+        assert_eq!(phase.follow(at(0), list(0, 0), 30.0), None);
+        assert_eq!(phase.follow(at(1900), list(300, 0), 30.0), None, "the window is 2 s");
+        assert_eq!(phase.follow(at(2000), list(360, 288), 30.0), None, "80 % is read well");
+        assert_eq!(phase.shifts(), 0);
+        assert_eq!(phase.follow(at(4000), list(720, 575), 30.0), Some(Duration::from_secs_f64(0.25 / 30.0)));
+        assert_eq!(phase.follow(at(6000), list(900, 575), 15.0), Some(Duration::from_secs_f64(0.25 / 15.0)), "always the same direction");
+        assert_eq!(phase.shifts(), 2);
+        assert_eq!(phase.follow(at(8000), list(900, 575), 30.0), None, "nothing was shown");
+        assert_eq!(phase.follow(at(8100), list(960, 575), 30.0), Some(Duration::from_secs_f64(0.25 / 30.0)));
+        assert_eq!(phase.follow(at(9000), None, 30.0), None);
+        assert_eq!(phase.follow(at(10100), list(1500, 575), 30.0), None, "a missing answer starts a new window");
+        assert_eq!(phase.follow(at(12000), list(2100, 575), 30.0), None);
+        assert_eq!(phase.follow(at(12100), answer(60, 0), 30.0), None, "another object starts a new window");
+        assert_eq!(phase.follow(at(13000), answer(30, 0), 30.0), None, "a count that goes down starts a new window");
+        assert_eq!(phase.follow(at(14900), answer(600, 0), 30.0), None);
+        assert_eq!(phase.follow(at(15000), answer(630, 0), 30.0), Some(Duration::from_secs_f64(0.25 / 30.0)));
+        assert_eq!(phase.shifts(), 4);
+    }
+
+    const PICTURE: f64 = 1.0 / 30.0;
+    const EXPOSURE: f64 = 0.006;
+    const CAMERA_STARTS: f64 = 0.010;
+    const CODES: u32 = 6;
+
+    struct Seen {
+        longest_blind: f64,
+        held_share: f64,
+        shifts: u32,
+    }
+
+    fn drifting_camera(seconds: u32, drift: f64, moves_the_clock: bool) -> Seen {
+        let object = Object { id: 7, kind: Kind::List };
+        let mut phase = Phase::default();
+        let (mut changes, mut next_change) = (Vec::new(), 0.0);
+        let (mut camera, mut last_clean, mut longest_blind) = (CAMERA_STARTS, CAMERA_STARTS, 0.0_f64);
+        let (mut last_held, mut held) = (None, 0);
+        for tick in 1..=seconds as u64 * 10 {
+            let now = tick as f64 / 10.0;
+            while next_change <= now {
+                changes.push(next_change);
+                next_change += PICTURE;
+            }
+            while camera + EXPOSURE <= now {
+                let picture = changes.iter().rposition(|change| *change <= camera + EXPOSURE).filter(|at| changes[*at] < camera);
+                if let Some(picture) = picture {
+                    (longest_blind, last_clean) = (longest_blind.max(camera - last_clean), camera);
+                    if last_held != Some(picture) {
+                        (last_held, held) = (Some(picture), held + 1);
+                    }
+                }
+                camera += PICTURE * drift;
+            }
+            let progress = Progress { object, shown: CODES * changes.len() as u32, held: CODES * held };
+            let shift = phase.follow(Duration::from_millis(100 * tick), Some(progress), 1.0 / PICTURE);
+            if moves_the_clock {
+                next_change += shift.map_or(0.0, |shift| shift.as_secs_f64());
+            }
+        }
+        let longest_blind = longest_blind.max(seconds as f64 - last_clean);
+        Seen { longest_blind, held_share: held as f64 / changes.len() as f64, shifts: phase.shifts() }
+    }
+
+    #[test]
+    fn a_camera_that_drifts_into_the_picture_change_is_moved_out_of_it() {
+        let alone = drifting_camera(120, 1.0007, false);
+        assert!(alone.longest_blind > 5.0, "without a move the camera is blind for {:.1} s", alone.longest_blind);
+        let moved = drifting_camera(120, 1.0007, true);
+        assert!(moved.longest_blind < 5.0, "blind for {:.1} s after {} moves", moved.longest_blind, moved.shifts);
+        assert!(moved.held_share > 0.85, "{:.3} of the pictures are held after {} moves", moved.held_share, moved.shifts);
+    }
+
+    #[test]
+    fn the_clock_moves_help_for_a_slower_and_for_a_faster_camera() {
+        for drift in [0.9980, 0.9990, 0.9997, 1.0003, 1.0010, 1.0020] {
+            let (alone, moved) = (drifting_camera(240, drift, false), drifting_camera(240, drift, true));
+            assert!(moved.longest_blind < 3.0, "drift {drift}: blind for {:.1} s", moved.longest_blind);
+            assert!(moved.held_share > alone.held_share + 0.05, "drift {drift}: {:.3} with moves, {:.3} without", moved.held_share, alone.held_share);
+        }
+    }
+
+    #[test]
+    fn a_move_that_does_not_hold_for_twenty_seconds_goes_the_other_way_next_time() {
+        let object = Object { id: 7, kind: Kind::List };
+        let mut phase = Phase::default();
+        let (mut shown, mut held) = (0, 0);
+        let mut windows = |phase: &mut Phase, reads: &[u32]| -> Vec<Option<u64>> {
+            let moves = reads.iter().map(|read| {
+                let moved = phase.follow(Duration::from_secs(2 * (shown / 100) as u64), Some(Progress { object, shown, held }), 25.0);
+                (shown, held) = (shown + 100, held + read);
+                moved.map(|moved| moved.as_millis() as u64)
+            });
+            moves.collect()
+        };
+        assert_eq!(windows(&mut phase, &[10, 95, 95, 10]), [None, Some(10), None, None], "the first move is a quarter of 40 ms");
+        assert_eq!(windows(&mut phase, &[95]), [Some(30)], "the loss came back after 6 s: three quarters go the other way");
+        assert_eq!(windows(&mut phase, &[95; 12]), [None; 12]);
+        assert_eq!(windows(&mut phase, &[10, 10, 95]), [None, Some(30), Some(30)], "this way held for 26 s, so it stays");
+        assert_eq!(phase.shifts(), 4);
     }
 }

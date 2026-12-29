@@ -13,5 +13,5 @@ timestamp: 2026-12-28T19:23:27Z
 | The camera of the second machine decoded nothing | The cause is not known. Do the first camera check of `docs/live-test.md` with `--save-picture` | owner |
 | The screen device on macOS 27 gave no picture | The run needs the Screen Recording permission in a regular terminal app | owner |
 | `--source iphone` has no test with a real iPhone | Options C and D of `docs/live-test.md` need the hardware | owner |
-| Colour codes have no test with a real camera | The test camera in `decode.rs` is a model. How much a laptop camera blurs colours is not known | owner |
+| Colour codes are not confirmed with a real camera | The first real run, on 2026-12-29, read no red and no blue code. The sending laptop probably had True Tone on, so the result is not final. Test again with True Tone off. The test camera in `decode.rs` is a model | owner |
 | The `v4l2` camera path on Linux has never run | No Linux machine with a camera was used | owner |
