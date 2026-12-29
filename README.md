@@ -8,7 +8,7 @@ receiver:  camera / images / video -> QR decode -> RaptorQ -> SHA-256 check -> u
 ```
 
 > [!note]
-> The tests use stored frames and a simulated camera. A transfer between two laptops ran through their cameras on 2026-12-29 at 1.2 KB/s. No complete transfer is compared with `verify` yet. [docs/live-test.md](docs/live-test.md#two-laptops-linked) has the first check.
+> The tests use stored frames and a simulated camera. On 2026-12-29, one file of 27.25 MB moved between two laptops through their cameras at 32 KB/s on average. No transfer is compared with `verify` yet, and colour codes are not confirmed with a real camera. [docs/live-test.md](docs/live-test.md#two-laptops-linked) has the first check.
 
 ## Speed
 
@@ -179,12 +179,14 @@ Exit codes: `0` finished, `1` an error or a file that failed, `2` the other side
   | 240 x 66, a full screen of 16 inches | 2 | 4.5 KB | 67 KB/s | 134 KB/s |
   | 300 x 80, a smaller font | 6 | 6.0 KB | 90 KB/s | 180 KB/s |
 
-  These numbers are the most that the settings give. With `--no-colour`, each number is one third. Two linked apps without a camera sent 2.86 MB in 30 s. Real cameras confirmed only 1.2 KB/s, with one black and white code at 5 pictures/s.
-- **Colour codes:** one place holds three codes, in red, green and blue. Both laptops need this build. A camera that blurs colours reads only the green code. If the other side reads less than 36 % for 8 s, the sender changes to black and white and tries colour again later. Turn off Night Shift and True Tone, because they change the colours.
-- **Pictures per second:** the app starts at 15 and tries the next speed every 4 s. It keeps a speed only if more codes arrive each second. Lost codes cost nothing, because each code repairs any other.
-- **Size of the squares:** one square of a code is as wide as one character. Make the font smaller to get smaller squares and more codes. Make it larger if the other side reads little at 10 pictures/s or less, or if the colour codes are not read.
+  These numbers are the most that the settings give. With `--no-colour`, each number is one third. Two linked apps without a camera sent 2.86 MB in 30 s. Real cameras did not confirm these numbers. On 2026-12-29, one file of 27.25 MB arrived at 32 KB/s on average. With 6 black and white data codes on the screen, that run gave 40 KB/s on average. The camera read no red and no blue code.
+- **Colour codes:** one place holds three codes, in red, green and blue. Both laptops need this build. A camera that blurs colours reads only the green code. If the other side reads less than 36 % for 8 s, the sender changes to black and white and tries colour again later. Turn off Night Shift and True Tone, because they change the colours. In the first real run, True Tone was probably on, and the camera read no red and no blue code. This result is not final.
+- **Pictures per second:** a transfer starts at 15, and the app tries the next speed every 4 s, up to 30. It keeps a speed only if more codes arrive each second. Lost codes cost nothing, because each code repairs any other. A side that has no answer to follow shows 5 pictures each second. This is before the link, while the link is lost, while the side waits, and on a side that only receives. A fixed `--fps N` is not affected.
+- **Small code:** it changes at most 4 times each second. A camera picture that mixes two screen pictures thus still reads it.
+- **Picture clock:** every 2 s, the sender compares the codes that arrived with the codes that it showed. If less than 80 % arrived, its next picture comes a quarter of a picture period later. If the loss comes back within 20 s, the next move is three quarters, which is the other direction, and the sender keeps the direction that held longer. This moves the screen pictures away from the moment when the camera takes its picture. Only a model of a drifting camera has tested this, not a real camera.
+- **Size of the squares:** one square of a code is as wide as one character. Make the font smaller to get smaller squares and more codes. Make it larger if the other side reads little at 10 pictures/s or less, or if the colour codes are not read. While it is linked and reads data codes, the side that receives says under the small code: `One square of the other screen is N camera pixels wide.` With N of 5.0 or more it adds `The font there can be smaller: more codes fit.` With N below 3.5 it adds `If codes are lost, make the font there larger.` The limits 5.0 and 3.5 come from the simulated camera and are not confirmed with a real camera.
 - **Size:** the app has no limit for a set of files. It sends them in batches of 256 KB, and a larger file is one batch. One file can hold at most 1,048,576 packets: about 250 MB with version 10 and 720 MB with version 18. The time is the real limit: 1 GB needs more than 2 hours at 130 KB/s.
-- **Session log:** each run of the app writes one file, `~/.qrx/logs/qrx-<time>-<process>.jsonl`, and prints its path at the end. Each line is one JSON object: `start` with the settings, `log` with a line of the screen log, `sample` every 2 s, and `end` with the result. A sample has the pictures per second, the percentage that the other side reads, and the camera counts: pictures, picture size, decode time, and the codes found and read in the gray picture and in the red, green and blue layers. The file holds file names and sizes, but no file content, and only you can read it. It grows by less than 1 MB for each hour. Delete old files when you do not need them.
+- **Session log:** each run of the app writes one file, `~/.qrx/logs/qrx-<time>-<process>.jsonl`, and prints its path at the end. Each line is one JSON object: `start` with the settings, `log` with a line of the screen log, `sample` every 2 s, and `end` with the result. Both laptops write the same lines. A sample has the clock time `unix`, what this side shows (`show`), the progress in each direction (`sending`, `receiving`), the codes read by kind (`link`), and what the camera sees (`sight`, `camera`). A field that does not apply is `null`. The log of each laptop stays on that laptop: use `unix` to align the two. [src/terminal/AGENTS.md](src/terminal/AGENTS.md) names each field. The file holds file names and sizes, but no file content, and only you can read it. It grows by 1 to 2 MB for each hour. Delete old files when you do not need them.
 - **Scripts:** the app needs a terminal. Without one, `qrx` prints the help text and gives exit code `1`.
 
 ### One-way commands
@@ -560,7 +562,7 @@ RaptorQ repairs missing packets but not wrong ones, so the CRC drops any damaged
 | `src/terminal/app.rs` | two-way app: camera thread, keys and the live loop |
 | `src/terminal/board.rs`, `src/terminal/checklist.rs` | two-way screen: places, texts and the choice of files |
 | `src/terminal/guide.rs`, `src/terminal/picker.rs` | path prompt and menus |
-| `src/terminal/tempo.rs` | pictures per second of the two-way app, from what the other side reads |
+| `src/terminal/tempo.rs` | pictures per second, colour, rate of the small code and picture clock of the two-way app |
 | `src/terminal/control.rs` | states of a transfer, and the keys that pause and stop |
 | `src/two_way/link.rs` | two-way engine: both directions, pause, stop, repeats |
 | `src/two_way/log.rs` | log lines, speed and time left of the two-way app |

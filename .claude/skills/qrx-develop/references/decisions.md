@@ -22,7 +22,9 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 | The app does not change the brightness of the codes. The owner uses the brightness keys of the Mac. macOS gives no manual camera exposure | 2026-12-29 |
 | A sender fills its window with data codes, and the frame rate follows the codes that arrive each second, 5 to 30 pictures/s. The system code stays at the top left, so that the link holds if a part of the screen is out of view | 2026-12-29 |
 | The fastest settings are the default: three codes in one place in red, green and blue, with a change to black and white if less than 36 % is read. The frame layout does not change, and an older receiver still reads the green code | 2026-12-29 |
+| Colour codes stay the default for now, after the first real run read no red and no blue code. The owner wants a new test with True Tone off | 2026-12-29 |
 | The app keeps a log file for each session in `~/.qrx/logs`, with numbers for each 2 s, so that an agent can read what happened in a real run. The owner asked for it | 2026-12-29 |
+| Both laptops write the same log lines, so that the two logs can be compared | 2026-12-29 |
 | The receiver accepts all new files without a question. `--ask` gives the choice. An existing file is never replaced without `--ask` | 2026-12-29 |
 | The two-way app is built before a real camera transfer works. Its first screen is the camera check | 2026-12-28 |
 
@@ -69,6 +71,12 @@ Why qrx works as it does. Change a row only if the owner agrees or a test proves
 
 ## What real hardware showed
 
+- On 2026-12-29, the first complete real transfer ran between two laptops of 16 inches. One file of 27.25 MB arrived in 859 s after the link, 32 KB/s on average. The app saved the file after the SHA-256 matched. The result is not compared with `qrx verify`.
+  - **Source:** the numbers come from the session log of the receiving laptop only. The camera gave 30 pictures each second at 1920x1080, and one picture was read in about 10 ms.
+  - **Black and white:** the camera read 6 of 6 data codes in a picture (98 %). This gave 40 KB/s on average and 50 KB/s in the best stretches. This was 74 % of the time.
+  - **Colour:** the sender tried colour 12 times, which was 11 % of the time. The camera read no red and no blue data code, and at most 2 of 6 green ones. 5 of the 10 losses of the link came during a colour try or right after it. The sending laptop probably had True Tone on (the owner said so afterwards), so the colour result is not final.
+  - **Small code lost:** in three stretches of 14 to 22 s, the camera read the six large codes in each picture but not the small code. The large codes did not change then, and the small code changed with each picture. Likely cause, not confirmed: the sender showed 30 pictures each second and the camera takes 30. The two clocks drift, so each camera picture mixes two screen pictures.
+  - **No code:** in one stretch of 43 s, the camera saw no code at all. The cause is not known.
 - On 2026-12-28, a second machine ran `recv --source camera:0` three times. The camera gave about 29 pictures each second at 1920x1080, and `decoded` stayed at 0. The cause is not known. `--save-picture` was added for this.
 - The screen capture of the first machine gave no picture within 15 seconds. A missing Screen Recording permission looks like that. It ran in the terminal of a desktop app, not in Terminal or iTerm.
 - While `ffmpeg` waits for a permission, only a kill signal stops it.

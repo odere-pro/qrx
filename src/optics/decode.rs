@@ -1,5 +1,5 @@
 use image::{GrayImage, imageops};
-use zxingcpp::{BarcodeFormat, ImageFormat, ImageView};
+use zxingcpp::{BarcodeFormat, ImageFormat, ImageView, Position};
 
 use crate::protocol::{Frame, FrameError};
 use crate::source::Picture;
@@ -47,6 +47,30 @@ pub struct Reading {
     pub read: [u32; 4],
     pub size: (u32, u32),
     pub millis: u32,
+    pub sizes: Vec<(u32, u32)>,
+    pub span: (u32, u32),
+}
+
+type Corners = [(i32, i32); 4];
+
+fn corners(position: &Position) -> Corners {
+    [position.top_left, position.top_right, position.bottom_right, position.bottom_left].map(|point| (point.x, point.y))
+}
+
+fn side(corners: &Corners) -> u32 {
+    let edge = |at: usize| {
+        let ((x, y), (next_x, next_y)) = (corners[at], corners[(at + 1) % 4]);
+        f64::from(next_x - x).hypot(f64::from(next_y - y))
+    };
+    ((0..4).map(edge).sum::<f64>() / 4.0).round() as u32
+}
+
+fn span(codes: &[Corners]) -> (u32, u32) {
+    let extent = |axis: fn(&(i32, i32)) -> i32| {
+        let along = codes.iter().flatten().map(axis);
+        along.clone().max().zip(along.min()).map_or(0, |(last, first)| (last - first) as u32)
+    };
+    (extent(|point| point.0), extent(|point| point.1))
 }
 
 pub trait QrDecoder {
@@ -74,11 +98,14 @@ impl QrDecoder for ZxingDecoder {
             .try_rotate(false)
             .return_errors(true);
         let found = reader.from(view).unwrap_or_default();
-        let codes: Vec<Vec<u8>> = found.iter().filter(|code| code.is_valid()).map(|code| code.bytes()).collect();
+        let valid: Vec<_> = found.iter().filter(|code| code.is_valid()).collect();
+        let codes: Vec<Vec<u8>> = valid.iter().map(|code| code.bytes()).collect();
+        let places: Vec<Corners> = valid.iter().map(|code| corners(&code.position())).collect();
+        let sizes = codes.iter().zip(&places).map(|(code, place)| (code.len() as u32, side(place))).collect();
         let unreadable = if found.len() > codes.len() { Sight::Unreadable } else { Sight::Nothing };
         let sight = codes.iter().map(|code| Sight::of(code)).fold(unreadable, Sight::max);
         let (found, read) = ([found.len() as u32, 0, 0, 0], [codes.len() as u32, 0, 0, 0]);
-        Reading { codes, sight, found, read, size: image.dimensions(), millis: 0 }
+        Reading { codes, sight, found, read, size: image.dimensions(), millis: 0, sizes, span: span(&places) }
     }
 }
 
@@ -102,6 +129,9 @@ pub fn read_picture(picture: &Picture) -> Reading {
     let mut all = Reading { size: (width, height), ..Reading::default() };
     for (layer, reading) in readings.into_iter().enumerate() {
         (all.found[layer], all.read[layer]) = (reading.found[0], reading.read[0]);
+        if layer == 0 {
+            (all.sizes, all.span) = (reading.sizes, reading.span);
+        }
         all.sight = all.sight.max(reading.sight);
         for code in reading.codes {
             if !all.codes.contains(&code) {
@@ -175,6 +205,83 @@ mod tests {
         assert_eq!(read(Picture::Gray(imageops::grayscale(&screen))), (2, true, 3), "a reader without colour still gets the green layer");
         let (layers, small, _) = read(Picture::Colour(colour_camera(&screen, 0.15, 2.0)));
         assert!(layers < 6 && small, "a camera that blurs the colours loses layers, {layers} are read, but it keeps the link");
+    }
+
+    fn filled(version: u8, seed: usize) -> Vec<u8> {
+        (0..capacity(version, EcLevel::L).unwrap()).map(|at| ((at + seed) * 37 % 256) as u8).collect()
+    }
+
+    fn near(seen: (u32, u32), expected: (u32, u32), pixels: u32) -> bool {
+        seen.0.abs_diff(expected.0) <= pixels && seen.1.abs_diff(expected.1) <= pixels
+    }
+
+    #[test]
+    fn the_side_of_a_code_is_its_modules_times_the_pixels_of_a_module() {
+        let data = filled(10, 0);
+        let code = encode_qr(&data, 10, EcLevel::L).unwrap();
+        for px in [4u32, 7] {
+            let sharp = to_image(&code, px, QUIET);
+            assert_eq!(ZxingDecoder.read(&sharp).span, (57 * px, 57 * px), "the corners are the outer corners of the code at {px} px");
+            for image in [imageops::blur(&sharp, 1.5), sharp] {
+                let sizes = ZxingDecoder.read(&image).sizes;
+                let [(bytes, side)] = sizes[..] else { panic!("one code at {px} px for each module, {sizes:?}") };
+                let module = f64::from(side) / f64::from(17 + 4 * 10);
+                assert_eq!(bytes as usize, data.len());
+                assert!((module / f64::from(px) - 1.0).abs() < 0.04, "{module} px for each module, drawn with {px}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_sizes_and_the_span_cover_the_codes_that_are_read() {
+        let data: Vec<_> = (0..3).map(|seed| encode_qr(&filled(10, seed), 10, EcLevel::L).unwrap()).collect();
+        let screen = on_one_screen(&data, 2, &encode_qr(b"system", 5, EcLevel::M).unwrap(), 4);
+        let margin = (4 + QUIET as u32) * 4;
+        let covered = (screen.width() - 2 * margin, screen.height() - 2 * margin);
+        let reading = ZxingDecoder.read(&screen);
+        let lengths: Vec<u32> = reading.codes.iter().map(|code| code.len() as u32).collect();
+        let mut sizes = reading.sizes.clone();
+        assert_eq!((reading.codes.len(), reading.span), (4, covered));
+        assert_eq!(reading.sizes.iter().map(|size| size.0).collect::<Vec<u32>>(), lengths, "the sizes keep the order of the codes");
+        sizes.sort_unstable();
+        assert_eq!(sizes, [(6, 37 * 4), (271, 57 * 4), (271, 57 * 4), (271, 57 * 4)]);
+        for percent in [75, 130] {
+            let (width, height) = (screen.width() * percent / 100, screen.height() * percent / 100);
+            let camera = imageops::blur(&imageops::resize(&screen, width, height, imageops::FilterType::Triangle), 1.2);
+            let seen = ZxingDecoder.read(&camera);
+            let expected = (covered.0 * percent / 100, covered.1 * percent / 100);
+            assert!(seen.sizes.len() == 4 && near(seen.span, expected, 2), "{percent}%: {:?} of {expected:?}, {:?}", seen.span, seen.sizes);
+        }
+        let mut damaged = screen.clone();
+        let (left, top) = (screen.width() - margin - 57 * 4, margin);
+        for y in top + 76..top + 152 {
+            for x in left + 76..left + 152 {
+                damaged.put_pixel(x, y, Luma([if (x / 4 * 7 + y / 4 * 3) % 5 < 2 { 0 } else { 255 }]));
+            }
+        }
+        let partly = ZxingDecoder.read(&damaged);
+        assert!(partly.found[0] > partly.read[0], "the damaged code is found and not read, {partly:?}");
+        assert_eq!((partly.sizes.len(), partly.span), (3, (covered.0 - 65 * 4, covered.1)), "a code that is not read has no size");
+        let empty = ZxingDecoder.read(&GrayImage::from_pixel(300, 200, Luma([20])));
+        assert_eq!((empty.sizes, empty.span), (Vec::new(), (0, 0)));
+    }
+
+    #[test]
+    fn a_colour_picture_takes_the_sizes_and_the_span_from_its_gray_version() {
+        let data: Vec<_> = (0..2 * LAYERS).map(|seed| encode_qr(&filled(10, seed)[seed..], 10, EcLevel::L).unwrap()).collect();
+        let screen = on_one_screen_in_colour(&data, 2, &encode_qr(b"system", 5, EcLevel::M).unwrap(), 4);
+        let margin = (4 + QUIET as u32) * 4;
+        let merged = read_picture(&Picture::Colour(screen.clone()));
+        let gray = ZxingDecoder.read(&imageops::grayscale(&screen));
+        assert_eq!((merged.codes.len(), merged.read), (7, [3; 4]));
+        assert_eq!(merged.sizes.len() as u32, merged.read[0]);
+        assert_eq!((&merged.sizes, merged.span), (&gray.sizes, gray.span));
+        let mut sizes = merged.sizes.clone();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [(6, 37 * 4), (267, 57 * 4), (270, 57 * 4)], "gray reads the green codes, which hold 270 and 267 bytes");
+        assert_eq!(merged.span, (screen.width() - 2 * margin, screen.height() - 2 * margin));
+        let plain = read_picture(&Picture::Gray(imageops::grayscale(&screen)));
+        assert_eq!((plain.sizes, plain.span), (gray.sizes, gray.span));
     }
 
     #[test]

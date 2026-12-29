@@ -306,6 +306,7 @@ fn a_person_links_sends_chooses_pauses_and_quits() {
         side.sees("● connected");
         side.sees("s sends files");
         side.sees("q quits");
+        side.sees("One square of the other screen is 4.0");
     }
 
     left.press("s");
@@ -403,13 +404,23 @@ fn a_large_window_sends_with_several_codes_at_once() {
     assert_eq!((kinds.first(), kinds.last()), (Some(&"start"), Some(&"end")));
     assert_eq!((&sent[0]["grid"]["across"], &sent[0]["window"]), (&serde_json::json!(2), &serde_json::json!([240, 52])));
     assert!(sent.iter().any(|line| line["kind"] == "log" && line["text"] == "↑ sent large.bin (156.2 KB)"), "{sent:?}");
-    assert!(sent.iter().any(|line| line["kind"] == "sample" && line["colour"] == true && line["places"] == 2), "{sent:?}");
+    assert!(sent.iter().any(|line| line["kind"] == "sample" && line["show"]["colour"] == true && line["show"]["places"] == 2), "{sent:?}");
     let end = sent.last().unwrap();
     assert_eq!((&end["exit_code"], &end["sent"]["done"]), (&serde_json::json!(0), &serde_json::json!(1)));
     let camera = &received.iter().rfind(|line| line["kind"] == "sample").unwrap()["camera"];
     let read = |layer: usize| camera["read"][layer].as_u64().unwrap();
     assert!(read(1) > 0 && read(2) > 0 && read(3) > 0 && camera["pictures"].as_u64().unwrap() > 0, "each colour layer is read: {camera}");
     assert!(left_text.contains("log: ") && left_text.contains(".jsonl"), "{left_text}");
+    let last = |lines: &[Value]| lines.iter().rfind(|line| line["kind"] == "sample").unwrap().clone();
+    let keys = |value: &Value| value.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let (ours, theirs) = (last(&sent), last(&received));
+    assert_eq!(keys(&ours), keys(&theirs), "both sides write the same lines");
+    for part in ["show", "link", "sight", "camera"] {
+        assert_eq!(keys(&ours[part]), keys(&theirs[part]), "{part}");
+    }
+    assert_eq!((&ours["sending"]["of"], &ours["sending"]["bytes"], &ours["receiving"]), (&serde_json::json!(160_000), &serde_json::json!(160_000), &Value::Null));
+    assert_eq!((&theirs["receiving"]["bytes"], &theirs["receiving"]["of_files"], &theirs["sending"]), (&serde_json::json!(160_000), &serde_json::json!(1), &Value::Null));
+    assert!(theirs["link"]["data"].as_u64() > Some(0) && theirs["link"]["system"].as_u64() > Some(0) && ours["unix"].as_f64() > Some(1.0e9), "{theirs}");
 }
 
 #[test]
@@ -424,7 +435,7 @@ fn black_and_white_codes_are_shown_on_request() {
     let ((left_code, left_text), (right_code, right_text)) = (left.end(), right.end());
     assert_eq!((left_code, right_code), (0, 0), "{left_text}{right_text}");
     assert!(!left_text.contains("colour code"), "{left_text}");
-    assert!(left.journal().iter().all(|line| line["kind"] != "sample" || line["colour"] == false));
+    assert!(left.journal().iter().all(|line| line["kind"] != "sample" || line["show"]["colour"] == false));
     assert_eq!(fs::read(right.out().join("plain.bin")).unwrap(), noise);
 }
 

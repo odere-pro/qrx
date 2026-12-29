@@ -4,13 +4,16 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use qrcode::EcLevel;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::decode::Reading;
 use crate::log::Log;
+use crate::render::capacity;
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(2);
+const GAUGE_WINDOW: Duration = Duration::from_secs(2);
 pub const LAYER_NAMES: [&str; 4] = ["gray", "red", "green", "blue"];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -21,6 +24,48 @@ pub struct Counts {
     pub codes: u64,
     pub found: [u64; 4],
     pub read: [u64; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Size {
+    pub module_px: f32,
+    pub fill: (u32, u32),
+}
+
+#[derive(Debug, Default)]
+pub struct Gauge {
+    since: Duration,
+    px: f64,
+    count: u32,
+    fill: (u32, u32),
+    last: Option<Size>,
+}
+
+impl Gauge {
+    pub fn add(&mut self, now: Duration, sizes: &[(u32, u32)], span: (u32, u32), picture: (u32, u32), modules: impl Fn(u32) -> Option<u32>) {
+        if now.saturating_sub(self.since) >= GAUGE_WINDOW {
+            let mean = |px: f64, count: u32| (10.0 * px / f64::from(count)).round() as f32 / 10.0;
+            self.last = (self.count > 0).then(|| Size { module_px: mean(self.px, self.count), fill: self.fill });
+            (self.since, self.px, self.count) = (now, 0.0, 0);
+        }
+        for (side, modules) in sizes.iter().filter_map(|(bytes, side)| Some((*side, modules(*bytes)?))) {
+            self.px += f64::from(side) / f64::from(modules);
+            self.count += 1;
+        }
+        if span != (0, 0) && picture.0 > 0 && picture.1 > 0 {
+            self.fill = (100 * span.0 / picture.0, 100 * span.1 / picture.1);
+        }
+    }
+
+    pub fn size(&self) -> Option<Size> {
+        self.last
+    }
+}
+
+pub fn modules_of(bytes: u32, system_bytes: usize, ec: EcLevel) -> Option<u32> {
+    let bytes = bytes as usize;
+    let version = (1..=40u8).find(|version| capacity(*version, ec).is_ok_and(|fits| fits >= bytes))?;
+    (bytes > system_bytes).then_some(17 + 4 * u32::from(version))
 }
 
 #[derive(Debug, Default)]
@@ -132,6 +177,26 @@ mod tests {
         let expected = Counts { pictures: 2, size: (1920, 1080), decode_ms: 14, codes: 4, found: [6, 6, 6, 4], read: [2, 0, 4, 0] };
         assert_eq!(journal.counts(), expected);
         assert_eq!(json!(expected)["read"], json!([2, 0, 4, 0]));
+    }
+
+    #[test]
+    fn the_width_of_one_square_comes_from_the_large_codes_of_the_last_two_seconds() {
+        let at = Duration::from_millis;
+        let system_bytes = capacity(5, EcLevel::M).unwrap();
+        let modules = |bytes| modules_of(bytes, system_bytes, EcLevel::L);
+        assert_eq!((modules(40), modules(system_bytes as u32), modules(271), modules(272)), (None, None, Some(57), Some(61)));
+        assert_eq!(modules(4000), None, "no code holds so much");
+        let mut gauge = Gauge::default();
+        gauge.add(at(0), &[(40, 111), (271, 285), (271, 291)], (960, 270), (1920, 1080), modules);
+        assert_eq!(gauge.size(), None, "the first window is not over");
+        gauge.add(at(1999), &[(271, 288)], (960, 540), (1920, 1080), modules);
+        assert_eq!(gauge.size(), None);
+        gauge.add(at(2000), &[(271, 399)], (1152, 540), (1920, 1080), modules);
+        assert_eq!(gauge.size(), Some(Size { module_px: 5.1, fill: (50, 50) }), "288 px for 57 squares, and the small code does not count");
+        gauge.add(at(4000), &[], (0, 0), (1920, 1080), modules);
+        assert_eq!(gauge.size(), Some(Size { module_px: 7.0, fill: (60, 50) }));
+        gauge.add(at(6000), &[], (0, 0), (1920, 1080), modules);
+        assert_eq!(gauge.size(), None, "no code was read in the last window");
     }
 
     #[test]
