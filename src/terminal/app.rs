@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::board::{self, Asked, Block, Camera, Grid, Layout, Line, Rate, SYSTEM_VERSION, Scene, Scroll, Step, Tone};
 use crate::bundle::{self, printable};
 use crate::checklist::Checklist;
-use crate::control::{self, Command, State};
+use crate::control::{self, Command, Events, State};
 use crate::decode;
 use crate::eyes::{Eyes, Seen};
 use crate::guide::{self, Prompt, Typed, Wanted};
@@ -255,7 +255,7 @@ pub fn run(opts: &AppOpts) -> Result<AppResult> {
     let mut app = App::new(opts, spec, best)?;
     source::stop_softly(true);
     let ended = app.live();
-    let ended = if source::stop_is_asked() { Ok(()) } else { ended };
+    let ended = if source::stop_is_asked() || control::terminal_is_gone() { Ok(()) } else { ended };
     source::stop_softly(false);
     app.session.close();
     app.eyes = None;
@@ -338,6 +338,7 @@ impl<'a> App<'a> {
         self.screen.write_all(WHEEL_SENDS_ARROWS)?;
         let mut next_code = started;
         let mut next_draw = started;
+        let events = Events::listen();
         while !self.quits_now {
             self.look(started)?;
             if source::stop_is_asked() && !std::mem::replace(&mut self.stop_is_seen, true) {
@@ -366,10 +367,12 @@ impl<'a> App<'a> {
                 break;
             }
             let wait = next_code.saturating_duration_since(Instant::now()).min(LONGEST_WAIT);
-            if event::poll(wait)? {
-                self.take(event::read()?)?;
-                while !self.quits_now && event::poll(Duration::ZERO)? {
-                    self.take(event::read()?)?;
+            if let Some(event) = events.next(wait)? {
+                self.take(event)?;
+                while !self.quits_now
+                    && let Some(event) = events.next(Duration::ZERO)?
+                {
+                    self.take(event)?;
                 }
                 next_draw = now;
             }

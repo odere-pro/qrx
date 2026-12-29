@@ -27,3 +27,5 @@ Unit tests in each module check hard logic. These files check what a user sees: 
 - **Screen of the app:** `app.rs` rebuilds the screen from the terminal recording. Set `QRX_SHOW=1` to write both screens to `qrx-screens.txt` in the temporary folder.
 - **No hardware:** no test opens a real camera or a real screen.
 - **State in `tests/app.rs`:** wait for the mark of the state in the bar, such as `✓ finished`. The word `finished` is also in a log line that comes earlier.
+- **No process stays:** start each app in `tests/app.rs` through `Laptop::open`. When a `Laptop` is dropped, also in a panic, it stops the app and waits until it is gone. A loop in the shell checks each second that the test run is alive, and it stops the app after a SIGKILL of the run. `typed` in `tests/e2e.rs` has the same loop.
+- **Missing picture:** `--source watch:<file>` waits for a file that is not there, because one app always starts before the other. A missing file thus does not end the app.

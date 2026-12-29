@@ -2,8 +2,9 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use rustix::process::getpgrp;
 use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcgetpgrp, tcsetattr};
 use serde::Serialize;
-use std::io::{IsTerminal, stdin};
+use std::io::{self, IsTerminal, stdin};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -170,6 +171,51 @@ impl Drop for Keyboard {
             let _ = thread.join();
         }
     }
+}
+
+pub struct Events {
+    done: Arc<AtomicBool>,
+    arrived: Receiver<io::Result<Event>>,
+}
+
+impl Events {
+    pub fn listen() -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&done);
+        let (sender, arrived) = mpsc::channel();
+        std::thread::spawn(move || {
+            while !finished.load(Ordering::SeqCst) {
+                let news = match event::poll(KEY_WAIT) {
+                    Ok(false) => continue,
+                    Ok(true) => event::read(),
+                    Err(error) => Err(error),
+                };
+                let is_last = news.is_err();
+                if sender.send(news).is_err() || is_last {
+                    return;
+                }
+            }
+        });
+        Events { done, arrived }
+    }
+
+    pub fn next(&self, wait: Duration) -> io::Result<Option<Event>> {
+        match self.arrived.recv_timeout(wait) {
+            Ok(news) => news.map(Some),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other("the keys cannot be read")),
+        }
+    }
+}
+
+impl Drop for Events {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn terminal_is_gone() -> bool {
+    !stdin().is_terminal()
 }
 
 #[cfg(test)]

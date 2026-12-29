@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::cell::RefCell;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -87,6 +87,25 @@ impl Screen {
     }
 }
 
+fn app_that_shows(picture: &Path) -> String {
+    format!("^{} .*--test-screen {}$", env!("CARGO_BIN_EXE_qrx"), picture.display())
+}
+
+fn is_running(picture: &Path) -> bool {
+    Command::new("pgrep").args(["-f", &app_that_shows(picture)]).stdout(Stdio::null()).status().unwrap().success()
+}
+
+fn ends_within(picture: &Path, limit: Duration) -> bool {
+    let started = Instant::now();
+    while is_running(picture) {
+        if started.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
 struct Laptop {
     shows: PathBuf,
     work: TempDir,
@@ -98,24 +117,36 @@ struct Laptop {
 impl Laptop {
     fn start(work: TempDir, screen: &Path, source: &str, size: (usize, usize), arguments: &[String]) -> Laptop {
         let mut quoted: Vec<String> = arguments.iter().map(|text| format!("'{text}'")).collect();
-        if !arguments.iter().any(|text| text == "--qr-version") {
-            quoted.extend(["--qr-version".to_string(), "10".to_string()]);
+        for (option, value) in [("--qr-version", "10"), ("--fps", "60")] {
+            if !arguments.iter().any(|text| text == option) {
+                quoted.extend([option.to_string(), value.to_string()]);
+            }
         }
-        let command = format!(
-            "stty rows {} cols {}; cd '{}'; '{}' {} --fps 60 --source '{source}' --test-screen '{}'; code=$?; stty -a | tr ' ' '\\n' | grep icanon; exit $code",
-            size.1,
-            size.0,
-            work.path().display(),
+        let run = format!(
+            "'{}' {} --source '{source}' --test-screen '{}'",
             env!("CARGO_BIN_EXE_qrx"),
             quoted.join(" "),
             screen.display(),
+        );
+        Laptop::open(work, screen, size, size, "", &run)
+    }
+
+    fn open(work: TempDir, shows: &Path, size: (usize, usize), largest: (usize, usize), before: &str, run: &str) -> Laptop {
+        let command = format!(
+            "(while kill -0 {} 2>/dev/null; do sleep 1; done; kill -KILL 0) & guard=$!; \
+             stty rows {} cols {}; cd '{}'; {before} {run}; code=$?; \
+             {{ kill $guard; wait $guard; }} 2>/dev/null; stty -a | tr ' ' '\\n' | grep icanon; exit $code",
+            std::process::id(),
+            size.1,
+            size.0,
+            work.path().display(),
         );
         let mut script = Command::new("script");
         script.env("QRX_LOG_DIR", work.path().join("logs"));
         script.args(["-q", "-t", "0"]).arg(work.path().join("typescript")).args(["sh", "-c", &command]);
         let mut child = script.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let keyboard = child.stdin.take();
-        Laptop { shows: screen.to_path_buf(), work, child, keyboard, screen: RefCell::new(Screen::new(size)) }
+        Laptop { shows: shows.to_path_buf(), work, child, keyboard, screen: RefCell::new(Screen::new(largest)) }
     }
 
     fn journal(&self) -> Vec<Value> {
@@ -150,9 +181,14 @@ impl Laptop {
     }
 
     fn signal(&self, name: &str) {
-        let app = format!("^{} .*--test-screen {}$", env!("CARGO_BIN_EXE_qrx"), self.shows.display());
+        let app = app_that_shows(&self.shows);
         let sent = Command::new("pkill").args([&format!("-{name}"), "-f", &app]).status().unwrap();
         assert!(sent.success(), "no process matches {app}");
+    }
+
+    fn close_the_window(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
     }
 
     fn end(&mut self) -> (i32, String) {
@@ -184,6 +220,8 @@ impl Drop for Laptop {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = Command::new("pkill").args(["-KILL", "-f", &app_that_shows(&self.shows)]).status();
+        ends_within(&self.shows, PATIENCE);
     }
 }
 
@@ -401,6 +439,60 @@ fn a_stop_signal_closes_the_app_as_the_q_key_does() {
     assert!(journal.iter().any(|line| line["kind"] == "log" && line["text"] == "a stop signal arrived: the app closes"));
     assert_eq!(journal.last().unwrap()["kind"], "end", "the log has its last line");
     assert_eq!(fs::read_dir(right.out()).unwrap().count(), 1, "the packets are kept for the next run");
+}
+
+#[test]
+fn an_app_ends_when_its_terminal_window_is_closed() {
+    let desks: Vec<Desk> = (0..4).filter_map(|_| Desk::new()).collect();
+    let mut laptops: Vec<Laptop> = desks.iter().map(|desk| desk.laptop(true, (COLS, ROWS), &["--fps", "5"])).collect();
+    for laptop in &mut laptops {
+        laptop.sees("q quits");
+        laptop.close_the_window();
+    }
+    for laptop in &laptops {
+        assert!(ends_within(&laptop.shows, Duration::from_secs(10)), "the app runs on without a terminal");
+        assert_eq!(laptop.journal().last().unwrap()["kind"], "end", "the log has its last line");
+    }
+}
+
+#[test]
+fn a_test_that_fails_leaves_no_app_behind() {
+    let Some(desk) = Desk::new() else { return };
+    let laptop = desk.laptop(true, (COLS, ROWS), &["--fps", "5"]);
+    laptop.sees("q quits");
+    let shows = laptop.shows.clone();
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _laptop = laptop;
+        panic!("this panic is part of the test");
+    }));
+    assert!(failed.is_err() && !is_running(&shows), "the app outlives the test that started it");
+}
+
+#[test]
+#[ignore = "the test of a killed test run starts it"]
+fn a_test_run_that_waits_to_be_killed() {
+    let Some(desk) = Desk::new() else { return };
+    let laptop = desk.laptop(true, (COLS, ROWS), &["--fps", "5"]);
+    laptop.sees("q quits");
+    println!("\nshows {}", laptop.shows.display());
+    std::thread::sleep(PATIENCE);
+}
+
+#[test]
+fn a_test_run_that_is_killed_leaves_no_app_behind() {
+    let Some(desk) = Desk::new() else { return };
+    let mut run = Command::new(std::env::current_exe().unwrap());
+    run.env("TMPDIR", desk.room.path());
+    run.args(["--exact", "a_test_run_that_waits_to_be_killed", "--ignored", "--nocapture"]);
+    let mut run = run.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut lines = BufReader::new(run.stdout.take().unwrap()).lines().map_while(Result::ok);
+    let shows = lines.find_map(|line| line.strip_prefix("shows ").map(PathBuf::from));
+    run.kill().unwrap();
+    run.wait().unwrap();
+    let shows = shows.expect("the inner test run started an app");
+    let has_ended = ends_within(&shows, Duration::from_secs(10));
+    let _ = Command::new("pkill").args(["-KILL", "-f", &app_that_shows(&shows)]).status();
+    assert!(has_ended, "the app outlives the test run that started it");
 }
 
 #[test]
@@ -644,25 +736,15 @@ fn a_window_with_room_for_one_more_column_puts_the_small_code_in_the_first_cell(
 
 fn laptop_that_resizes(desk: &Desk, work: TempDir, size: (usize, usize), later: (usize, usize), arguments: &[&str]) -> Laptop {
     let (own, other) = (desk.room.path().join("left.pgm"), desk.room.path().join("right.pgm"));
-    let command = format!(
-        "stty rows {} cols {}; cd '{}'; (until [ -e resize ]; do sleep 0.1; done; stty rows {} cols {} < /dev/tty) & \
-         '{}' {} --fps 60 --source 'watch:{}' --test-screen '{}'; code=$?; stty -a | tr ' ' '\\n' | grep icanon; exit $code",
-        size.1,
-        size.0,
-        work.path().display(),
-        later.1,
-        later.0,
+    let before = format!("(until [ -e resize ]; do sleep 0.1; done; stty rows {} cols {} < /dev/tty) &", later.1, later.0);
+    let run = format!(
+        "'{}' {} --fps 60 --source 'watch:{}' --test-screen '{}'",
         env!("CARGO_BIN_EXE_qrx"),
         arguments.join(" "),
         other.display(),
         own.display(),
     );
-    let mut script = Command::new("script");
-    script.env("QRX_LOG_DIR", work.path().join("logs"));
-    script.args(["-q", "-t", "0"]).arg(work.path().join("typescript")).args(["sh", "-c", &command]);
-    let mut child = script.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    let keyboard = child.stdin.take();
-    Laptop { shows: own, work, child, keyboard, screen: RefCell::new(Screen::new((size.0.max(later.0), size.1.max(later.1)))) }
+    Laptop::open(work, &own, size, (size.0.max(later.0), size.1.max(later.1)), &before, &run)
 }
 
 #[test]

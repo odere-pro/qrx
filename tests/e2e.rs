@@ -1089,7 +1089,12 @@ fn typed(command: &str, cols: u32, rows: u32, keys: &[(&str, &str)]) -> Option<(
     }
     let work = TempDir::new().unwrap();
     let typescript = work.path().join("typescript");
-    let sized = format!("stty rows {rows} cols {cols}; {command}; code=$?; stty -a | tr ' ' '\\n' | grep icanon; exit $code");
+    let sized = format!(
+        "(while kill -0 {} 2>/dev/null; do sleep 1; done; kill -KILL 0) & guard=$!; \
+         stty rows {rows} cols {cols}; {command}; code=$?; \
+         {{ kill $guard; wait $guard; }} 2>/dev/null; stty -a | tr ' ' '\\n' | grep icanon; exit $code",
+        std::process::id(),
+    );
     let mut script = Command::new("script");
     script.env("QRX_LOG_DIR", work.path().join("logs"));
     script.args(["-q", "-t", "0"]).arg(&typescript).args(["sh", "-c", &sized]);
@@ -1104,6 +1109,7 @@ fn typed(command: &str, cols: u32, rows: u32, keys: &[(&str, &str)]) -> Option<(
         });
         let Some(end) = found else {
             let _ = child.kill();
+            let _ = child.wait();
             panic!("never saw {awaited:?} in {}", drawn());
         };
         from = end;
