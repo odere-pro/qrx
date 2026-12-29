@@ -171,8 +171,8 @@ impl Layers {
         let gray = imageops::grayscale(image);
         let plain = Reading { size: image.dimensions(), in_colour: true, ..ZxingDecoder.read(&gray) };
         if self.palette.is_none() || self.since_learnt >= LEARN_EVERY {
-            self.palette = Some(&plain.boxes).filter(|boxes| !boxes.is_empty()).and_then(|boxes| Palette::learn(image, boxes));
-            self.since_learnt = 0;
+            let learnt = Some(&plain.boxes).filter(|boxes| !boxes.is_empty()).and_then(|boxes| Palette::learn(image, boxes));
+            (self.palette, self.since_learnt) = (learnt.or(self.palette), 0);
         }
         self.since_learnt += 1;
         let reading = match &self.palette {

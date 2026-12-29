@@ -264,7 +264,7 @@ pub fn read_in_colour(picture: &RgbImage, detail: f32) -> Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::read_picture;
+    use crate::decode::{Layers, read_picture};
     use crate::render::{LAYERS, capacity, encode_qr, on_one_screen, on_one_screen_in_colour};
     use crate::source::Picture;
     use image::buffer::ConvertBuffer;
@@ -491,6 +491,17 @@ mod tests {
         let (strips, whole) = (sharper(&seen, DETAIL), sharper_part(&seen, DETAIL, (0, 0, seen.width(), seen.height())));
         let apart = strips.as_raw().iter().zip(whole.as_raw()).map(|(one, other)| one.abs_diff(*other)).max();
         assert!(strips != seen && apart <= Some(1), "the strips leave no seam, {apart:?}");
+    }
+
+    #[test]
+    fn the_app_keeps_its_colours_while_the_gray_picture_shows_no_colour_code() {
+        let (screen, data) = screen_in_colour(0);
+        let seen = Picture::Colour(Camera::warm(5.0, 0.3, false).see(&screen));
+        let unseen = Picture::Colour(Camera::warm(3.5, 0.3, false).see(&screen));
+        let mut layers = Layers::default();
+        assert_eq!(held(&layers.read(&seen), &data), [PLACES; 3], "the colours are learnt from the first picture");
+        let later: Vec<usize> = (0..40).map(|_| held(&layers.read(&unseen), &data).iter().sum()).collect();
+        assert_eq!(later, [3 * PLACES; 40], "a picture that gives no new colours is read with the colours of before");
     }
 
     fn each<T: Send, R: Send>(jobs: Vec<T>, work: impl Fn(T) -> R + Sync) -> Vec<R> {

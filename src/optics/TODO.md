@@ -6,7 +6,7 @@ timestamp: 2026-12-28T19:23:27Z
 
 # TODO: optics
 
-**Bottom line:** 8 open items. Remove an item when it is done.
+**Bottom line:** 9 open items. Remove an item when it is done.
 
 | Item | Why it is open | Who decides |
 |---|---|---|
@@ -18,3 +18,4 @@ timestamp: 2026-12-28T19:23:27Z
 | The learnt colours are not confirmed with a real camera | Each number comes from the camera model in `palette.rs`, and the app test uses an exact picture. A real run must show `camera.read` of red and blue above the count of pictures during a colour try. `sharper` is not used in the app: try it only if a real camera reads no colour at squares below 4 pixels | owner |
 | `sharper` costs 26 ms for each picture | Only a camera that blurs colour needs it, and the app does not use it. Decide after the first real colour picture, then sharpen less of the picture or drop the step | owner |
 | `Palette::learn` on a whole picture has no test with a room around the screen | The model shows the screen only. Objects with colour can pull the fit | owner |
+| `Layers` has no palette if the first colour pictures show no colour code in gray | It then reads the plain channels until one gray reading finds a colour code. `palette::read_in_colour` learns from the whole picture in that case, which has no test with a room around the screen | owner |
